@@ -20,8 +20,9 @@
 //!
 //! Horizontal text is bidirectional (UAX #9): every paragraph gets one base direction (its first
 //! strong character), which every wrapped line keeps. [`TextAlign::Start`] / [`TextAlign::End`]
-//! follow it (right / left for right-to-left paragraphs), and tracking and manual kerning go
-//! after each cluster in logical order (on the left of a right-to-left cluster).
+//! follow it (right / left for right-to-left paragraphs). Tracking is uniform space between
+//! visually adjacent clusters; manual kerning goes after a cluster in logical order (on the left
+//! of a right-to-left cluster).
 //!
 //! In vertical text a tate-chu-yoko (縦中横) unit is shaped horizontally and set upright inside
 //! one em of the column (`font_size · vertical_scale` along the line): centered on the line
@@ -49,7 +50,8 @@ use crate::model::paragraph::{
 use crate::model::style::TextDecoration;
 pub use crate::shaper::GlyphOrientation;
 use crate::shaper::{
-	ShapeContext, ShapedLine, StyleTable, effective_variations, sanitize_size, shape_line, skrifa_location,
+	ParagraphBidi, ShapeContext, ShapedLine, StyleTable, effective_variations, sanitize_size, shape_line,
+	skrifa_location,
 };
 
 /// Smallest horizontal compression applied to fit a tate-chu-yoko unit into one em.
@@ -261,8 +263,9 @@ pub struct LaidOutCluster {
 	/// Start along the inline axis, relative to the line start. Every cluster of a
 	/// tate-chu-yoko unit starts at the unit's slot.
 	pub inline_pos: f32,
-	/// Advance including tracking, manual kerning (after the cluster in logical order: on its
-	/// left for right-to-left clusters) and justification space after the cluster.
+	/// Advance including tracking (on the cluster's visual right / +inline side), manual kerning
+	/// (after the cluster in logical order: on its left for right-to-left clusters) and
+	/// justification space after the cluster.
 	/// In a tate-chu-yoko unit the first cluster carries the slot, the others only what follows
 	/// the unit (last cluster) or nothing.
 	pub inline_advance: f32,
@@ -385,8 +388,12 @@ struct PendingCluster {
 	glyphs: Range<usize>,
 	inline_pos: f32,
 	inline_advance: f32,
-	/// Tracking and manual kerning included in `inline_advance` (`0` for the line's last cluster).
-	tracking_after: f32,
+	/// Manual kerning included in `inline_advance` on the cluster's visual leading (−inline) side,
+	/// before its ink (right-to-left clusters).
+	space_before: f32,
+	/// Tracking and manual kerning included in `inline_advance` on the cluster's visual trailing
+	/// (+inline) side (no tracking after the line's visually last cluster).
+	space_after: f32,
 	is_whitespace: bool,
 	is_rtl: bool,
 	/// Font extents of the cluster's run (towards the block start / end), baseline shift excluded.
@@ -439,8 +446,9 @@ struct LineSlot {
 struct Paragraph {
 	range: Range<usize>,
 	line: PendingLine,
-	/// Base direction (every wrapped line of the paragraph keeps it).
-	rtl: bool,
+	/// UAX #9 levels resolved once over the whole paragraph (`None` in vertical text); wrapped
+	/// lines take their slice instead of resolving their text from scratch.
+	bidi: Option<ParagraphBidi>,
 	/// Indices into `line.clusters`, in logical (byte) order.
 	logical: Vec<usize>,
 }
@@ -527,12 +535,22 @@ fn shape_paragraphs(evaluated: &EvaluatedText, styles: &StyleTable, context: &mu
 	line_ranges(&evaluated.text)
 		.into_iter()
 		.map(|range| {
-			let line = build_line(evaluated, styles, context, range.clone(), None, vertical);
+			let bidi = (!vertical).then(|| ParagraphBidi::new(&evaluated.text[range.clone()]));
+			let levels = bidi.as_ref().map(|bidi| bidi.line_levels(0..range.len()));
+			let paragraph_bidi = bidi.as_ref().zip(levels.as_deref());
+			let line = build_line(
+				evaluated,
+				styles,
+				context,
+				range.clone(),
+				paragraph_bidi.map(|(bidi, levels)| (levels, bidi.base_level)),
+				vertical,
+			);
 			let mut logical: Vec<usize> = (0..line.clusters.len()).collect();
 			logical.sort_by_key(|index| line.clusters[*index].byte_range.start);
 			Paragraph {
 				range,
-				rtl: line.shaped.is_rtl,
+				bidi,
 				line,
 				logical,
 			}
@@ -540,17 +558,18 @@ fn shape_paragraphs(evaluated: &EvaluatedText, styles: &StyleTable, context: &mu
 		.collect()
 }
 
-/// Shapes and places `range` (no line break) as one line of a paragraph with the base direction
-/// `paragraph_rtl` (`None`: detected from the line); empty lines get a strut.
+/// Shapes and places `range` (no line break) as one line of a paragraph with the paragraph's
+/// resolved bidi levels of the line and its base level (`None`: resolved from the line alone);
+/// empty lines get a strut.
 fn build_line(
 	evaluated: &EvaluatedText,
 	styles: &StyleTable,
 	context: &mut ShapeContext<'_>,
 	range: Range<usize>,
-	paragraph_rtl: Option<bool>,
+	paragraph_bidi: Option<(&[unicode_bidi::Level], unicode_bidi::Level)>,
 	vertical: bool,
 ) -> PendingLine {
-	let shaped = shape_line(evaluated, styles, range.clone(), paragraph_rtl, context);
+	let shaped = shape_line(evaluated, styles, range.clone(), paragraph_bidi, context);
 	let mut line = place_line(shaped, evaluated, vertical);
 	if line.shaped.runs.is_empty() {
 		// Empty line: a strut from the style the line would be typed in.
@@ -606,13 +625,19 @@ fn build_layout(
 			continue;
 		}
 		for wrap in wraps {
+			// The paragraph's levels of this line (rule L1 applied at its own end).
+			let levels = shaped.bidi.as_ref().map(|bidi| {
+				let start = wrap.byte_range.start - shaped.range.start;
+				bidi.line_levels(start..start + wrap.byte_range.len())
+			});
+			let paragraph_bidi = shaped.bidi.as_ref().zip(levels.as_deref());
 			slots.push(LineSlot {
 				line: build_line(
 					evaluated,
 					styles,
 					context,
 					wrap.byte_range.clone(),
-					Some(shaped.rtl),
+					paragraph_bidi.map(|(bidi, levels)| (levels, bidi.base_level)),
 					vertical,
 				),
 				paragraph_index,
@@ -838,19 +863,14 @@ fn line_pitch(paragraph: &ParagraphStyle, font_size: f32, after_paragraph_end: b
 }
 
 /// Inline span `(start, end)` of the line's non-hanging clusters, relative to the line start
-/// (trailing tracking excluded: on the left of right-to-left clusters). `(0, 0)` when everything
-/// hangs.
+/// (the space around each cluster's ink excluded). `(0, 0)` when everything hangs.
 fn content_extent(line: &PendingLine, hang_from: usize) -> (f32, f32) {
 	line.clusters
 		.iter()
 		.filter(|cluster| cluster.byte_range.start < hang_from)
 		.map(|cluster| {
 			let end = cluster.inline_pos + cluster.inline_advance;
-			if cluster.is_rtl {
-				(cluster.inline_pos + cluster.tracking_after, end)
-			} else {
-				(cluster.inline_pos, end - cluster.tracking_after)
-			}
+			(cluster.inline_pos + cluster.space_before, end - cluster.space_after)
 		})
 		.reduce(|(start, end), (cluster_start, cluster_end)| (start.min(cluster_start), end.max(cluster_end)))
 		.unwrap_or((0.0, 0.0))
@@ -1002,7 +1022,7 @@ fn wrap_paragraph(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreak
 		while fit_end < count {
 			let cluster = clusters[fit_end];
 			sum += cluster.inline_advance;
-			if !collapsible[fit_end] && sum - cluster.tracking_after > limit + FIT_EPSILON {
+			if !collapsible[fit_end] && sum - cluster.space_after > limit + FIT_EPSILON {
 				break;
 			}
 			fit_end += 1;
@@ -1330,7 +1350,8 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				glyphs: first_glyph..glyphs.len(),
 				inline_pos: cluster_pen,
 				inline_advance: pen - cluster_pen,
-				tracking_after: 0.0,
+				space_before: 0.0,
+				space_after: 0.0,
 				is_whitespace,
 				is_rtl: run.is_rtl(),
 				ascent: run_ascent,
@@ -1345,42 +1366,51 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 		run_index += 1;
 	}
 
-	// Tracking and manual kerning go between clusters in logical order: after a cluster (on its
-	// right, or on its left for a right-to-left cluster), never after the line's logical last
-	// cluster. Both are 1/1000 em of the run's effective size (synthetic small caps track
-	// proportionally).
+	// Tracking is uniform space between visually adjacent clusters: on the visual trailing
+	// (+inline) side of every cluster but the line's visually last, so mixed-direction lines get
+	// exactly one gap at every direction boundary. Manual kerning opens the pair of a cluster and
+	// its logical successor: after it (left to right) or before it (on its left, right to left),
+	// never after the line's logical last cluster. Both are 1/1000 em of the run's effective size
+	// (synthetic small caps track proportionally).
 	let kerning = &evaluated.kerning_overrides;
 	let last_logical = clusters
 		.iter()
 		.enumerate()
 		.max_by_key(|(_, cluster)| cluster.byte_range.start)
 		.map(|(index, _)| index);
+	let cluster_count = clusters.len();
 	let mut shift = 0.0_f32;
 	for (index, cluster) in clusters.iter_mut().enumerate() {
-		let extra = if Some(index) != last_logical && !cluster.continues_unit() {
-			let run = &shaped.runs[cluster_runs[index]];
-			let first = kerning.partition_point(|kerning| kerning.byte_offset < cluster.byte_range.start);
-			let manual: f32 = kerning[first..]
-				.iter()
-				.take_while(|kerning| kerning.byte_offset < cluster.byte_range.end)
-				.map(|kerning| finite_or(kerning.value, 0.0))
-				.sum();
-			finite_or(
-				(finite_or(run.style.tracking, 0.0) + manual) * run.font_size / 1000.0,
-				0.0,
-			)
+		let em = |value: f32| finite_or(value * shaped.runs[cluster_runs[index]].font_size / 1000.0, 0.0);
+		let tracking = if index + 1 < cluster_count && !cluster.continues_unit() {
+			em(finite_or(shaped.runs[cluster_runs[index]].style.tracking, 0.0))
 		} else {
 			0.0
 		};
+		let manual = if Some(index) != last_logical && !cluster.continues_unit() {
+			let first = kerning.partition_point(|kerning| kerning.byte_offset < cluster.byte_range.start);
+			em(kerning[first..]
+				.iter()
+				.take_while(|kerning| kerning.byte_offset < cluster.byte_range.end)
+				.map(|kerning| finite_or(kerning.value, 0.0))
+				.sum())
+		} else {
+			0.0
+		};
+		let (space_before, space_after) = if cluster.is_rtl {
+			(manual, tracking)
+		} else {
+			(0.0, tracking + manual)
+		};
 		cluster.inline_pos += shift;
-		// A right-to-left cluster's logical end is its left edge: the space goes before its ink.
-		let glyph_shift = if cluster.is_rtl { shift + extra } else { shift };
+		// Space before the cluster moves its ink away from its leading (left) edge.
 		for glyph in &mut glyphs[cluster.glyphs.clone()] {
-			glyph.inline += glyph_shift;
+			glyph.inline += shift + space_before;
 		}
-		cluster.inline_advance += extra;
-		cluster.tracking_after = extra;
-		shift += extra;
+		cluster.inline_advance += space_before + space_after;
+		cluster.space_before = space_before;
+		cluster.space_after = space_after;
+		shift += space_before + space_after;
 	}
 
 	PendingLine {
@@ -1513,7 +1543,8 @@ fn place_tate_chu_yoko(
 				glyphs: first_glyph..sink.glyphs.len(),
 				inline_pos: pen,
 				inline_advance: if is_first { slot } else { 0.0 },
-				tracking_after: 0.0,
+				space_before: 0.0,
+				space_after: 0.0,
 				is_whitespace,
 				is_rtl: false,
 				ascent: half_block,
@@ -2629,6 +2660,114 @@ mod tests {
 			.find(|cluster| cluster.byte_range.start == 6)
 			.unwrap();
 		assert!(close(last.bounds.min_x, tracked.lines[0].bounds.min_x));
+	}
+
+	#[test]
+	fn tracking_is_uniform_across_direction_boundaries() {
+		let catalog = bundled();
+		// Visually "abc " + "ג ב א" + " def": two direction boundaries inside the line.
+		let text = "abc אבג def";
+		let plain = layout(&horizontal(text), &catalog);
+		let mut document = horizontal(text);
+		document.default_style.tracking = 500.0;
+		let tracked = layout(&document, &catalog);
+		let tracking = 500.0 * 48.0 / 1000.0;
+		assert!(close(tracking, 24.0));
+		let x = |result: &TextLayout, start: usize| {
+			let cluster = result
+				.clusters
+				.iter()
+				.find(|cluster| cluster.byte_range.start == start)
+				.unwrap();
+			result.glyphs[cluster.glyph_range.start].x
+		};
+		let mut visual: Vec<usize> = plain.clusters.iter().map(|cluster| cluster.byte_range.start).collect();
+		visual.sort_by(|a, b| x(&plain, *a).total_cmp(&x(&plain, *b)));
+		assert_eq!(visual, vec![0, 1, 2, 3, 8, 6, 4, 10, 11, 12, 13]);
+		for pair in visual.windows(2) {
+			let gap = (x(&tracked, pair[1]) - x(&tracked, pair[0])) - (x(&plain, pair[1]) - x(&plain, pair[0]));
+			assert!((gap - tracking).abs() < 1e-3, "{pair:?}: {gap}");
+		}
+		assert!(close(
+			tracked.lines[0].inline_length,
+			plain.lines[0].inline_length + 10.0 * tracking
+		));
+		// Cluster boxes tile the line: each starts where its visual predecessor ends.
+		for pair in visual.windows(2) {
+			let cluster = |start: usize| {
+				tracked
+					.clusters
+					.iter()
+					.find(|cluster| cluster.byte_range.start == start)
+					.unwrap()
+			};
+			let (left, right) = (cluster(pair[0]), cluster(pair[1]));
+			assert!(
+				close(left.inline_pos + left.inline_advance, right.inline_pos),
+				"{pair:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn wrapped_lines_keep_the_paragraph_bidi_context() {
+		let catalog = bundled();
+		// A right-to-left override (RLO … PDF) spanning soft wraps: every wrapped line stays
+		// overridden, although only the first line contains the RLO.
+		let text = "\u{202E}abc def ghi\u{202C}";
+		let result = layout(&area(text, 100.0, 600.0, OverflowMode::Visible), &catalog);
+		assert!(result.lines.len() >= 3, "{:?}", result.lines);
+		let ghi = text.find("ghi").unwrap();
+		let line = result
+			.lines
+			.iter()
+			.position(|line| line.byte_range.contains(&ghi))
+			.unwrap();
+		assert!(line > 0, "ghi wrapped onto its own line");
+		assert!(!result.lines[line].is_rtl, "the paragraph itself is left to right");
+		let cluster = |start: usize| {
+			result
+				.clusters
+				.iter()
+				.find(|cluster| cluster.byte_range.start == start)
+				.unwrap()
+		};
+		for start in ghi..ghi + 3 {
+			assert!(cluster(start).is_rtl, "{start} is overridden");
+		}
+		let glyph_x = |start: usize| result.glyphs[cluster(start).glyph_range.start].x;
+		assert!(glyph_x(ghi) > glyph_x(ghi + 1) && glyph_x(ghi + 1) > glyph_x(ghi + 2));
+
+		// An isolate spanning a wrap keeps its direction too, and the trailing PDI / spaces of
+		// each line fall back to the paragraph level (rule L1).
+		let text = "\u{2067}abc def\u{2069}";
+		let result = layout(&area(text, 100.0, 600.0, OverflowMode::Visible), &catalog);
+		let def = text.find("def").unwrap();
+		let line = result
+			.lines
+			.iter()
+			.position(|line| line.byte_range.contains(&def))
+			.unwrap();
+		assert!(line > 0);
+		let def_cluster = result
+			.clusters
+			.iter()
+			.find(|cluster| cluster.byte_range.start == def)
+			.unwrap();
+		assert!(
+			!def_cluster.is_rtl,
+			"latin inside an RTL isolate is level 2 (left to right)"
+		);
+	}
+
+	#[test]
+	fn line_reset_rule_applies_to_trailing_whitespace() {
+		let bidi = ParagraphBidi::new("abc \u{05D0}\u{05D1} \u{2069}  ");
+		assert!(!bidi.base_level.is_rtl());
+		let levels = bidi.line_levels(0..bidi.levels.len());
+		let trailing = "abc \u{05D0}\u{05D1}".len();
+		assert!(levels[trailing..].iter().all(|level| *level == bidi.base_level));
+		assert!(levels[4].is_rtl(), "the Hebrew letters stay right to left");
 	}
 
 	#[test]

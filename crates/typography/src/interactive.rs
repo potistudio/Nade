@@ -3,8 +3,10 @@
 //!
 //! A line is handled as a row of *items* in visual order: one grapheme (all the clusters
 //! sharing its [`LaidOutCluster::grapheme_index`]) or one whole tate-chu-yoko unit. Hits always
-//! land on item edges, so they never split a grapheme. Caret offsets have downstream affinity:
-//! the offset where a soft-wrapped line ends is drawn at the start of the next line.
+//! land on item edges, so they never split a grapheme. A [`Caret`] pairs an offset with a
+//! [`CaretAffinity`], which picks one of the two positions an offset has at a direction boundary
+//! inside a line; offset-only APIs use downstream affinity. The offset where a soft-wrapped line
+//! ends is always drawn at the start of the next line.
 //!
 //! * [`WritingMode::HorizontalTb`](crate::WritingMode::HorizontalTb): inline axis = x, lines stack downward (+Y).
 //! * [`WritingMode::VerticalRl`](crate::WritingMode::VerticalRl): inline axis = y, line 0 is the rightmost column and lines
@@ -27,7 +29,55 @@ const TCY_EDGE_BAND: f32 = 0.25;
 /// Tolerance for "same position" comparisons, px.
 const EPSILON: f32 = 1e-4;
 
-/// Caret movement for [`TextLayout::move_cursor`].
+/// Which side of a caret offset the caret belongs to, where one byte offset has two visual
+/// positions (a direction boundary inside a line).
+///
+/// `Downstream` draws the caret at the leading edge of the item that starts at the offset;
+/// `Upstream` at the trailing edge of the item that ends there. In `"abc אבג"` offset 4 is both
+/// the right edge of `' '` (upstream) and the right edge of the right-to-left run (downstream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CaretAffinity {
+	#[default]
+	Downstream,
+	Upstream,
+}
+
+/// A caret: a byte offset plus the side of it the caret is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Caret {
+	pub offset: usize,
+	pub affinity: CaretAffinity,
+}
+
+impl Caret {
+	pub fn downstream(offset: usize) -> Self {
+		Self {
+			offset,
+			affinity: CaretAffinity::Downstream,
+		}
+	}
+
+	pub fn upstream(offset: usize) -> Self {
+		Self {
+			offset,
+			affinity: CaretAffinity::Upstream,
+		}
+	}
+}
+
+/// Tolerance for "same caret stop" along the line, px.
+const STOP_EPSILON: f32 = 1e-3;
+
+/// One visual caret stop of a line: an item edge.
+#[derive(Debug, Clone, Copy)]
+struct CaretStop {
+	inline: f32,
+	caret: Caret,
+	/// The right edge of its item (else the left edge).
+	right_edge: bool,
+}
+
+/// Caret movement for [`TextLayout::move_caret`] / [`TextLayout::move_cursor`].
 ///
 /// `Left` / `Right` / `Up` / `Down` are visual: they step graphemes along the inline axis
 /// (`Left` / `Right` horizontally, `Up` / `Down` vertically) and change lines across it,
@@ -107,23 +157,36 @@ impl CaretPosition {
 }
 
 impl TextLayout {
-	/// Caret byte offset closest to the layer-local point `local`: the nearest line along the
-	/// block axis, then the nearest grapheme edge along the inline axis.
+	/// Caret byte offset closest to the layer-local point `local` ([`Self::hit_test_caret`]
+	/// without its affinity).
 	pub fn hit_test(&self, local: [f32; 2]) -> usize {
-		let local = local.map(|value| if value.is_finite() { value } else { 0.0 });
-		if self.lines.is_empty() {
-			return 0;
-		}
-		let line = self.closest_line(self.block_coordinate(local));
-		self.hit_line(line, local)
+		self.hit_test_caret(local).offset
 	}
 
-	/// Caret line `(p0, p1)` at `byte_offset`, layer-local: across the line's box at the caret's
+	/// Caret closest to the layer-local point `local`: the nearest line along the block axis,
+	/// then the nearest grapheme edge along the inline axis. The affinity keeps the caret on the
+	/// clicked edge where a direction boundary gives one offset two positions.
+	pub fn hit_test_caret(&self, local: [f32; 2]) -> Caret {
+		let local = local.map(|value| if value.is_finite() { value } else { 0.0 });
+		if self.lines.is_empty() {
+			return Caret::downstream(0);
+		}
+		let line = self.closest_line(self.block_coordinate(local));
+		self.hit_line_caret(line, local)
+	}
+
+	/// Caret line `(p0, p1)` at `byte_offset` with downstream affinity
+	/// ([`Self::caret_segment_for`]).
+	pub fn caret_segment(&self, byte_offset: usize) -> ([f32; 2], [f32; 2]) {
+		self.caret_segment_for(Caret::downstream(byte_offset))
+	}
+
+	/// Caret line `(p0, p1)` of `caret`, layer-local: across the line's box at the caret's
 	/// inline position (vertical bar in horizontal text, horizontal bar in vertical text; a
 	/// vertical bar over the slot between two tate-chu-yoko characters).
-	pub fn caret_segment(&self, byte_offset: usize) -> ([f32; 2], [f32; 2]) {
+	pub fn caret_segment_for(&self, caret: Caret) -> ([f32; 2], [f32; 2]) {
 		let vertical = self.is_vertical();
-		let Some(line_index) = self.line_index_at(byte_offset) else {
+		let Some(line_index) = self.line_index_at(caret.offset) else {
 			return if vertical {
 				([-DEFAULT_FONT_SIZE * 0.5, 0.0], [DEFAULT_FONT_SIZE * 0.5, 0.0])
 			} else {
@@ -132,7 +195,11 @@ impl TextLayout {
 		};
 		let line = &self.lines[line_index];
 		let (low, high) = self.line_block_extent(line);
-		match self.caret_position(line, byte_offset.min(self.text_len)) {
+		let caret = Caret {
+			offset: caret.offset.min(self.text_len),
+			..caret
+		};
+		match self.caret_position(line, caret) {
 			CaretPosition::Inline(inline) if vertical => ([low, inline], [high, inline]),
 			CaretPosition::Inline(inline) => ([inline, low], [inline, high]),
 			CaretPosition::Cross { x, inline } => ([x, inline.0], [x, inline.1]),
@@ -193,38 +260,150 @@ impl TextLayout {
 
 	/// Caret offset after moving from `byte_offset` in `direction`. `text` is the laid out text
 	/// (for grapheme and word boundaries); the result is a char boundary in `0..=text.len()`.
+	///
+	/// Offsets alone cannot tell the two positions of a direction boundary apart, so horizontal
+	/// `Left` / `Right` here step to the nearest *offset* whose downstream caret lies in that
+	/// direction (which can skip an edge inside mixed-direction lines). Use [`Self::move_caret`]
+	/// to visit every visual edge.
 	pub fn move_cursor(&self, text: &str, byte_offset: usize, direction: CursorMove) -> usize {
-		let offset = snap_char_boundary(text, byte_offset);
-		let vertical = self.is_vertical();
-		let moved = match direction {
-			CursorMove::DocStart => 0,
-			CursorMove::DocEnd => text.len(),
-			CursorMove::PrevGrapheme => prev_grapheme_boundary(text, offset),
-			CursorMove::NextGrapheme => next_grapheme_boundary(text, offset),
-			CursorMove::PrevWord => prev_word_boundary(text, offset),
-			CursorMove::NextWord => next_word_boundary(text, offset),
-			CursorMove::LineStart => self
-				.line_index_at(offset)
-				.map_or(0, |index| self.lines[index].byte_range.start),
-			CursorMove::LineEnd => self
-				.line_index_at(offset)
-				.map_or(text.len(), |index| self.line_end(index)),
-			CursorMove::Left if !vertical => self.move_visual(text, offset, false),
-			CursorMove::Right if !vertical => self.move_visual(text, offset, true),
-			CursorMove::Up if vertical => prev_grapheme_boundary(text, offset),
-			CursorMove::Down if vertical => next_grapheme_boundary(text, offset),
-			// Previous line: above (horizontal) / the column to the right (vertical).
-			CursorMove::Up | CursorMove::Right => self.move_line(offset, false).unwrap_or(0),
-			// Next line: below (horizontal) / the column to the left (vertical).
-			CursorMove::Down | CursorMove::Left => self.move_line(offset, true).unwrap_or(text.len()),
-		};
-		snap_char_boundary(text, moved)
+		match direction {
+			CursorMove::Left | CursorMove::Right if !self.is_vertical() => {
+				let offset = snap_char_boundary(text, byte_offset);
+				snap_char_boundary(
+					text,
+					self.move_visual_offset(text, offset, direction == CursorMove::Right),
+				)
+			}
+			_ => self.move_caret(text, Caret::downstream(byte_offset), direction).offset,
+		}
 	}
 
-	/// Horizontal text: the caret position nearest to the caret at `offset` on its line, to the
-	/// right (`rightward`) or left on screen. Past the line's visual end it moves to the line that
-	/// logically follows / precedes in that direction (the paragraph's direction decides which).
-	fn move_visual(&self, text: &str, offset: usize, rightward: bool) -> usize {
+	/// Caret after moving from `caret` in `direction`. `text` is the laid out text (for grapheme
+	/// and word boundaries); the result's offset is a char boundary in `0..=text.len()`.
+	///
+	/// Horizontal `Left` / `Right` visit every item edge of the line in screen order, through
+	/// right-to-left runs, so a selection extended by one step covers exactly one grapheme.
+	pub fn move_caret(&self, text: &str, caret: Caret, direction: CursorMove) -> Caret {
+		let offset = snap_char_boundary(text, caret.offset);
+		let caret = Caret { offset, ..caret };
+		let vertical = self.is_vertical();
+		let moved = match direction {
+			CursorMove::DocStart => Caret::downstream(0),
+			CursorMove::DocEnd => Caret::downstream(text.len()),
+			CursorMove::PrevGrapheme => Caret::downstream(prev_grapheme_boundary(text, offset)),
+			CursorMove::NextGrapheme => Caret::downstream(next_grapheme_boundary(text, offset)),
+			CursorMove::PrevWord => Caret::downstream(prev_word_boundary(text, offset)),
+			CursorMove::NextWord => Caret::downstream(next_word_boundary(text, offset)),
+			CursorMove::LineStart => Caret::downstream(
+				self.line_index_at(offset)
+					.map_or(0, |index| self.lines[index].byte_range.start),
+			),
+			CursorMove::LineEnd => Caret::downstream(
+				self.line_index_at(offset)
+					.map_or(text.len(), |index| self.line_end(index)),
+			),
+			CursorMove::Left if !vertical => self.move_visual_caret(text, caret, false),
+			CursorMove::Right if !vertical => self.move_visual_caret(text, caret, true),
+			CursorMove::Up if vertical => Caret::downstream(prev_grapheme_boundary(text, offset)),
+			CursorMove::Down if vertical => Caret::downstream(next_grapheme_boundary(text, offset)),
+			// Previous line: above (horizontal) / the column to the right (vertical).
+			CursorMove::Up | CursorMove::Right => self.move_line(caret, false).unwrap_or(Caret::downstream(0)),
+			// Next line: below (horizontal) / the column to the left (vertical).
+			CursorMove::Down | CursorMove::Left => self.move_line(caret, true).unwrap_or(Caret::downstream(text.len())),
+		};
+		Caret {
+			offset: snap_char_boundary(text, moved.offset),
+			..moved
+		}
+	}
+
+	/// Horizontal text: the next item edge to the right (`rightward`) or left of `caret` on its
+	/// line. Where the edges of two neighbouring items meet, the edge of the item just crossed
+	/// wins (so one step crosses exactly one item). Past the line's visual end it moves to the
+	/// line that logically follows / precedes in that direction (the paragraph's direction
+	/// decides which).
+	fn move_visual_caret(&self, text: &str, caret: Caret, rightward: bool) -> Caret {
+		let Some(index) = self.line_index_at(caret.offset) else {
+			return Caret::downstream(if rightward {
+				next_grapheme_boundary(text, caret.offset)
+			} else {
+				prev_grapheme_boundary(text, caret.offset)
+			});
+		};
+		let line = &self.lines[index];
+		let current = self.caret_position(line, caret).inline();
+		// A soft-wrapped line's end offset is drawn on the next line.
+		let wrapped = !line.is_hard_break_end && index + 1 < self.lines.len();
+		let stops: Vec<CaretStop> = self
+			.line_items(line)
+			.iter()
+			.flat_map(|item| {
+				let (left, right) = if item.rtl {
+					(Caret::upstream(item.bytes.end), Caret::downstream(item.bytes.start))
+				} else {
+					(Caret::downstream(item.bytes.start), Caret::upstream(item.bytes.end))
+				};
+				[
+					CaretStop {
+						inline: item.inline.0,
+						caret: left,
+						right_edge: false,
+					},
+					CaretStop {
+						inline: item.inline.1,
+						caret: right,
+						right_edge: true,
+					},
+				]
+			})
+			.filter(|stop| !(wrapped && stop.caret.offset == line.byte_range.end))
+			.collect();
+		let ahead = |stop: &&CaretStop| {
+			if rightward {
+				stop.inline > current + STOP_EPSILON
+			} else {
+				stop.inline < current - STOP_EPSILON
+			}
+		};
+		let nearest = stops
+			.iter()
+			.filter(ahead)
+			.map(|stop| stop.inline)
+			.reduce(|a, b| if rightward { a.min(b) } else { a.max(b) });
+		if let Some(target) = nearest {
+			let mut tied = stops.iter().filter(|stop| (stop.inline - target).abs() <= STOP_EPSILON);
+			// Rightward: the right edge of the item just crossed (first in visual order);
+			// leftward: the left edge of the item just crossed (last in visual order).
+			let chosen = if rightward {
+				tied.clone().find(|stop| stop.right_edge).or_else(|| tied.next())
+			} else {
+				tied.clone()
+					.rev()
+					.find(|stop| !stop.right_edge)
+					.or_else(|| tied.next_back())
+			};
+			if let Some(stop) = chosen {
+				return stop.caret;
+			}
+		}
+		// Visual end of the line: continue on the logically next / previous line.
+		if rightward != line.is_rtl {
+			match self.lines.get(index + 1) {
+				Some(next) => Caret::downstream(next.byte_range.start),
+				None => caret,
+			}
+		} else {
+			match index.checked_sub(1) {
+				Some(previous) => Caret::downstream(self.line_end(previous)),
+				None => caret,
+			}
+		}
+	}
+
+	/// Offset-only [`Self::move_visual_caret`] for [`Self::move_cursor`]: the offset whose
+	/// downstream caret is nearest to the caret at `offset` on its line, to the right
+	/// (`rightward`) or left on screen.
+	fn move_visual_offset(&self, text: &str, offset: usize, rightward: bool) -> usize {
 		let Some(index) = self.line_index_at(offset) else {
 			return if rightward {
 				next_grapheme_boundary(text, offset)
@@ -233,7 +412,7 @@ impl TextLayout {
 			};
 		};
 		let line = &self.lines[index];
-		let current = self.caret_position(line, offset).inline();
+		let current = self.caret_position(line, Caret::downstream(offset)).inline();
 		// A soft-wrapped line's end offset is drawn on the next line.
 		let wrapped = !line.is_hard_break_end && index + 1 < self.lines.len();
 		let mut candidates: Vec<usize> = self
@@ -247,7 +426,10 @@ impl TextLayout {
 		candidates.dedup();
 		let nearest = candidates
 			.into_iter()
-			.map(|candidate| (candidate, self.caret_position(line, candidate).inline()))
+			.map(|candidate| {
+				let inline = self.caret_position(line, Caret::downstream(candidate)).inline();
+				(candidate, inline)
+			})
 			.filter(|(_, inline)| {
 				if rightward {
 					*inline > current + EPSILON
@@ -401,8 +583,8 @@ impl TextLayout {
 		(start.min(end), start.max(end))
 	}
 
-	/// Caret offset on line `line_index` closest to `point`.
-	fn hit_line(&self, line_index: usize, point: [f32; 2]) -> usize {
+	/// Caret on line `line_index` closest to `point`.
+	fn hit_line_caret(&self, line_index: usize, point: [f32; 2]) -> Caret {
 		let line = &self.lines[line_index];
 		let items = self.line_items(line);
 		let inline = self.inline_coordinate(point);
@@ -412,36 +594,36 @@ impl TextLayout {
 				.min_by(|a, b| a.distance(inline).total_cmp(&b.distance(inline)))
 		});
 		let Some(item) = item else {
-			return line.byte_range.start;
+			return Caret::downstream(line.byte_range.start);
 		};
-		let offset = if item.tcy {
+		let caret = if item.tcy {
 			self.hit_tate_chu_yoko(item, point)
 		} else {
 			let before_middle = inline < (item.inline.0 + item.inline.1) * 0.5;
 			if before_middle != item.rtl {
-				item.bytes.start
+				Caret::downstream(item.bytes.start)
 			} else {
-				item.bytes.end
+				Caret::upstream(item.bytes.end)
 			}
 		};
-		if offset == line.byte_range.end && !line.is_hard_break_end && line_index + 1 < self.lines.len() {
+		if caret.offset == line.byte_range.end && !line.is_hard_break_end && line_index + 1 < self.lines.len() {
 			// That offset is drawn on the next line: stay before this line's last grapheme.
-			return self.line_end(line_index);
+			return Caret::downstream(self.line_end(line_index));
 		}
-		offset
+		caret
 	}
 
 	/// Hit inside a tate-chu-yoko unit: its edges near the slot ends, else between its
 	/// characters by x.
-	fn hit_tate_chu_yoko(&self, item: &Item, point: [f32; 2]) -> usize {
+	fn hit_tate_chu_yoko(&self, item: &Item, point: [f32; 2]) -> Caret {
 		let (low, high) = item.inline;
 		let band = (high - low) * TCY_EDGE_BAND;
 		let inline = point[1];
 		if inline <= low + band {
-			return item.bytes.start;
+			return Caret::downstream(item.bytes.start);
 		}
 		if inline >= high - band {
-			return item.bytes.end;
+			return Caret::upstream(item.bytes.end);
 		}
 		let x = point[0];
 		let distance = |cluster: &LaidOutCluster| {
@@ -459,26 +641,41 @@ impl TextLayout {
 			.find(|cluster| distance(cluster) == 0.0)
 			.or_else(|| clusters.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))));
 		match cluster {
-			Some(cluster) if x < cluster.bounds.center()[0] => cluster.byte_range.start,
-			Some(cluster) => cluster.byte_range.end,
-			None => item.bytes.start,
+			Some(cluster) if x < cluster.bounds.center()[0] => Caret::downstream(cluster.byte_range.start),
+			Some(cluster) => Caret::upstream(cluster.byte_range.end),
+			None => Caret::downstream(item.bytes.start),
 		}
 	}
 
-	/// Where the caret at `offset` sits on `line`.
-	fn caret_position(&self, line: &LaidOutLine, offset: usize) -> CaretPosition {
+	/// Where `caret` sits on `line`. Downstream prefers the item starting at the offset, upstream
+	/// the item ending there; an offset inside an item is interpolated either way.
+	fn caret_position(&self, line: &LaidOutLine, caret: Caret) -> CaretPosition {
+		let offset = caret.offset;
 		let items = self.line_items(line);
-		if let Some(item) = items.iter().find(|item| item.bytes.start == offset) {
-			return CaretPosition::Inline(item.leading());
-		}
-		if let Some(item) = items
-			.iter()
-			.find(|item| item.bytes.start < offset && offset < item.bytes.end)
-		{
-			return self.caret_inside(item, offset);
-		}
-		if let Some(item) = items.iter().find(|item| item.bytes.end == offset) {
-			return CaretPosition::Inline(item.trailing());
+		let starting = || {
+			items
+				.iter()
+				.find(|item| item.bytes.start == offset)
+				.map(|item| CaretPosition::Inline(item.leading()))
+		};
+		let ending = || {
+			items
+				.iter()
+				.find(|item| item.bytes.end == offset)
+				.map(|item| CaretPosition::Inline(item.trailing()))
+		};
+		let inside = || {
+			items
+				.iter()
+				.find(|item| item.bytes.start < offset && offset < item.bytes.end)
+				.map(|item| self.caret_inside(item, offset))
+		};
+		let found = match caret.affinity {
+			CaretAffinity::Downstream => starting().or_else(inside).or_else(ending),
+			CaretAffinity::Upstream => ending().or_else(inside).or_else(starting),
+		};
+		if let Some(position) = found {
+			return position;
 		}
 		let first = items.iter().min_by_key(|item| item.bytes.start);
 		let last = items.iter().max_by_key(|item| item.bytes.end);
@@ -542,14 +739,14 @@ impl TextLayout {
 
 	/// Caret on the previous / next line at the current inline position; `None` past the
 	/// first / last line.
-	fn move_line(&self, offset: usize, forward: bool) -> Option<usize> {
-		let current = self.line_index_at(offset)?;
+	fn move_line(&self, caret: Caret, forward: bool) -> Option<Caret> {
+		let current = self.line_index_at(caret.offset)?;
 		let target = if forward {
 			current.checked_add(1).filter(|index| *index < self.lines.len())?
 		} else {
 			current.checked_sub(1)?
 		};
-		let inline = self.caret_position(&self.lines[current], offset).inline();
+		let inline = self.caret_position(&self.lines[current], caret).inline();
 		let (low, high) = self.line_block_extent(&self.lines[target]);
 		let block = (low + high) * 0.5;
 		let point = if self.is_vertical() {
@@ -557,7 +754,7 @@ impl TextLayout {
 		} else {
 			[inline, block]
 		};
-		Some(self.hit_line(target, point))
+		Some(self.hit_line_caret(target, point))
 	}
 }
 
@@ -1112,5 +1309,135 @@ mod tests {
 		assert_eq!(tcy.move_cursor(tcy_text, 0, CursorMove::Left), 9);
 		assert_eq!(tcy.move_cursor(tcy_text, 15, CursorMove::Right), 5);
 		assert_eq!(tcy.move_cursor(tcy_text, 3, CursorMove::Down), 4);
+	}
+
+	/// Every distinct item edge of `line`, left to right.
+	fn visual_edges(result: &TextLayout, line: usize) -> Vec<f32> {
+		let mut edges: Vec<f32> = result
+			.line_items(&result.lines[line])
+			.iter()
+			.flat_map(|item| [item.inline.0, item.inline.1])
+			.collect();
+		edges.sort_by(f32::total_cmp);
+		edges.dedup_by(|a, b| (*a - *b).abs() <= STOP_EPSILON);
+		edges
+	}
+
+	#[test]
+	fn move_caret_visits_every_edge_of_mixed_direction_lines() {
+		let catalog = catalog();
+		let text = "abc אבג def";
+		let result = layout(&horizontal(text), &catalog);
+		assert_eq!(result.lines.len(), 1);
+		assert!(!result.lines[0].is_rtl);
+		let edges = visual_edges(&result, 0);
+		assert_eq!(edges.len(), 12, "11 graphemes, 12 edges: {edges:?}");
+		let x = |caret: Caret| result.caret_segment_for(caret).0[0];
+
+		// Right from the start: every edge once, strictly left to right.
+		let mut caret = Caret::downstream(0);
+		let mut xs = vec![x(caret)];
+		let mut carets = vec![caret];
+		loop {
+			let next = result.move_caret(text, caret, CursorMove::Right);
+			if next == caret {
+				break;
+			}
+			assert!(x(next) > x(caret) + STOP_EPSILON, "{caret:?} → {next:?}");
+			xs.push(x(next));
+			carets.push(next);
+			caret = next;
+		}
+		assert_eq!(xs.len(), edges.len(), "{carets:?}");
+		for (visited, edge) in xs.iter().zip(&edges) {
+			assert!(close(*visited, *edge), "{xs:?} vs {edges:?}");
+		}
+		// Each step crosses exactly one grapheme: the run "ג ב א" is entered at ג's left edge.
+		assert_eq!(carets[4], Caret::upstream(4));
+		assert_eq!(carets[5], Caret::downstream(8));
+		assert_eq!(carets[7], Caret::downstream(4));
+		assert_eq!(caret, Caret::upstream(text.len()));
+
+		// Left from the end: the same edges in reverse.
+		let mut caret = result.move_caret(text, Caret::downstream(5), CursorMove::DocEnd);
+		let mut back = vec![x(caret)];
+		loop {
+			let next = result.move_caret(text, caret, CursorMove::Left);
+			if next == caret {
+				break;
+			}
+			assert!(x(next) < x(caret) - STOP_EPSILON, "{caret:?} → {next:?}");
+			back.push(x(next));
+			caret = next;
+		}
+		assert_eq!(back.len(), edges.len());
+		for (visited, edge) in back.iter().zip(edges.iter().rev()) {
+			assert!(close(*visited, *edge), "{back:?} vs {edges:?}");
+		}
+		assert_eq!(caret, Caret::downstream(0));
+	}
+
+	#[test]
+	fn clicked_direction_boundary_keeps_its_position() {
+		let catalog = catalog();
+		let text = "abc אבג def";
+		let result = layout(&horizontal(text), &catalog);
+		let y = result.lines[0].bounds.center()[1];
+		let items = result.line_items(&result.lines[0]);
+		// ג (bytes 8..10) is the visually first letter of the run, right after the space.
+		let gimel = items.iter().find(|item| item.bytes == (8..10)).unwrap();
+		let space = items.iter().find(|item| item.bytes == (3..4)).unwrap();
+		assert!(gimel.rtl && close(space.inline.1, gimel.inline.0));
+		let edge = gimel.inline.0;
+		let width = gimel.inline.1 - gimel.inline.0;
+
+		// The left half of ג and the right half of the space both hit that edge, and the caret
+		// is drawn there, not at the run's far (logical start) side.
+		for clicked in [edge + width * 0.2, edge - (space.inline.1 - space.inline.0) * 0.2] {
+			let caret = result.hit_test_caret([clicked, y]);
+			let drawn = result.caret_segment_for(caret).0[0];
+			assert!(close(drawn, edge), "{clicked}: {caret:?} drawn at {drawn}, edge {edge}");
+		}
+		assert_eq!(result.hit_test_caret([edge + width * 0.2, y]), Caret::upstream(10));
+		assert_eq!(result.hit_test_caret([edge - 0.5, y]), Caret::upstream(4));
+		// Downstream rendering of those offsets is the run's right side / the second space.
+		assert!(result.caret_segment(4).0[0] > edge + width * 2.0);
+		// Up / Down keep the clicked position (single line: document ends).
+		assert_eq!(
+			result.move_caret(text, Caret::upstream(10), CursorMove::Down),
+			Caret::downstream(text.len())
+		);
+	}
+
+	#[test]
+	fn caret_affinity_on_wrapped_and_vertical_text() {
+		let catalog = catalog();
+		let text = "alpha beta gamma";
+		let result = layout(&area(horizontal(text), 80.0, 400.0), &catalog);
+		assert!(result.lines.len() > 1);
+		let first = &result.lines[0];
+		// Clicking past the end of a soft-wrapped line stays on it.
+		let y = first.bounds.center()[1];
+		let caret = result.hit_test_caret([1000.0, y]);
+		assert_eq!(caret, Caret::downstream(first.byte_range.end - 1));
+		// Right at a wrapped line's visual end continues at the next line's start.
+		let end = result.move_caret(text, Caret::downstream(0), CursorMove::LineEnd);
+		let mut caret = end;
+		caret = result.move_caret(text, caret, CursorMove::Right);
+		assert!(caret.offset > end.offset);
+		let next = result.move_caret(text, caret, CursorMove::Right);
+		assert_ne!(next.offset, first.byte_range.end, "{next:?}");
+
+		// Vertical text keeps offset semantics.
+		let text = "abc def\nabc def";
+		let result = layout(&vertical(text), &catalog);
+		assert_eq!(
+			result.move_caret(text, Caret::downstream(0), CursorMove::Down),
+			Caret::downstream(1)
+		);
+		assert_eq!(
+			result.move_caret(text, Caret::downstream(2), CursorMove::Left).offset,
+			10
+		);
 	}
 }

@@ -566,3 +566,214 @@ fn decorations_follow_moving_characters() {
 	assert!(frame.at(x, y)[3] < 0.01, "the underline moved away");
 	assert!(frame.at(x, y + 30)[3] > 0.5, "it moved with the text");
 }
+
+/// Canvas row just below glyph `glyph`'s ink and the middle column of its stem.
+fn below_stem(frame: &Frame, glyph: usize) -> (i32, i32) {
+	let ink = glyph_ink_bounds(&frame.layout.glyphs[glyph]).unwrap();
+	let [_, bottom] = frame.canvas([ink.min_x, ink.max_y]);
+	let (_, first, last) = stem(frame, glyph);
+	((first + last) / 2, bottom)
+}
+
+#[test]
+fn nearly_invisible_neighbour_leaves_no_hole_in_a_drop_stroke() {
+	let bare = render_at(&document("HH", 96.0), 0.0);
+	let shift = bare.layout.glyphs[1].x - bare.layout.glyphs[0].x;
+	let (y, first, last) = stem(&bare, 1);
+	let mut text = document("HH", 96.0);
+	text.appearance.fill = FillStyle::Solid(WHITE);
+	// The first H's hard shadow lands exactly on the second H.
+	text.appearance.strokes = vec![TextStroke {
+		color: RED,
+		width: 2.0,
+		position: StrokePosition::Outside,
+		offset: [shift, 0.0],
+		..TextStroke::default()
+	}];
+	let text = with_animator(text, |animator| {
+		animator.selector.start = 50.0;
+		animator.properties.opacity = Some(0.001);
+	});
+	let frame = render_at(&text, 0.0);
+	assert_eq!(frame.matrix, bare.matrix);
+	for x in first + 1..last {
+		let pixel = frame.at(x, y);
+		assert!(
+			is_close(pixel, RED),
+			"x={x}: {pixel:?} (hole under the invisible glyph?)"
+		);
+	}
+}
+
+#[test]
+fn center_stroke_never_bleeds_through_a_fading_fill() {
+	let plain = render_at(&document("I", 160.0), 0.0);
+	let (y, edge, right) = stem(&plain, 0);
+	assert!(right - edge > 6);
+	for paint_order in [PaintOrder::FillOverStroke, PaintOrder::StrokeOverFill] {
+		let mut text = document("I", 160.0);
+		text.appearance.strokes = vec![TextStroke {
+			color: RED,
+			width: 8.0,
+			position: StrokePosition::Center,
+			..TextStroke::default()
+		}];
+		text.appearance.paint_order = paint_order;
+		let text = with_animator(text, |animator| animator.properties.opacity = Some(0.5));
+		let frame = render_at(&text, 0.0);
+		// Inside the stroke's inner half: the fill covers it (fill over stroke) or the stroke
+		// covers the fill (stroke over fill), both at the group opacity.
+		let pixel = frame.at(edge + 1, y);
+		let expected = match paint_order {
+			PaintOrder::FillOverStroke => [0.5, 0.5, 0.5, 0.5],
+			PaintOrder::StrokeOverFill => [0.5, 0.0, 0.0, 0.5],
+		};
+		assert!(
+			pixel
+				.iter()
+				.zip(expected)
+				.all(|(value, expected)| (value - expected).abs() < 0.02),
+			"{paint_order:?}: {pixel:?}"
+		);
+		// Deep inside the glyph only the fill shows.
+		let middle = frame.at((edge + right) / 2, y);
+		assert!(
+			middle.iter().all(|value| (value - 0.5).abs() < 0.02),
+			"{paint_order:?}: {middle:?}"
+		);
+	}
+}
+
+#[test]
+fn fading_glyphs_composite_with_exact_group_opacity() {
+	for (position, paint_order) in [
+		(StrokePosition::Outside, PaintOrder::FillOverStroke),
+		(StrokePosition::Outside, PaintOrder::StrokeOverFill),
+		(StrokePosition::Center, PaintOrder::FillOverStroke),
+		(StrokePosition::Center, PaintOrder::StrokeOverFill),
+	] {
+		let mut text = document("Ag", 96.0);
+		text.appearance.fill = FillStyle::Solid(GREEN);
+		text.appearance.paint_order = paint_order;
+		text.appearance.strokes = vec![TextStroke {
+			color: RED,
+			width: 5.0,
+			position,
+			..TextStroke::default()
+		}];
+		text.appearance.background = TextBackground {
+			enabled: true,
+			color: [0.0, 0.0, 1.0, 0.5],
+			padding: [12.0; 4],
+			..TextBackground::default()
+		};
+		let opaque = render_at(&text, 0.0);
+		let backdrop = render_at(&with_animator(text.clone(), |a| a.properties.opacity = Some(0.0)), 0.0);
+		let opacity = 0.5;
+		let faded = render_at(&with_animator(text, |a| a.properties.opacity = Some(opacity)), 0.0);
+		assert_eq!(opaque.matrix, faded.matrix);
+		// The glyph group (fill, strokes and their anti-aliased edges) composited at `o` over
+		// the backdrop: `o · group + (1 − o · group alpha) · B = o · opaque + (1 − o) · B`.
+		let mut checked = 0;
+		for ([x, y], pixel) in faded.pixels() {
+			let expected: Vec<f32> = (0..4)
+				.map(|channel| opacity * opaque.at(x, y)[channel] + (1.0 - opacity) * backdrop.at(x, y)[channel])
+				.collect();
+			for channel in 0..4 {
+				assert!(
+					(pixel[channel] - expected[channel]).abs() < 0.012,
+					"{position:?} {paint_order:?} ({x}, {y}): {pixel:?} vs {expected:?}"
+				);
+			}
+			checked += 1;
+		}
+		assert!(checked > 1000);
+	}
+}
+
+#[test]
+fn zero_width_drop_stroke_draws_no_silhouette_for_unwidened_glyphs() {
+	let bare = render_at(&document("II", 160.0), 0.0);
+	let mut text = document("II", 160.0);
+	text.appearance.strokes = vec![TextStroke {
+		color: RED,
+		width: 0.0,
+		position: StrokePosition::Outside,
+		offset: [0.0, 40.0],
+		..TextStroke::default()
+	}];
+	// Only the first I gets a stroke width, so only it casts a drop silhouette.
+	let text = with_animator(text, |animator| {
+		animator.selector.end = 50.0;
+		animator.properties.stroke_width = Some(2.0);
+	});
+	let frame = render_at(&text, 0.0);
+	assert_eq!(frame.matrix, bare.matrix);
+	let (x, bottom) = below_stem(&bare, 0);
+	assert!(
+		is_close(frame.at(x, bottom + 20), RED),
+		"{:?}",
+		frame.at(x, bottom + 20)
+	);
+	let (x, bottom) = below_stem(&bare, 1);
+	assert_eq!(frame.at(x, bottom + 20), [0.0; 4], "second I has no stroke");
+}
+
+#[test]
+fn shrink_to_fit_scales_stroke_offsets_and_animated_widths() {
+	use crate::model::paragraph::{BoxMode, OverflowMode};
+	let shrunk = |text: &str| {
+		let mut document = document(text, 160.0);
+		document.paragraph.box_mode = BoxMode::Area {
+			width: 200.0,
+			height: 80.0,
+			overflow: OverflowMode::ShrinkToFit,
+		};
+		document
+	};
+	let bare = render_at(&shrunk("IIII"), 0.0);
+	let scale = bare.layout.shrink_scale;
+	assert!(scale < 0.6, "shrinks: {scale}");
+
+	// Drop stroke offset: 40 px at full size, `40 · scale` once shrunk.
+	let mut text = shrunk("IIII");
+	text.appearance.strokes = vec![TextStroke {
+		color: RED,
+		width: 1.0,
+		position: StrokePosition::Outside,
+		offset: [0.0, 40.0],
+		..TextStroke::default()
+	}];
+	let frame = render_at(&text, 0.0);
+	let (x, bottom) = below_stem(&bare, 0);
+	let reach = (40.0 * scale).round() as i32;
+	assert!(
+		is_close(frame.at(x, bottom + reach - 3), RED),
+		"{:?}",
+		frame.at(x, bottom + reach - 3)
+	);
+	assert_eq!(frame.at(x, bottom + reach + 4)[3], 0.0, "offset not scaled");
+
+	// Animated width: 12 px at full size, `12 · scale` once shrunk (outside the outline).
+	let mut text = shrunk("IIII");
+	text.appearance.strokes = vec![TextStroke {
+		color: RED,
+		width: 0.0,
+		position: StrokePosition::Outside,
+		..TextStroke::default()
+	}];
+	let text = with_animator(text, |animator| animator.properties.stroke_width = Some(12.0));
+	let frame = render_at(&text, 0.0);
+	let (y, edge, _) = stem(&bare, 0);
+	let width = 12.0 * scale;
+	assert!(
+		is_close(frame.at(edge - (width * 0.5) as i32 - 1, y), RED),
+		"{:?}",
+		frame.at(edge - (width * 0.5) as i32 - 1, y)
+	);
+	assert_eq!(
+		frame.at(edge - width.ceil() as i32 - 3, y)[3],
+		0.0,
+		"animated width not scaled"
+	);
+}

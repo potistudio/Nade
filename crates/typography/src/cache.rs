@@ -591,6 +591,12 @@ fn layout_bytes(layout: &TextLayout) -> usize {
 			.sum::<usize>()
 }
 
+/// Approximate bytes a [`LayoutCacheKey`] costs the cache: its encoded inputs (text, spans,
+/// kerning, font names, variations, …) held twice, once by the slot and once by the index.
+fn layout_key_bytes(key: &LayoutCacheKey) -> usize {
+	2 * (size_of::<LayoutCacheKey>() + key.data.len())
+}
+
 /// Bounded LRU of shaped [`TextLayout`]s (see the [module docs](self)).
 pub struct TextLayoutCache {
 	inner: Mutex<Lru<LayoutCacheKey, Arc<TextLayout>>>,
@@ -641,7 +647,8 @@ impl TextLayoutCache {
 		}
 		// Shaped outside the lock: other threads keep hitting meanwhile.
 		let layout = Arc::new(layout_text(evaluated, catalog));
-		lock(&self.inner).insert(key, layout.clone(), layout_bytes(&layout));
+		let bytes = layout_bytes(&layout) + layout_key_bytes(&key);
+		lock(&self.inner).insert(key, layout.clone(), bytes);
 		layout
 	}
 
@@ -933,7 +940,9 @@ mod tests {
 		assert_eq!(lock(&default.inner).max_bytes, DEFAULT_LAYOUT_CACHE_BYTES);
 		const { assert!(DEFAULT_LAYOUT_CACHE_BYTES < usize::MAX) };
 
-		let one = layout_bytes(&layout_text(&evaluated("Hello 0"), catalog()));
+		let first = evaluated("Hello 0");
+		let one =
+			layout_bytes(&layout_text(&first, catalog())) + layout_key_bytes(&LayoutCacheKey::new(&first, catalog()));
 		// Room for about three layouts of this size, far fewer than the entry limit.
 		let cache = TextLayoutCache::with_budget(64, one * 3 + one / 2);
 		let texts: Vec<String> = (0..8).map(|index| format!("Hello {index}")).collect();
@@ -956,6 +965,12 @@ mod tests {
 		let layout = tiny.get_or_layout(&evaluated("Hello"), catalog());
 		assert_eq!(layout.glyphs.len(), 5);
 		assert_eq!(tiny.stats().entries, 0);
+
+		// Keys are accounted: a long text costs at least its bytes (twice) on top of the layout.
+		let long = "x".repeat(4096);
+		let cache = TextLayoutCache::default();
+		let layout = cache.get_or_layout(&evaluated(&long), catalog());
+		assert!(cache.stats().bytes >= layout_bytes(&layout) + 2 * long.len());
 	}
 
 	#[test]

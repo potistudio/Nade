@@ -25,7 +25,7 @@ use skrifa::instance::{Location, Size};
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::layout::LangSys;
 use skrifa::{FontRef, MetadataProvider};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::font_catalog::{FontCatalog, FontKey, ResolvedFont, ResolvedFontData};
@@ -119,6 +119,65 @@ pub fn paragraph_is_rtl(text: &str) -> bool {
 		.paragraphs
 		.first()
 		.is_some_and(|paragraph| paragraph.level.is_rtl())
+}
+
+/// UAX #9 resolution of one paragraph (text without hard line breaks), computed once and shared
+/// by every line the paragraph wraps into.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParagraphBidi {
+	/// Resolved embedding level of every byte (rules up to I2, before the line rules).
+	pub levels: Vec<Level>,
+	/// Original bidi class of every byte (for rule L1).
+	pub classes: Vec<BidiClass>,
+	/// Paragraph embedding level (rules P2 / P3: the first strong character).
+	pub base_level: Level,
+}
+
+impl ParagraphBidi {
+	pub fn new(text: &str) -> Self {
+		let info = BidiInfo::new(text, None);
+		let base_level = info
+			.paragraphs
+			.first()
+			.map_or(Level::ltr(), |paragraph| paragraph.level);
+		Self {
+			levels: info.levels,
+			classes: info.original_classes,
+			base_level,
+		}
+	}
+
+	/// Levels of the line `range` (byte offsets into the paragraph text) after rule L1: segment
+	/// and paragraph separators, and whitespace / isolate controls before them or at the line
+	/// end, take the paragraph level.
+	pub fn line_levels(&self, range: Range<usize>) -> Vec<Level> {
+		let range = range.start.min(self.levels.len())..range.end.min(self.levels.len());
+		let mut levels = self.levels[range.clone()].to_vec();
+		reset_line_levels(&self.classes[range], &mut levels, self.base_level);
+		levels
+	}
+}
+
+/// UAX #9 rule L1 over one line. Characters removed by rule X9 (embedding controls, boundary
+/// neutrals) join the whitespace sequences around them.
+fn reset_line_levels(classes: &[BidiClass], levels: &mut [Level], base: Level) {
+	use BidiClass::{B, BN, FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO, S, WS};
+	let mut trailing: Option<usize> = None;
+	for (index, class) in classes.iter().enumerate() {
+		match class {
+			WS | FSI | LRI | RLI | PDI | BN | LRE | RLE | LRO | RLO | PDF => {
+				trailing.get_or_insert(index);
+			}
+			S | B => {
+				let start = trailing.take().unwrap_or(index);
+				levels[start..=index].fill(base);
+			}
+			_ => trailing = None,
+		}
+	}
+	if let Some(start) = trailing {
+		levels[start..].fill(base);
+	}
 }
 
 /// Effective styles of `text`, one entry per style span boundary segment, plus the automatic
@@ -282,20 +341,32 @@ impl Item {
 
 /// Shapes `text[range]` (which must not contain a line break).
 ///
-/// `paragraph_rtl` is the base direction of the paragraph the line belongs to: a soft-wrapped
-/// line keeps its paragraph's direction even when it starts with a character of the other one.
-/// `None` detects it from the line itself (a whole paragraph).
+/// `paragraph_bidi` is `(levels, paragraph level)` of the paragraph the line belongs to: one
+/// level per byte of the line, already resolved over the whole paragraph with the line rule L1
+/// applied ([`ParagraphBidi::line_levels`]), so a soft-wrapped line keeps its paragraph's
+/// direction, embeddings, overrides, isolates and neutral context across the break. `None`
+/// resolves the line on its own as a whole paragraph. Ignored in vertical text.
 pub fn shape_line(
 	evaluated: &EvaluatedText,
 	styles: &StyleTable,
 	range: Range<usize>,
-	paragraph_rtl: Option<bool>,
+	paragraph_bidi: Option<(&[Level], Level)>,
 	context: &mut ShapeContext<'_>,
 ) -> ShapedLine {
 	let text = &evaluated.text;
 	let vertical = evaluated.paragraph.writing_mode == WritingMode::VerticalRl;
 	let line_text = &text[range.clone()];
-	let is_rtl = !vertical && paragraph_rtl.unwrap_or_else(|| paragraph_is_rtl(line_text));
+	let own_bidi;
+	let (levels, base_level): (&[Level], Level) = if vertical {
+		(&[], Level::ltr())
+	} else if let Some(bidi) = paragraph_bidi {
+		bidi
+	} else {
+		let bidi = ParagraphBidi::new(line_text);
+		own_bidi = (bidi.line_levels(0..line_text.len()), bidi.base_level);
+		(&own_bidi.0, own_bidi.1)
+	};
+	let is_rtl = !vertical && base_level.is_rtl();
 	if line_text.is_empty() {
 		return ShapedLine {
 			range,
@@ -303,13 +374,6 @@ pub fn shape_line(
 			..ShapedLine::default()
 		};
 	}
-
-	let levels = if vertical {
-		Vec::new()
-	} else {
-		let base = if is_rtl { Level::rtl() } else { Level::ltr() };
-		BidiInfo::new(line_text, Some(base)).levels
-	};
 
 	let mut items: Vec<Item> = Vec::with_capacity(line_text.len());
 	let mut previous_font: Option<ResolvedFontData> = None;

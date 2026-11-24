@@ -33,7 +33,7 @@ pub use cache::{
 pub use font_catalog::{
 	FontBytes, FontCatalog, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
 };
-pub use interactive::{CursorMove, EMPTY_LINE_SELECTION_RATIO};
+pub use interactive::{Caret, CaretAffinity, CursorMove, EMPTY_LINE_SELECTION_RATIO};
 pub use layout::{
 	GlyphOrientation, LaidOutCluster, LaidOutGlyph, LaidOutLine, MIN_SHRINK_SCALE, Rect, TextLayout, glyph_ink_bounds,
 	layout_text,
@@ -43,4 +43,4 @@ pub use rasterizer::{
 	GlyphMask, MaskStyle, TextLayer, composite_mask, glyph_outline, rasterize_glyph_mask, rasterize_text_to_rgba,
 	render_text_layer, render_text_layer_cached,
 };
-pub use srt::{SubtitleClip, SubtitleCue, cues_to_clips, cues_to_source_text_document, parse_srt};
+pub use srt::{SubtitleClip, SubtitleCue, cues_to_clips, cues_to_source_text_document, is_valid_cue, parse_srt};

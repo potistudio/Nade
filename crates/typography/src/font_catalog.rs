@@ -17,10 +17,11 @@ use crate::model::font::{DEFAULT_FONT_FAMILY, FontSpec, FontTag, is_bundled_font
 
 /// Shared, immutable font file contents.
 ///
-/// Font files on disk are memory mapped (never copied to the heap: a 180 MB emoji collection
-/// costs address space only, and the pages of tables that are never read are never loaded);
-/// embedded fonts point straight at the binary. Cloning shares the same bytes; two `FontBytes`
-/// are the same face data exactly when [`FontBytes::address`] is equal.
+/// Large font files inside the operating system's read-only font directories are memory mapped
+/// (a 180 MB emoji collection costs address space only, and pages of tables that are never read
+/// are never loaded); every other file is read onto the heap once, and embedded fonts point
+/// straight at the binary. Cloning shares the same bytes; two `FontBytes` are the same face data
+/// exactly when [`FontBytes::address`] is equal.
 #[derive(Clone)]
 pub struct FontBytes {
 	data: Arc<dyn AsRef<[u8]> + Send + Sync>,
@@ -44,12 +45,20 @@ impl FontBytes {
 		}
 	}
 
-	/// Memory maps the font file at `path`, falling back to reading it when it cannot be mapped.
+	/// Loads the font file at `path`: memory mapped when it is a large file in an OS-managed,
+	/// read-only font directory ([`MIN_MAPPED_FONT_BYTES`], [`is_system_readonly_font_path`]),
+	/// otherwise read onto the heap (also the fallback when mapping fails).
 	pub fn from_file(path: &Path) -> std::io::Result<Self> {
-		let file = std::fs::File::open(path)?;
-		// SAFETY: the mapping is read only. Like `fontdb` (which maps the same system font
-		// files), this assumes font files are not truncated while the app runs; a file replaced
-		// through a rename keeps the mapped (old) inode alive.
+		let canonical = path.canonicalize()?;
+		let file = std::fs::File::open(&canonical)?;
+		let len = file.metadata()?.len();
+		if len < MIN_MAPPED_FONT_BYTES || !is_system_readonly_font_path(&canonical) {
+			return std::fs::read(&canonical).map(Self::from_vec);
+		}
+		// SAFETY: a mapping is only UB-free while nobody truncates or rewrites the file in place.
+		// It is restricted to the OS font directories above, which only the system (updates and
+		// asset downloads, replacing files by rename, which keeps the mapped inode alive) writes;
+		// user and project font files, which apps and users edit freely, are always heap copies.
 		match unsafe { memmap2::Mmap::map(&file) } {
 			Ok(map) => Ok(Self {
 				data: Arc::new(map),
@@ -57,7 +66,7 @@ impl FontBytes {
 			}),
 			Err(error) => {
 				log::debug!("Cannot map font {}: {error}; reading it", path.display());
-				std::fs::read(path).map(Self::from_vec)
+				std::fs::read(&canonical).map(Self::from_vec)
 			}
 		}
 	}
@@ -103,6 +112,41 @@ impl fmt::Debug for FontBytes {
 			.field("len", &self.as_slice().len())
 			.field("mapped", &self.mapped)
 			.finish()
+	}
+}
+
+/// Smaller font files are read onto the heap: mapping saves little for them.
+pub const MIN_MAPPED_FONT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `path` (already canonical) lies inside a font directory managed read-only by the operating
+/// system: `/System/Library/Fonts` and `/System/Library/AssetsV2` on macOS,
+/// `/usr/share/fonts` and `/usr/local/share/fonts` on Linux, `%SystemRoot%\Fonts` on Windows.
+pub fn is_system_readonly_font_path(path: &Path) -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		path.starts_with("/System/Library/Fonts") || path.starts_with("/System/Library/AssetsV2")
+	}
+	#[cfg(windows)]
+	{
+		let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+		let normalize = |path: &Path| {
+			let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+			// `canonicalize` yields verbatim (`\\?\C:\…`) paths.
+			text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
+		};
+		let fonts = normalize(&root.join("Fonts"));
+		let path = normalize(path);
+		path.strip_prefix(fonts.as_str())
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+	}
+	#[cfg(all(unix, not(target_os = "macos")))]
+	{
+		path.starts_with("/usr/share/fonts") || path.starts_with("/usr/local/share/fonts")
+	}
+	#[cfg(not(any(unix, windows)))]
+	{
+		let _ = path;
+		false
 	}
 }
 
@@ -293,8 +337,11 @@ pub struct FontCatalog {
 	data_by_path: RwLock<HashMap<PathBuf, FontBytes>>,
 	custom_faces: RwLock<HashMap<PathBuf, Option<Arc<CustomFace>>>>,
 	char_cache: RwLock<HashMap<CharCacheKey, Option<ResolvedFontData>>>,
-	/// [`ResolvedFontData::can_draw`] of primary faces, per face and character.
-	drawable_cache: RwLock<HashMap<(FontKey, u32, char), bool>>,
+	/// [`ResolvedFontData::can_draw`] of primary faces with bitmap / color tables, keyed by
+	/// `(FontBytes::address, face index, character)`.
+	drawable_cache: RwLock<HashMap<(usize, u32, char), bool>>,
+	/// [`font_has_bitmap_or_color_tables`] per `(FontBytes::address, face index)`.
+	color_table_cache: RwLock<HashMap<(usize, u32), bool>>,
 	scan_cache: RwLock<HashMap<char, Option<ID>>>,
 	scan_order: OnceLock<Vec<ID>>,
 }
@@ -405,6 +452,7 @@ impl FontCatalog {
 			custom_faces: RwLock::new(HashMap::new()),
 			char_cache: RwLock::new(HashMap::new()),
 			drawable_cache: RwLock::new(HashMap::new()),
+			color_table_cache: RwLock::new(HashMap::new()),
 			scan_cache: RwLock::new(HashMap::new()),
 			scan_order: OnceLock::new(),
 		}
@@ -564,8 +612,9 @@ impl FontCatalog {
 		found
 	}
 
-	/// [`ResolvedFontData::can_draw`] of a primary face, cached per face and character (the
-	/// charmap lookup alone decides for characters the face has no glyph for).
+	/// [`ResolvedFontData::can_draw`] of a primary face. Pure vector faces decide from the
+	/// charmap alone; faces with bitmap / color tables are cached per face and character. Keys are
+	/// the shared byte address, so lookups never clone the face's path.
 	pub fn primary_can_draw(&self, primary: &ResolvedFontData, ch: char) -> bool {
 		if !primary.has_glyph(ch) {
 			return false;
@@ -573,7 +622,20 @@ impl FontCatalog {
 		if is_inkless(ch) {
 			return true;
 		}
-		let key = (primary.key.clone(), primary.face_index, ch);
+		let address = primary.data.address();
+		let face = (address, primary.face_index);
+		let has_color = read_lock(&self.color_table_cache).get(&face).copied();
+		let has_color = has_color.unwrap_or_else(|| {
+			let has_color = primary
+				.font_ref()
+				.is_some_and(|font| font_has_bitmap_or_color_tables(&font));
+			write_lock(&self.color_table_cache).insert(face, has_color);
+			has_color
+		});
+		if !has_color {
+			return true;
+		}
+		let key = (address, primary.face_index, ch);
 		if let Some(cached) = read_lock(&self.drawable_cache).get(&key) {
 			return *cached;
 		}
@@ -825,13 +887,22 @@ fn nominal_glyph(font: &FontRef<'_>, ch: char) -> Option<u32> {
 		.filter(|glyph| *glyph != 0)
 }
 
-/// `ch` maps to a glyph the vector rasterizer can draw: a non-empty outline, or any glyph for
-/// characters drawn without ink.
+/// `ch` maps to a glyph the vector rasterizer can draw. In a pure vector font every mapped glyph
+/// counts (an empty outline is that glyph's intended rendering, e.g. U+2800 BRAILLE PATTERN
+/// BLANK); a font with bitmap or color tables needs a non-empty outline, or a character drawn
+/// without ink, since its outlines may be empty placeholders for bitmaps.
 fn can_draw(font: &FontRef<'_>, ch: char) -> bool {
 	let Some(glyph) = nominal_glyph(font, ch) else {
 		return false;
 	};
-	is_inkless(ch) || glyph_has_outline(font, glyph)
+	!font_has_bitmap_or_color_tables(font) || is_inkless(ch) || glyph_has_outline(font, glyph)
+}
+
+/// The face carries bitmap (`sbix` / `CBDT` / `EBDT`) or color (`COLR` / `SVG `) glyph tables.
+fn font_has_bitmap_or_color_tables(font: &FontRef<'_>) -> bool {
+	[*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
+		.iter()
+		.any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
 }
 
 /// The glyph has at least one outline drawing command (`glyf` / `CFF` / `CFF2`). Bitmap-only
@@ -884,6 +955,7 @@ pub(crate) fn is_inkless(ch: char) -> bool {
 			u32::from(ch),
 			0x00AD
 				| 0x034F | 0x061C
+				| 0x2800
 				| 0x115F..=0x1160
 				| 0x17B4..=0x17B5
 				| 0x180B..=0x180F
@@ -1124,13 +1196,14 @@ mod tests {
 	}
 
 	#[test]
-	fn font_bytes_are_never_heap_copies() {
+	fn font_bytes_are_shared_and_mapped_only_for_large_system_files() {
 		let catalog = catalog();
 		// Embedded fonts point straight at the binary.
 		let default = &catalog.default_font().data.data;
 		assert_eq!(default.as_slice().as_ptr(), EMBEDDED_FONTS[0].1.as_ptr());
 		assert_eq!(default.len(), EMBEDDED_FONTS[0].1.len());
-		// Font files are memory mapped, and every face of a file shares one mapping.
+		// User font files are heap copies (never mapped: they may be rewritten in place), and
+		// every face of a file shares that one copy.
 		let path = std::env::temp_dir().join(format!("nade_typography_mapped_{}.ttf", std::process::id()));
 		std::fs::write(&path, EMBEDDED_FONTS[1].1).unwrap();
 		let spec = FontSpec {
@@ -1139,22 +1212,62 @@ mod tests {
 		};
 		let first = catalog.resolve_font(&spec);
 		let second = catalog.resolve_font(&spec);
+		assert!(!FontBytes::from_file(&path).unwrap().is_mapped());
 		let _ = std::fs::remove_file(&path);
-		assert!(first.data.data.is_mapped(), "{:?}", first.data.data);
+		assert!(!first.data.data.is_mapped(), "{:?}", first.data.data);
 		assert_eq!(first.data.data.address(), second.data.data.address());
 		assert!(first.data.has_glyph('A'));
 
-		// System faces (when there are any) are mapped too.
+		// System faces are mapped exactly when large and inside the OS font directories.
 		let global = FontCatalog::global();
-		for ch in ['あ', 'Ж', '→'] {
+		for ch in ['あ', 'Ж', '→', '😀'] {
 			if let Some(data) = global.resolve_for_char(ch, &FontSpec::new("Definitely Not A Font"))
 				&& let FontKey::Database(id) = data.key
-				&& matches!(
-					global.database().face(id).map(|face| &face.source),
-					Some(Source::File(_))
-				) {
-				assert!(data.data.is_mapped(), "{ch}: {data:?}");
+				&& let Some(Source::File(path)) = global.database().face(id).map(|face| &face.source)
+			{
+				let canonical = path.canonicalize().unwrap();
+				let expected = is_system_readonly_font_path(&canonical)
+					&& std::fs::metadata(&canonical).unwrap().len() >= MIN_MAPPED_FONT_BYTES;
+				assert_eq!(data.data.is_mapped(), expected, "{ch}: {data:?} at {}", path.display());
 			}
+		}
+	}
+
+	#[test]
+	fn system_readonly_font_paths() {
+		let home_fonts = std::env::temp_dir().join("Library/Fonts/Custom.ttf");
+		assert!(!is_system_readonly_font_path(&home_fonts));
+		assert!(!is_system_readonly_font_path(Path::new("relative/Fonts/a.ttf")));
+		#[cfg(target_os = "macos")]
+		{
+			assert!(is_system_readonly_font_path(Path::new(
+				"/System/Library/Fonts/Apple Color Emoji.ttc"
+			)));
+			assert!(is_system_readonly_font_path(Path::new(
+				"/System/Library/AssetsV2/com_apple_MobileAsset_Font7/a/AssetData/Font.ttc"
+			)));
+			assert!(!is_system_readonly_font_path(Path::new("/Library/Fonts/Arial.ttf")));
+			assert!(!is_system_readonly_font_path(Path::new(
+				"/Users/me/Library/Fonts/A.ttf"
+			)));
+			assert!(!is_system_readonly_font_path(Path::new(
+				"/System/Library/FontsEvil/A.ttf"
+			)));
+		}
+		#[cfg(all(unix, not(target_os = "macos")))]
+		{
+			assert!(is_system_readonly_font_path(Path::new(
+				"/usr/share/fonts/truetype/a.ttf"
+			)));
+			assert!(is_system_readonly_font_path(Path::new("/usr/local/share/fonts/a.ttf")));
+			assert!(!is_system_readonly_font_path(Path::new("/home/me/.fonts/a.ttf")));
+			assert!(!is_system_readonly_font_path(Path::new("/usr/share/fontsevil/a.ttf")));
+		}
+		#[cfg(windows)]
+		{
+			let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+			assert!(is_system_readonly_font_path(&root.join("Fonts").join("arial.ttf")));
+			assert!(!is_system_readonly_font_path(&root.join("FontsEvil").join("arial.ttf")));
 		}
 	}
 
@@ -1172,7 +1285,41 @@ mod tests {
 		assert!(catalog.primary_can_draw(rubik, ' ') && catalog.primary_can_draw(rubik, 'A'));
 		assert!(!rubik.can_draw('あ') && !catalog.primary_can_draw(rubik, 'あ'));
 		assert!(is_inkless('\u{200D}') && is_inkless('\u{FE0F}') && is_inkless('\u{3000}'));
+		assert!(is_inkless('\u{2800}'), "braille pattern blank");
 		assert!(!is_inkless('A') && !is_inkless('😀'));
+	}
+
+	#[test]
+	fn vector_fonts_draw_every_mapped_glyph() {
+		// Bundled fonts are pure vector fonts: a mapped glyph with an empty outline is that
+		// glyph's intended rendering, not a missing bitmap.
+		let mut blank = 0;
+		for (name, bytes) in EMBEDDED_FONTS {
+			let font = FontRef::new(bytes).unwrap();
+			assert!(!font_has_bitmap_or_color_tables(&font), "{name}");
+			for (code_point, glyph) in font.charmap().mappings() {
+				let Some(ch) = char::from_u32(code_point) else {
+					continue;
+				};
+				if glyph.to_u32() != 0 && !is_inkless(ch) && !glyph_has_outline(&font, glyph.to_u32()) {
+					blank += 1;
+					assert!(can_draw(&font, ch), "{name}: U+{code_point:04X}");
+				}
+			}
+		}
+		assert!(blank > 0, "a bundled font maps a blank, non-inkless glyph");
+
+		// Bitmap / color emoji faces still need real outlines.
+		let catalog = FontCatalog::global();
+		for family in ["Apple Color Emoji", "Noto Color Emoji"] {
+			if let Some(id) = catalog.best_face_id(family, 400, false)
+				&& let Some(data) = catalog.face_data_for(id)
+				&& let Some(font) = data.font_ref()
+			{
+				assert!(font_has_bitmap_or_color_tables(&font), "{family}");
+				assert!(!can_draw(&font, '😀'), "{family}");
+			}
+		}
 	}
 
 	#[test]
