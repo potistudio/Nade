@@ -1,9 +1,20 @@
 //! Layer edits from the inspector: applied to the selected instance with
 //! the panel's context, reporting what the shell should do next.
 
-use crate::message::{EffectEdit, InspectorMessage, PropertyGroup};
+use crate::fonts::closest_variant;
+use crate::message::{EffectEdit, InspectorMessage, PropertyGroup, TextEdit};
 use nade_constants::icons::Icon;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
+use nade_typography::{
+	FontCatalog, FontTag, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, TextDocument, VariableAxisInfo,
+};
+
+/// Smallest default font size (px).
+const MIN_FONT_SIZE: f32 = 1.0;
+/// Smallest automatic line height (multiple of the font size).
+const MIN_AUTO_LINE_HEIGHT: f32 = 0.1;
+/// Smallest fixed line height (px).
+const MIN_FIXED_LINE_HEIGHT: f32 = 1.0;
 
 /// Shell context for applying an inspector edit to a layer.
 #[derive(Debug, Clone)]
@@ -106,19 +117,9 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			obj.name = name.clone();
 			outcome.renamed = Some(name);
 		}
-		InspectorMessage::SetText(text) => {
-			if let Some(slot) = obj.content_mut().text_mut() {
-				*slot = text;
-			}
-		}
-		InspectorMessage::SetFontSize(size) => {
-			if let Some(slot) = obj.content_mut().font_size_mut() {
-				*slot = size.max(1.0);
-			}
-		}
-		InspectorMessage::SetTracking(tracking) => {
-			if let Some(slot) = obj.content_mut().tracking_mut() {
-				*slot = tracking;
+		InspectorMessage::Text(edit) => {
+			if let Some(document) = obj.content_mut().text_document_mut() {
+				edit_text(document, edit, FontCatalog::global());
 			}
 		}
 		InspectorMessage::SetFillChannel { index, value } => {
@@ -183,6 +184,94 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 	}
 
 	outcome
+}
+
+/// Applies a Text section edit to the layer's default style / paragraph settings.
+///
+/// Numeric input is clamped (size ≥ 1 px, line height ≥ 0.1× / 1 px, weight 100..=900,
+/// axis coordinates to the axis range); non-finite values are ignored.
+fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog) {
+	let style = &mut document.default_style;
+	match edit {
+		TextEdit::SetText(text) => document.text = text,
+		TextEdit::SetFontFamily(family) => {
+			let family = catalog.canonical_family_name(&family).unwrap_or(family);
+			let font = &mut style.font;
+			font.family = family;
+			// カタログから選んだファミリーを優先する
+			font.custom_path = None;
+			let axes = catalog.variable_axes(font);
+			let has_weight_axis = axes.iter().any(|axis| axis.tag == FontTag::WEIGHT);
+			if !has_weight_axis
+				&& let Some((weight, italic)) =
+					closest_variant(&catalog.variants_for_family(&font.family), font.weight, font.italic)
+			{
+				font.weight = weight;
+				font.italic = italic;
+			}
+			// 新しいフォントにある軸だけ残し、範囲に収める
+			font.variations
+				.retain_mut(|variation| match axes.iter().find(|axis| axis.tag == variation.tag) {
+					Some(axis) => {
+						variation.value = clamp_to_axis(variation.value, axis);
+						true
+					}
+					None => false,
+				});
+		}
+		TextEdit::SetFontWeight(weight) => {
+			style.font.weight = weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
+			// 明示的な wght 座標を外し、ウェイトから軸を決めさせる
+			style
+				.font
+				.variations
+				.retain(|variation| variation.tag != FontTag::WEIGHT);
+		}
+		TextEdit::ToggleItalic => style.font.italic = !style.font.italic,
+		TextEdit::SetFontSize(size) => {
+			if size.is_finite() {
+				style.font_size = size.max(MIN_FONT_SIZE);
+			}
+		}
+		TextEdit::SetTracking(tracking) => {
+			if tracking.is_finite() {
+				style.tracking = tracking;
+			}
+		}
+		TextEdit::SetLineHeightMode(mode) => {
+			if mode.value().is_finite() {
+				document.paragraph.line_height = match mode {
+					LineHeightMode::Auto(value) => LineHeightMode::Auto(value.max(MIN_AUTO_LINE_HEIGHT)),
+					LineHeightMode::Fixed(value) => LineHeightMode::Fixed(value.max(MIN_FIXED_LINE_HEIGHT)),
+				};
+			}
+		}
+		TextEdit::SetWritingMode(mode) => document.paragraph.writing_mode = mode,
+		TextEdit::SetTextAlign(align) => document.paragraph.alignment = align,
+		TextEdit::ToggleFeature(kind) => kind.toggle(&mut style.features),
+		TextEdit::SetVariationAxis { tag, value } => {
+			if !value.is_finite() {
+				return;
+			}
+			let value = catalog
+				.variable_axes(&style.font)
+				.iter()
+				.find(|axis| axis.tag == tag)
+				.map_or(value, |axis| clamp_to_axis(value, axis));
+			style.font.set_variation(tag, value);
+			if tag == FontTag::WEIGHT {
+				// ウェイト表示も軸に追従させる
+				style.font.weight = (value.round() as u16).clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
+			}
+		}
+		TextEdit::ResetVariationAxes => style.font.variations.clear(),
+		// パネル内 UI の状態（InspectorUi が処理済み）
+		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
+	}
+}
+
+fn clamp_to_axis(value: f32, axis: &VariableAxisInfo) -> f32 {
+	value.clamp(axis.min_value, axis.max_value)
 }
 
 /// Applies an effect edit (enable / reset / value / keys / ordering).
@@ -257,7 +346,9 @@ fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::OpenTypeFeatureKind;
 	use nade_core::{InstanceId, NodeId};
+	use nade_typography::{TextAlign, WritingMode};
 
 	fn layer() -> Instance {
 		Instance::new(InstanceId::new(0), NodeId::new(0), "Layer", 0.0, 5.0)
@@ -417,6 +508,144 @@ mod tests {
 		assert_eq!(obj.property_at(TransformProperty::ScaleX, 1.0), 19.2);
 		assert_eq!(obj.property_at(TransformProperty::ScaleY, 1.0), 19.2);
 		assert!(outcome.toast.is_some());
+	}
+
+	fn text_layer() -> Instance {
+		let mut obj = layer();
+		obj.set_content(InstanceContent::text_default());
+		obj
+	}
+
+	fn document(obj: &Instance) -> &TextDocument {
+		obj.content().as_text_document().expect("text layer")
+	}
+
+	fn edit(obj: &mut Instance, edit: TextEdit) {
+		apply_layer_edit(obj, InspectorMessage::Text(edit), &ctx());
+	}
+
+	/// Content, metrics and paragraph edits land on the document.
+	#[test]
+	fn text_edits_update_the_document() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetText("Line 1\nLine 2".to_string()));
+		edit(&mut obj, TextEdit::SetFontSize(72.0));
+		edit(&mut obj, TextEdit::SetTracking(-25.0));
+		edit(&mut obj, TextEdit::SetWritingMode(WritingMode::VerticalRl));
+		edit(&mut obj, TextEdit::SetTextAlign(TextAlign::Justify));
+		edit(&mut obj, TextEdit::SetLineHeightMode(LineHeightMode::Fixed(64.0)));
+		edit(&mut obj, TextEdit::ToggleItalic);
+
+		let document = document(&obj);
+		assert_eq!(document.text, "Line 1\nLine 2");
+		assert_eq!(document.default_style.font_size, 72.0);
+		assert_eq!(document.default_style.tracking, -25.0);
+		assert_eq!(document.paragraph.writing_mode, WritingMode::VerticalRl);
+		assert_eq!(document.paragraph.alignment, TextAlign::Justify);
+		assert_eq!(document.paragraph.line_height, LineHeightMode::Fixed(64.0));
+		assert!(document.default_style.font.italic);
+	}
+
+	/// Numeric input is clamped into the usable range.
+	#[test]
+	fn text_metrics_are_clamped() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetFontSize(-5.0));
+		edit(&mut obj, TextEdit::SetFontWeight(1200));
+		edit(&mut obj, TextEdit::SetLineHeightMode(LineHeightMode::Auto(0.0)));
+		assert_eq!(document(&obj).default_style.font_size, 1.0);
+		assert_eq!(document(&obj).default_style.font.weight, 900);
+		assert_eq!(document(&obj).paragraph.line_height, LineHeightMode::Auto(0.1));
+
+		edit(&mut obj, TextEdit::SetFontWeight(10));
+		edit(&mut obj, TextEdit::SetLineHeightMode(LineHeightMode::Fixed(0.2)));
+		edit(&mut obj, TextEdit::SetFontSize(f32::NAN));
+		assert_eq!(document(&obj).default_style.font.weight, 100);
+		assert_eq!(document(&obj).paragraph.line_height, LineHeightMode::Fixed(1.0));
+		assert_eq!(document(&obj).default_style.font_size, 1.0);
+	}
+
+	/// Feature chips flip exactly one OpenType flag.
+	#[test]
+	fn feature_toggles_flip_one_flag() {
+		let mut obj = text_layer();
+		let before = document(&obj).default_style.features;
+
+		edit(&mut obj, TextEdit::ToggleFeature(OpenTypeFeatureKind::TabularFigures));
+		edit(&mut obj, TextEdit::ToggleFeature(OpenTypeFeatureKind::Kerning));
+
+		let features = document(&obj).default_style.features;
+		assert_eq!(features.tabular_figures, !before.tabular_figures);
+		assert_eq!(features.kerning, !before.kerning);
+		assert_eq!(features.ligatures, before.ligatures);
+	}
+
+	/// Axis coordinates are stored per tag and cleared by reset; `wght` drives the weight.
+	#[test]
+	fn variation_axes_update_and_reset() {
+		let mut obj = text_layer();
+		let width = FontTag::WIDTH;
+
+		edit(
+			&mut obj,
+			TextEdit::SetVariationAxis {
+				tag: width,
+				value: 80.0,
+			},
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetVariationAxis {
+				tag: width,
+				value: 90.0,
+			},
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetVariationAxis {
+				tag: FontTag::WEIGHT,
+				value: 612.4,
+			},
+		);
+		let font = &document(&obj).default_style.font;
+		assert_eq!(font.variations.len(), 2);
+		assert_eq!(font.weight, 612);
+		// The bundled default font has no axes, so values are kept as given.
+		assert_eq!(font.variation(width), Some(90.0));
+
+		edit(&mut obj, TextEdit::SetFontWeight(700));
+		assert_eq!(document(&obj).default_style.font.variation(FontTag::WEIGHT), None);
+
+		edit(&mut obj, TextEdit::ResetVariationAxes);
+		assert!(document(&obj).default_style.font.variations.is_empty());
+	}
+
+	/// Picking a catalog family drops the custom file and snaps to an existing face.
+	#[test]
+	fn set_font_family_clears_custom_path_and_snaps_the_face() {
+		let catalog = FontCatalog::with_bundled_only();
+		let mut document = TextDocument::default();
+		document.default_style.font.custom_path = Some("/missing/Fancy.ttf".into());
+		document.default_style.font.weight = 650;
+		document.default_style.font.italic = true;
+		document.default_style.font.set_variation(FontTag::WIDTH, 75.0);
+
+		edit_text(&mut document, TextEdit::SetFontFamily("inter".to_string()), &catalog);
+
+		let font = &document.default_style.font;
+		assert_eq!(font.family, "Inter");
+		assert_eq!(font.custom_path, None);
+		let variants = catalog.variants_for_family("Inter");
+		assert!(
+			variants
+				.iter()
+				.any(|variant| variant.weight == font.weight && variant.italic == font.italic)
+		);
+		// Static Inter has no width axis.
+		assert!(font.variations.is_empty());
+		assert!(!catalog.resolve_font(font).is_missing);
 	}
 
 	/// Hex colors parse from #RGB and #RRGGBB forms.

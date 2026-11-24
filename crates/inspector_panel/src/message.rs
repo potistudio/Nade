@@ -1,7 +1,9 @@
 //! Typed messages and property groups of the panel.
 
+use iced::widget::text_editor;
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, TransformProperty};
+use nade_typography::{FontTag, LineHeightMode, OpenTypeFeatures, TextAlign, WritingMode};
 
 /// A row in the Transform section. Vector rows edit several channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +93,103 @@ pub enum EffectEdit {
 	},
 }
 
+/// An OpenType feature toggle of the Text section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenTypeFeatureKind {
+	Kerning,
+	/// `palt` in horizontal text, `vpal` in vertical text.
+	ProportionalMetrics,
+	TabularFigures,
+	Ligatures,
+	SmallCaps,
+}
+
+impl OpenTypeFeatureKind {
+	pub const ALL: [Self; 5] = [
+		Self::Kerning,
+		Self::ProportionalMetrics,
+		Self::TabularFigures,
+		Self::Ligatures,
+		Self::SmallCaps,
+	];
+
+	/// Feature tag shown on the chip.
+	pub fn tag(self, vertical: bool) -> &'static str {
+		match self {
+			Self::Kerning => "kern",
+			Self::ProportionalMetrics if vertical => "vpal",
+			Self::ProportionalMetrics => "palt",
+			Self::TabularFigures => "tnum",
+			Self::Ligatures => "liga",
+			Self::SmallCaps => "smcp",
+		}
+	}
+
+	/// Human readable name (tooltips).
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Kerning => "Kerning",
+			Self::ProportionalMetrics => "Proportional Metrics",
+			Self::TabularFigures => "Tabular Figures",
+			Self::Ligatures => "Ligatures",
+			Self::SmallCaps => "Small Caps",
+		}
+	}
+
+	pub fn is_enabled(self, features: &OpenTypeFeatures) -> bool {
+		match self {
+			Self::Kerning => features.kerning,
+			Self::ProportionalMetrics => features.proportional_metrics,
+			Self::TabularFigures => features.tabular_figures,
+			Self::Ligatures => features.ligatures,
+			Self::SmallCaps => features.small_caps,
+		}
+	}
+
+	pub fn toggle(self, features: &mut OpenTypeFeatures) {
+		let slot = match self {
+			Self::Kerning => &mut features.kerning,
+			Self::ProportionalMetrics => &mut features.proportional_metrics,
+			Self::TabularFigures => &mut features.tabular_figures,
+			Self::Ligatures => &mut features.ligatures,
+			Self::SmallCaps => &mut features.small_caps,
+		};
+		*slot = !*slot;
+	}
+}
+
+/// An edit of the selected text layer (or of the Text section's own UI state).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextEdit {
+	/// Raw action of the content editor. Panel-local: becomes [`TextEdit::SetText`] only when
+	/// the text actually changed (cursor moves and selections never reach the layer).
+	EditorAction(text_editor::Action),
+	/// Replace the layer's static text.
+	SetText(String),
+	/// Font family filter (panel-local).
+	SetFontSearch(String),
+	/// Pick a catalog family: snaps weight / italic to an available face and clears the
+	/// custom font file.
+	SetFontFamily(String),
+	SetFontWeight(u16),
+	ToggleItalic,
+	/// Default font size in px.
+	SetFontSize(f32),
+	/// Default tracking in 1/1000 em.
+	SetTracking(f32),
+	SetLineHeightMode(LineHeightMode),
+	SetWritingMode(WritingMode),
+	SetTextAlign(TextAlign),
+	ToggleFeature(OpenTypeFeatureKind),
+	/// Variable font axis coordinate (user space).
+	SetVariationAxis {
+		tag: FontTag,
+		value: f32,
+	},
+	/// Back to the font's default axis coordinates.
+	ResetVariationAxes,
+}
+
 /// Messages for the inspector panel
 #[derive(Debug, Clone)]
 pub enum InspectorMessage {
@@ -111,10 +210,8 @@ pub enum InspectorMessage {
 	/// Lock X/Y scale together.
 	ToggleScaleLink,
 	Rename(String),
-	SetText(String),
-	SetFontSize(f32),
-	/// Default tracking in 1/1000 em.
-	SetTracking(f32),
+	/// Text section edit of the selected text layer.
+	Text(TextEdit),
 	SetFillChannel {
 		index: usize,
 		value: f32,
@@ -167,5 +264,20 @@ mod tests {
 		}
 		assert_eq!(PropertyGroup::default_value(TransformProperty::ScaleX), 1.0);
 		assert_eq!(PropertyGroup::default_value(TransformProperty::PositionY), 0.0);
+	}
+
+	#[test]
+	fn feature_kinds_toggle_their_own_flag() {
+		for kind in OpenTypeFeatureKind::ALL {
+			let mut features = OpenTypeFeatures::default();
+			let before = features;
+			kind.toggle(&mut features);
+			assert_ne!(kind.is_enabled(&features), kind.is_enabled(&before));
+			for other in OpenTypeFeatureKind::ALL.into_iter().filter(|other| *other != kind) {
+				assert_eq!(other.is_enabled(&features), other.is_enabled(&before));
+			}
+		}
+		assert_eq!(OpenTypeFeatureKind::ProportionalMetrics.tag(false), "palt");
+		assert_eq!(OpenTypeFeatureKind::ProportionalMetrics.tag(true), "vpal");
 	}
 }

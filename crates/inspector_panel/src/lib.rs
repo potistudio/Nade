@@ -2,13 +2,14 @@
 
 mod draggable_number;
 mod edit;
+mod fonts;
 mod message;
 mod state;
 mod target;
 mod view;
 
 pub use edit::{EditContext, EditOutcome, apply_layer_edit};
-pub use message::{EffectEdit, InspectorMessage, PropertyGroup, Section};
+pub use message::{EffectEdit, InspectorMessage, OpenTypeFeatureKind, PropertyGroup, Section, TextEdit};
 pub use state::InspectorUi;
 pub use target::{CompositionChoice, InspectorTarget, LayerTarget, ParentChoice};
 pub use view::view;

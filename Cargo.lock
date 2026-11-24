@@ -3222,6 +3222,7 @@ dependencies = [
  "nade_constants",
  "nade_core",
  "nade_domain",
+ "nade_typography",
 ]
 
 [[package]]

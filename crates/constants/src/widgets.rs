@@ -13,7 +13,8 @@ use iced::widget::overlay::menu;
 use iced::widget::text::LineHeight;
 use iced::widget::{
 	button, container, pick_list as pick_list_widget, row, rule, scrollable as scrollable_widget,
-	slider as slider_widget, text, text_input as text_input_widget, tooltip as tooltip_widget,
+	slider as slider_widget, text, text_editor as text_editor_widget, text_input as text_input_widget,
+	tooltip as tooltip_widget,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
 
@@ -540,6 +541,27 @@ pub fn text_input(_theme: &Theme, status: text_input_widget::Status) -> text_inp
 		background: Background::Color(background),
 		border: widget_border(border_color),
 		icon: TEXT_SECONDARY_COLOR,
+		placeholder: TEXT_MUTED_COLOR,
+		value: TEXT_PRIMARY_COLOR,
+		selection: Color {
+			a: 0.45,
+			..ACCENT_COLOR
+		},
+	}
+}
+
+/// Multiline field; same chrome as [`text_input`].
+pub fn text_editor(_theme: &Theme, status: text_editor_widget::Status) -> text_editor_widget::Style {
+	let (background, border_color) = match status {
+		text_editor_widget::Status::Active => (WIDGET_COLOR, Color::TRANSPARENT),
+		text_editor_widget::Status::Hovered => (WIDGET_HOVER_COLOR, Color::TRANSPARENT),
+		text_editor_widget::Status::Focused { .. } => (WELL_COLOR, ACCENT_COLOR),
+		text_editor_widget::Status::Disabled => (Color { a: 0.5, ..WIDGET_COLOR }, Color::TRANSPARENT),
+	};
+
+	text_editor_widget::Style {
+		background: Background::Color(background),
+		border: widget_border(border_color),
 		placeholder: TEXT_MUTED_COLOR,
 		value: TEXT_PRIMARY_COLOR,
 		selection: Color {

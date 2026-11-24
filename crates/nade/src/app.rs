@@ -612,6 +612,8 @@ impl NadeApp {
 			task
 		};
 		self.sync_audio();
+		// 選択変更・取り消し・他パネルでの編集を本文エディタへ反映（入力中のカーソルは保つ）
+		self.sync_inspector_text_editor();
 		// システムメニューバーは起動完了後（最初の更新）に設置し、以降は有効状態だけ追従
 		#[cfg(target_os = "macos")]
 		if sync_menu || !shell::native_menu::is_installed() {
@@ -2620,9 +2622,7 @@ impl NadeApp {
 			| InspectorMessage::JumpToKey { .. }
 			| InspectorMessage::ResetTransform
 			| InspectorMessage::Rename(_)
-			| InspectorMessage::SetText(_)
-			| InspectorMessage::SetFontSize(_)
-			| InspectorMessage::SetTracking(_)
+			| InspectorMessage::Text(_)
 			| InspectorMessage::SetFillChannel { .. }
 			| InspectorMessage::SetFillRgb(_)
 			| InspectorMessage::HexSubmitted
@@ -2641,6 +2641,24 @@ impl NadeApp {
 			// パネル UI のメッセージは上で状態が処理済み。
 			InspectorMessage::ToggleSection(_) | InspectorMessage::ToggleScaleLink | InspectorMessage::HexEdited(_) => {
 			}
+		}
+	}
+
+	/// インスペクターの本文エディタを選択中のテキストレイヤーに合わせる。
+	/// レイヤーか本文が変わった時だけ読み直すので、入力中のカーソル位置は保たれる。
+	fn sync_inspector_text_editor(&mut self) {
+		let selected_text = match self.project_pane.selected_id {
+			Some(ObjectId::Instance { composition, instance }) => self
+				.project
+				.composition(&composition)
+				.and_then(|comp| comp.get(instance))
+				.and_then(|obj| obj.content().as_text_document())
+				.map(|document| (instance, document.text.as_str())),
+			_ => None,
+		};
+		match selected_text {
+			Some((instance, text)) => self.inspector_ui.sync_text_editor(Some(instance), text),
+			None => self.inspector_ui.sync_text_editor(None, ""),
 		}
 	}
 

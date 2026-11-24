@@ -1,14 +1,20 @@
-//! Panel-local UI state: section disclosure, folded effects, links and drafts.
+//! Panel-local UI state: section disclosure, folded effects, links, drafts and the Text
+//! section's editor / font picker caches.
 
 use iced::Animation;
 use iced::time::{Duration, Instant};
+use iced::widget::text_editor;
 use nade_core::InstanceId;
+use nade_typography::{FontCatalog, FontSpec};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
 
-use crate::{EffectEdit, InspectorMessage, Section};
+use crate::fonts::{FontFaceInfo, filter_families};
+use crate::{EffectEdit, InspectorMessage, Section, TextEdit};
 
 /// Panel-local UI state owned by the app (section disclosure, links, drafts).
-#[derive(Debug)]
 pub struct InspectorUi {
 	layer_open: Animation<bool>,
 	transform_open: Animation<bool>,
@@ -20,6 +26,34 @@ pub struct InspectorUi {
 	collapsed_effects: HashSet<(InstanceId, u32)>,
 	pub scale_linked: bool,
 	pub hex_draft: Option<String>,
+	/// Multiline content editor of the Text section.
+	pub(crate) text_editor: text_editor::Content,
+	/// Layer whose text `text_editor` shows.
+	text_editor_layer: Option<InstanceId>,
+	/// Layer text `text_editor` last agreed with; a different layer text means an external
+	/// change (undo, another panel) and reloads the editor.
+	text_editor_synced_text: String,
+	/// Font family filter.
+	pub font_search: String,
+	/// Every catalog family, sorted (scanned once).
+	font_families: OnceCell<Vec<String>>,
+	/// `font_families` filtered by `font_search`; cleared when the search changes.
+	filtered_families: OnceCell<Vec<String>>,
+	/// Face facts of the last looked up font (resolving every frame would re-read the font).
+	font_info: RefCell<Option<(FontSpec, Arc<FontFaceInfo>)>>,
+}
+
+impl fmt::Debug for InspectorUi {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("InspectorUi")
+			.field("collapsed_effects", &self.collapsed_effects)
+			.field("scale_linked", &self.scale_linked)
+			.field("hex_draft", &self.hex_draft)
+			.field("text_editor_layer", &self.text_editor_layer)
+			.field("font_search", &self.font_search)
+			.finish_non_exhaustive()
+	}
 }
 
 impl Default for InspectorUi {
@@ -39,6 +73,13 @@ impl Default for InspectorUi {
 			collapsed_effects: HashSet::new(),
 			scale_linked: true,
 			hex_draft: None,
+			text_editor: text_editor::Content::new(),
+			text_editor_layer: None,
+			text_editor_synced_text: String::new(),
+			font_search: String::new(),
+			font_families: OnceCell::new(),
+			filtered_families: OnceCell::new(),
+			font_info: RefCell::new(None),
 		}
 	}
 }
@@ -62,6 +103,11 @@ impl InspectorUi {
 			}
 			InspectorMessage::HexEdited(draft) => {
 				self.hex_draft = Some(draft);
+				None
+			}
+			InspectorMessage::Text(TextEdit::EditorAction(action)) => self.perform_editor_action(action, selected),
+			InspectorMessage::Text(TextEdit::SetFontSearch(search)) => {
+				self.set_font_search(search);
 				None
 			}
 			InspectorMessage::Effect {
@@ -120,6 +166,74 @@ impl InspectorUi {
 		!self.collapsed_effects.contains(&(layer, effect))
 	}
 
+	/// Points the content editor at `layer`'s `text`.
+	///
+	/// Reloads (resetting the cursor) only when the layer changed or its text differs from what
+	/// the editor last produced, so typing keeps the cursor while undo, redo and edits from
+	/// other panels still show up.
+	pub fn sync_text_editor(&mut self, layer: Option<InstanceId>, text: &str) {
+		if self.text_editor_layer == layer && self.text_editor_synced_text == text {
+			return;
+		}
+		self.text_editor = text_editor::Content::with_text(text);
+		self.text_editor_layer = layer;
+		self.text_editor_synced_text = text.to_string();
+	}
+
+	/// Applies an editor action; returns the layer edit when the text actually changed.
+	fn perform_editor_action(
+		&mut self,
+		action: text_editor::Action,
+		selected: Option<InstanceId>,
+	) -> Option<InspectorMessage> {
+		let is_edit = action.is_edit();
+		self.text_editor.perform(action);
+		if !is_edit || self.text_editor_layer.is_none() || self.text_editor_layer != selected {
+			return None;
+		}
+		let text = self.text_editor.text();
+		if text == self.text_editor_synced_text {
+			return None;
+		}
+		self.text_editor_synced_text.clone_from(&text);
+		Some(InspectorMessage::Text(TextEdit::SetText(text)))
+	}
+
+	pub fn set_font_search(&mut self, search: String) {
+		if search != self.font_search {
+			self.font_search = search;
+			self.filtered_families = OnceCell::new();
+		}
+	}
+
+	/// Every catalog family, sorted.
+	pub(crate) fn font_families(&self) -> &[String] {
+		self.font_families.get_or_init(|| FontCatalog::global().families())
+	}
+
+	/// Families matching `font_search`.
+	pub(crate) fn filtered_families(&self) -> &[String] {
+		self.filtered_families
+			.get_or_init(|| filter_families(self.font_families(), &self.font_search))
+	}
+
+	/// Face facts for `spec`, cached until the face (not its axis coordinates) changes.
+	pub(crate) fn font_info(&self, spec: &FontSpec) -> Arc<FontFaceInfo> {
+		let key = FontSpec {
+			variations: Vec::new(),
+			..spec.clone()
+		};
+		let mut cache = self.font_info.borrow_mut();
+		if let Some((cached, info)) = cache.as_ref()
+			&& *cached == key
+		{
+			return info.clone();
+		}
+		let info = Arc::new(FontFaceInfo::lookup(&key));
+		*cache = Some((key, info.clone()));
+		info
+	}
+
 	pub fn is_animating(&self, now: Instant) -> bool {
 		[
 			&self.layer_open,
@@ -131,5 +245,111 @@ impl InspectorUi {
 		]
 		.iter()
 		.any(|animation| animation.is_animating(now))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use iced::widget::text_editor::{Action, Edit, Motion};
+
+	fn layer(id: usize) -> Option<InstanceId> {
+		Some(InstanceId::new(id))
+	}
+
+	fn ui_with_families(families: &[&str]) -> InspectorUi {
+		let ui = InspectorUi::default();
+		ui.font_families
+			.set(families.iter().map(|family| family.to_string()).collect())
+			.expect("fresh cache");
+		ui
+	}
+
+	fn apply(ui: &mut InspectorUi, edit: TextEdit, selected: Option<InstanceId>) -> Option<InspectorMessage> {
+		ui.apply(InspectorMessage::Text(edit), Instant::now(), selected)
+	}
+
+	#[test]
+	fn editor_edits_become_set_text() {
+		let mut ui = InspectorUi::default();
+		ui.sync_text_editor(layer(1), "Hi");
+		apply(
+			&mut ui,
+			TextEdit::EditorAction(Action::Move(Motion::DocumentEnd)),
+			layer(1),
+		);
+
+		let out = apply(
+			&mut ui,
+			TextEdit::EditorAction(Action::Edit(Edit::Insert('!'))),
+			layer(1),
+		);
+
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::SetText(text))) if text == "Hi!"));
+		assert_eq!(ui.text_editor_synced_text, "Hi!");
+	}
+
+	#[test]
+	fn cursor_moves_and_selections_never_reach_the_layer() {
+		let mut ui = InspectorUi::default();
+		ui.sync_text_editor(layer(1), "Hello");
+
+		for action in [Action::Move(Motion::Right), Action::SelectAll, Action::SelectWord] {
+			assert!(apply(&mut ui, TextEdit::EditorAction(action), layer(1)).is_none());
+		}
+	}
+
+	#[test]
+	fn edits_for_another_layer_are_dropped() {
+		let mut ui = InspectorUi::default();
+		ui.sync_text_editor(layer(1), "A");
+
+		let out = apply(
+			&mut ui,
+			TextEdit::EditorAction(Action::Edit(Edit::Insert('x'))),
+			layer(2),
+		);
+
+		assert!(out.is_none());
+	}
+
+	#[test]
+	fn sync_keeps_the_cursor_until_the_text_changes_elsewhere() {
+		let mut ui = InspectorUi::default();
+		ui.sync_text_editor(layer(1), "abc");
+		ui.text_editor.perform(Action::Move(Motion::DocumentEnd));
+		let end = ui.text_editor.cursor();
+
+		// Same layer and text (e.g. right after the user's own edit): untouched.
+		ui.sync_text_editor(layer(1), "abc");
+		assert_eq!(ui.text_editor.cursor(), end);
+
+		// Undo / another panel changed the text: reloaded.
+		ui.sync_text_editor(layer(1), "xyz");
+		assert_eq!(ui.text_editor.text(), "xyz");
+
+		// Another layer with the same text still reloads.
+		ui.text_editor.perform(Action::Move(Motion::DocumentEnd));
+		ui.sync_text_editor(layer(2), "xyz");
+		assert_ne!(ui.text_editor.cursor(), end);
+		assert_eq!(ui.text_editor_layer, layer(2));
+	}
+
+	#[test]
+	fn font_search_filters_and_is_panel_local() {
+		let mut ui = ui_with_families(&["Arial", "Inter", "Rubik"]);
+		assert_eq!(ui.filtered_families().len(), 3);
+
+		let out = apply(&mut ui, TextEdit::SetFontSearch("rub".to_string()), None);
+
+		assert!(out.is_none());
+		assert_eq!(ui.filtered_families(), ["Rubik".to_string()]);
+	}
+
+	#[test]
+	fn layer_text_edits_pass_through() {
+		let mut ui = InspectorUi::default();
+		let out = apply(&mut ui, TextEdit::SetFontSize(12.0), layer(1));
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::SetFontSize(_)))));
 	}
 }
