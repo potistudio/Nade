@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 
 use crate::fonts::{axis_value, closest_variant};
 use crate::message::{
-	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, FillKind, InspectorMessage, PropertyGroup,
-	TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
+	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, EffectTarget, FillKind, InspectorMessage,
+	PropertyGroup, TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
 };
 use crate::presets;
 use nade_constants::icons::Icon;
 use nade_core::AnimationCurve;
-use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
+use nade_domain::{EffectStack, Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
 	AnimatorChannel, BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag,
 	GradientScope, GradientStop, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, StyleSpan,
-	TextAnimator, TextDocument, TextPropertyChannel, TextStroke, VariableAxisInfo, WHITE, builtin_preset,
-	flatten_spans, normalize_spans, sample_stops, style_at,
+	TextAnimator, TextDocument, TextEffectScope, TextPropertyChannel, TextStroke, VariableAxisInfo, WHITE,
+	builtin_preset, flatten_spans, normalize_spans, sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -72,6 +72,9 @@ pub struct EditContext {
 	pub text_selection: Option<Range<usize>>,
 	/// Directory the user preset library lives in (`None` = the platform default).
 	pub preset_dir: Option<PathBuf>,
+	/// Stack effect edits go to. Text targets edit the selection's effects (the whole text's
+	/// without a selection); on other layers they fall back to the layer's stack.
+	pub effect_target: EffectTarget,
 }
 
 impl EditContext {
@@ -280,19 +283,24 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 		}
 		InspectorMessage::SetBlendMode(mode) => obj.blend_mode = mode,
 		InspectorMessage::AddEffect(kind) => {
-			outcome.added_effect = Some(obj.add_effect(kind));
+			outcome.added_effect = Some(with_effect_stack(obj, ctx, |stack, _| stack.add(kind)));
 			outcome.toast = Some((Icon::Sparkle, format!("Added {}", kind.name())));
 		}
 		InspectorMessage::RemoveAllEffects => {
-			let count = obj.effects.len();
-			obj.effects.clear();
+			let count = with_effect_stack(obj, ctx, |stack, _| {
+				let count = stack.len();
+				stack.clear();
+				count
+			});
 			outcome.toast = Some((
 				Icon::Trash,
 				format!("Removed {count} effect{}", if count == 1 { "" } else { "s" }),
 			));
 		}
 		InspectorMessage::Effect { id, edit } => {
-			let (toast, jump) = edit_effect(obj, id, edit, time, ctx.fps);
+			let (toast, jump) = with_effect_stack(obj, ctx, |stack, keyable| {
+				edit_effect(stack, id, edit, time, ctx.fps, keyable)
+			});
 			outcome.toast = toast;
 			outcome.jump = jump;
 		}
@@ -1311,29 +1319,81 @@ fn clamp_area_size(width: f32, height: f32) -> [f32; 2] {
 	[clean(width), clean(height)]
 }
 
-/// Applies an effect edit (enable / reset / value / keys / ordering).
+/// Runs `edit` on the effect stack `ctx.effect_target` points at, with whether its parameters
+/// can be keyed.
+///
+/// The layer target (and every target on a layer without text) edits the layer's own stack.
+/// A text target edits the stack of the selection's first character and writes it, with the
+/// target's scope, over the whole selection as a style span; without a selection it edits
+/// the default style, i.e. the whole text. Text effects are static for now: they are not
+/// keyable (their keys would not follow the layer on the timeline).
+fn with_effect_stack<R>(obj: &mut Instance, ctx: &EditContext, edit: impl FnOnce(&mut EffectStack, bool) -> R) -> R {
+	if let Some(scope) = ctx.effect_target.text_scope()
+		&& let Some(document) = obj.content_mut().text_document_mut()
+	{
+		return edit_text_effects(document, ctx.span_selection(), scope, edit);
+	}
+	edit(&mut obj.effects, true)
+}
+
+/// [`with_effect_stack`] on a text target.
+fn edit_text_effects<R>(
+	document: &mut TextDocument,
+	selection: Option<Range<usize>>,
+	scope: TextEffectScope,
+	edit: impl FnOnce(&mut EffectStack, bool) -> R,
+) -> R {
+	let Some(range) = selection else {
+		document.default_style.effect_scope = scope;
+		return edit(&mut document.default_style.effects, false);
+	};
+	let before = document.effects_at(range.start).clone();
+	let mut stack = before.clone();
+	let result = edit(&mut stack, false);
+	if stack != before || document.effect_scope_at(range.start) != scope {
+		document.apply_style_patch(
+			range,
+			CharacterStylePatch {
+				effects: Some(stack),
+				effect_scope: Some(scope),
+				..CharacterStylePatch::default()
+			},
+		);
+	}
+	result
+}
+
+/// Applies an effect edit (enable / reset / value / keys / ordering) to `stack`. Key edits
+/// are refused when the stack is not `keyable`.
 fn edit_effect(
-	layer: &mut Instance,
+	stack: &mut EffectStack,
 	id: u32,
 	edit: EffectEdit,
 	time: f32,
 	fps: f32,
+	keyable: bool,
 ) -> (Option<(Icon, String)>, Option<f32>) {
-	let Some(name) = layer.effect(id).map(LayerEffect::name) else {
+	let Some(name) = stack.get(id).map(LayerEffect::name) else {
 		return (None, None);
 	};
 	match edit {
 		EffectEdit::Remove => {
-			layer.remove_effect(id);
+			stack.remove(id);
 			return (Some((Icon::Trash, format!("Removed {name}"))), None);
 		}
 		EffectEdit::Move { up } => {
-			layer.move_effect(id, up);
+			stack.move_by_one(id, up);
 			return (None, None);
+		}
+		EffectEdit::ToggleKey { .. } | EffectEdit::JumpToKey { .. } if !keyable => {
+			return (
+				Some((Icon::Keyframe, "Text effects cannot be animated yet".to_string())),
+				None,
+			);
 		}
 		_ => {}
 	}
-	let Some(effect) = layer.effect_mut(id) else {
+	let Some(effect) = stack.get_mut(id) else {
 		return (None, None);
 	};
 	match edit {
@@ -1392,6 +1452,7 @@ mod tests {
 		TextPropertyKeyGroup,
 	};
 	use nade_core::{InstanceId, NodeId};
+	use nade_domain::EffectKind;
 	use nade_typography::{
 		AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, LineBreakMode, OverflowMode, PaintOrder,
 		RangeShape, RangeUnit, StrokeJoin, StrokePosition, TextAlign, TextAnimatorPreset, TextOrientation,
@@ -1410,6 +1471,7 @@ mod tests {
 			hex_draft: None,
 			frame: [1920.0, 1080.0],
 			text_selection: None,
+			effect_target: EffectTarget::Layer,
 			preset_dir: None,
 		}
 	}
@@ -3500,5 +3562,112 @@ mod tests {
 			&ctx,
 		);
 		assert_eq!(style_of(&obj, 0).fill_color, Some([0.0, 0.5, 0.25, 1.0]));
+	}
+
+	fn effect_ctx(target: EffectTarget, selection: Option<Range<usize>>) -> EditContext {
+		EditContext {
+			effect_target: target,
+			text_selection: selection,
+			..ctx()
+		}
+	}
+
+	/// Without a selection a text target edits the whole text's effects, never the layer's.
+	#[test]
+	fn text_targets_edit_the_whole_text_without_a_selection() {
+		let mut obj = text_layer();
+		let glyph = effect_ctx(EffectTarget::Glyph, None);
+		let outcome = apply_layer_edit(&mut obj, InspectorMessage::AddEffect(EffectKind::Glow), &glyph);
+		let id = outcome.added_effect.expect("added");
+		assert!(obj.effects.is_empty());
+		let style = &document(&obj).default_style;
+		assert_eq!(style.effects.get(id).map(|effect| effect.kind), Some(EffectKind::Glow));
+		assert_eq!(style.effect_scope, TextEffectScope::Glyph);
+		assert!(document(&obj).spans.is_empty());
+
+		// The layer target still edits the layer.
+		apply_layer_edit(&mut obj, InspectorMessage::AddEffect(EffectKind::Invert), &ctx());
+		assert_eq!(obj.effects.len(), 1);
+		assert_eq!(document(&obj).default_style.effects.len(), 1);
+	}
+
+	/// With a selection the text target writes the stack over it as a span.
+	#[test]
+	fn text_targets_edit_the_selection_as_a_span() {
+		let mut obj = text_layer();
+		document_mut(&mut obj).text = "Hello world".into();
+		let span = effect_ctx(EffectTarget::TextSpan, Some(6..11));
+		let id = apply_layer_edit(&mut obj, InspectorMessage::AddEffect(EffectKind::GaussianBlur), &span)
+			.added_effect
+			.unwrap();
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Effect {
+				id,
+				edit: EffectEdit::SetValue { slot: 0, value: 12.0 },
+			},
+			&span,
+		);
+		let text = document(&obj);
+		assert!(text.default_style.effects.is_empty());
+		assert!(text.effects_at(0).is_empty());
+		assert_eq!(text.effects_at(6).get(id).unwrap().value_at(0, 0.0), 12.0);
+		assert_eq!(text.effect_scope_at(6), TextEffectScope::Span);
+		assert!(text.spans.iter().all(|span| span.start >= 6 && span.end <= 11));
+		assert_eq!(EffectTarget::TextSpan.stack(&obj, Some(6..11)).len(), 1);
+		assert!(EffectTarget::Layer.stack(&obj, Some(6..11)).is_empty());
+
+		// Navigation edits that change nothing leave the spans alone.
+		let spans = document(&obj).spans.clone();
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Effect {
+				id,
+				edit: EffectEdit::ToggleExpanded,
+			},
+			&span,
+		);
+		assert_eq!(document(&obj).spans, spans);
+
+		apply_layer_edit(&mut obj, InspectorMessage::RemoveAllEffects, &span);
+		assert!(document(&obj).effects_at(6).is_empty());
+	}
+
+	/// Text effects are static: keying them is refused with a toast.
+	#[test]
+	fn text_effects_cannot_be_keyed_yet() {
+		let mut obj = text_layer();
+		let text = effect_ctx(EffectTarget::TextSpan, None);
+		let id = apply_layer_edit(&mut obj, InspectorMessage::AddEffect(EffectKind::Glow), &text)
+			.added_effect
+			.unwrap();
+		let outcome = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Effect {
+				id,
+				edit: EffectEdit::ToggleKey { param: 0 },
+			},
+			&text,
+		);
+		assert!(outcome.toast.is_some());
+		assert!(!document(&obj).default_style.effects.get(id).unwrap().is_animated(0));
+	}
+
+	/// Layers without text always edit their own stack.
+	#[test]
+	fn text_targets_fall_back_to_the_layer_elsewhere() {
+		let mut obj = layer();
+		obj.set_content(InstanceContent::Solid {
+			width: 100.0,
+			height: 100.0,
+			color: [1.0; 4],
+		});
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::AddEffect(EffectKind::Tint),
+			&effect_ctx(EffectTarget::Glyph, Some(0..2)),
+		);
+		assert_eq!(obj.effects.len(), 1);
+		assert!(!EffectTarget::Glyph.targets_text(&obj));
 	}
 }

@@ -2,12 +2,12 @@
 
 use iced::widget::text_editor;
 use nade_core::{BlendMode, CompositionId, InstanceId};
-use nade_domain::{EffectKind, TransformProperty};
+use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
 	AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope,
 	LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, PaintOrder, RangeShape, RangeUnit, StrokeJoin,
-	StrokePosition, TextAlign, TextAnimatorPreset, TextOrientation, TextPropertyChannel, TextStylePreset,
-	TextTransform, WritingMode,
+	StrokePosition, TextAlign, TextAnimatorPreset, TextEffectScope, TextOrientation, TextPropertyChannel,
+	TextStylePreset, TextTransform, WritingMode,
 };
 
 /// A row in the Transform section. Vector rows edit several channels.
@@ -68,7 +68,63 @@ pub enum Section {
 	Effects,
 }
 
-/// An edit of one effect in the layer's stack.
+/// Which effect stack the Effects section shows and edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EffectTarget {
+	/// The layer's own stack, run on the whole rendered layer.
+	#[default]
+	Layer,
+	/// The text's stack, run on the selected characters (the whole text without a selection)
+	/// as one piece.
+	TextSpan,
+	/// The text's stack, run on every selected glyph on its own.
+	Glyph,
+}
+
+impl EffectTarget {
+	pub const ALL: [Self; 3] = [Self::Layer, Self::TextSpan, Self::Glyph];
+
+	/// The scope text effects get, `None` for the layer.
+	pub fn text_scope(self) -> Option<TextEffectScope> {
+		match self {
+			Self::Layer => None,
+			Self::TextSpan => Some(TextEffectScope::Span),
+			Self::Glyph => Some(TextEffectScope::Glyph),
+		}
+	}
+
+	pub fn label(self) -> &'static str {
+		match self.text_scope() {
+			None => "Layer",
+			Some(scope) => scope.label(),
+		}
+	}
+
+	/// Whether effect edits with this target go to `instance`'s text (not its own stack).
+	pub fn targets_text(self, instance: &Instance) -> bool {
+		self.text_scope().is_some() && instance.content().as_text_document().is_some()
+	}
+
+	/// The stack effect edits with this target change on `instance`: its own, or with a text
+	/// target on a text layer the effects of the first `selection` character (the whole
+	/// text's without a selection).
+	pub fn stack(self, instance: &Instance, selection: Option<std::ops::Range<usize>>) -> &EffectStack {
+		match instance.content().as_text_document() {
+			Some(document) if self.text_scope().is_some() => {
+				document.effects_at(selection.map_or(0, |range| range.start))
+			}
+			_ => &instance.effects,
+		}
+	}
+}
+
+impl std::fmt::Display for EffectTarget {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.label())
+	}
+}
+
+/// An edit of one effect in the targeted stack.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EffectEdit {
 	/// The "fx" switch.
@@ -642,10 +698,12 @@ pub enum InspectorMessage {
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.
 	NestInto(CompositionId),
-	/// Append an effect to the selected layer.
+	/// Which stack the Effects section edits (text layers only).
+	SetEffectTarget(EffectTarget),
+	/// Append an effect to the targeted stack of the selected layer.
 	AddEffect(EffectKind),
 	RemoveAllEffects,
-	/// Edit effect `id` of the selected layer.
+	/// Edit effect `id` of the targeted stack of the selected layer.
 	Effect {
 		id: u32,
 		edit: EffectEdit,

@@ -1652,7 +1652,10 @@ impl NadeApp {
 			MenuKind::Effect => {
 				let inspector =
 					|message| Message::PanelSystem(PanelSystemMessage::AppMessage(AppPanelMessage::Inspector(message)));
-				let has_effects = layer.is_some_and(|layer| !layer.effects.is_empty());
+				let has_effects = layer.is_some_and(|layer| {
+					let selection = self.inline_text_selection(layer.id());
+					!self.inspector_ui.effect_target.stack(layer, selection).is_empty()
+				});
 				let mut entries = vec![Entry::when(
 					has_effects,
 					"Remove All",
@@ -2856,8 +2859,10 @@ impl NadeApp {
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
 			// パネル UI のメッセージは上で状態が処理済み。
-			InspectorMessage::ToggleSection(_) | InspectorMessage::ToggleScaleLink | InspectorMessage::HexEdited(_) => {
-			}
+			InspectorMessage::ToggleSection(_)
+			| InspectorMessage::ToggleScaleLink
+			| InspectorMessage::HexEdited(_)
+			| InspectorMessage::SetEffectTarget(_) => {}
 		}
 	}
 
@@ -2905,6 +2910,7 @@ impl NadeApp {
 				.map_or([1920.0, 1080.0], |comp| [comp.width() as f32, comp.height() as f32]),
 			text_selection: self.inline_text_selection(instance),
 			preset_dir: Some(self.inspector_ui.preset_dir()),
+			effect_target: self.inspector_ui.effect_target,
 		};
 		let Some(obj) = self
 			.project

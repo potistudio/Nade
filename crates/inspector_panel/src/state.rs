@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::fonts::{FontFaceInfo, filter_families};
 use crate::presets;
-use crate::{EffectEdit, InspectorMessage, Section, TextAnimatorEdit, TextEdit};
+use crate::{EffectEdit, EffectTarget, InspectorMessage, Section, TextAnimatorEdit, TextEdit};
 
 /// Panel-local UI state owned by the app (section disclosure, links, drafts).
 pub struct InspectorUi {
@@ -30,6 +30,8 @@ pub struct InspectorUi {
 	collapsed_animators: HashSet<(InstanceId, u32)>,
 	pub scale_linked: bool,
 	pub hex_draft: Option<String>,
+	/// Stack the Effects section edits on text layers (other layers always edit their own).
+	pub effect_target: EffectTarget,
 	/// Multiline content editor of the Text section.
 	pub(crate) text_editor: text_editor::Content,
 	/// Layer whose text `text_editor` shows.
@@ -97,6 +99,7 @@ impl Default for InspectorUi {
 			collapsed_animators: HashSet::new(),
 			scale_linked: true,
 			hex_draft: None,
+			effect_target: EffectTarget::Layer,
 			text_editor: text_editor::Content::new(),
 			text_editor_layer: None,
 			text_editor_synced_text: String::new(),
@@ -134,6 +137,10 @@ impl InspectorUi {
 			}
 			InspectorMessage::HexEdited(draft) => {
 				self.hex_draft = Some(draft);
+				None
+			}
+			InspectorMessage::SetEffectTarget(target) => {
+				self.effect_target = target;
 				None
 			}
 			InspectorMessage::Text(TextEdit::EditorAction(action)) => self.perform_editor_action(action, selected),

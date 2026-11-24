@@ -11,7 +11,7 @@ mod view;
 
 pub use edit::{EditContext, EditOutcome, apply_layer_edit};
 pub use message::{
-	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, FillKind, InspectorMessage,
+	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, EffectTarget, FillKind, InspectorMessage,
 	OpenTypeFeatureKind, PropertyGroup, Section, TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
 };
 pub use presets::{default_preset_dir, delete_user_preset, load_user_presets, save_user_preset, user_preset_path};
