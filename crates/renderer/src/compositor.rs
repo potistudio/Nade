@@ -3,21 +3,32 @@
 use image::{ImageBuffer, Rgba, RgbaImage};
 use nade_core::{Affine, BlendMode};
 use nade_media::{MediaCache, Picture};
+use nade_typography::{CacheStats, GlyphMaskCache, TextLayoutCache};
 use rayon::prelude::*;
 
 use crate::scene::{LayerKind, Scene, SceneLayer};
 use nade_effects::{EffectContext, Surface};
 
-/// Stateful frame renderer. Keeps decoded footage between frames, so use one
-/// per thread and feed it consecutive frames where possible.
+/// Stateful frame renderer. Keeps decoded footage, text layouts and glyph masks between
+/// frames, so use one per thread and feed it consecutive frames where possible.
+///
+/// The text caches are owned (not the process wide ones), so a render thread never contends
+/// with the UI for them during playback.
 #[derive(Default)]
 pub struct Compositor {
 	media: MediaCache,
+	text_layouts: TextLayoutCache,
+	glyph_masks: GlyphMaskCache,
 }
 
 impl Compositor {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// `(layout, glyph mask)` cache statistics of the text this compositor has drawn.
+	pub fn text_cache_stats(&self) -> (CacheStats, CacheStats) {
+		(self.text_layouts.stats(), self.glyph_masks.stats())
 	}
 
 	/// Render `scene` to an opaque RGBA image (flattened over black).
@@ -83,7 +94,7 @@ impl Compositor {
 	fn draw_content(&mut self, image: &mut RgbaImage, layer: &SceneLayer, paint: &Paint) {
 		let paint = *paint;
 		match &layer.kind {
-			LayerKind::Text(text) => crate::draw_text(image, text, &paint),
+			LayerKind::Text(text) => crate::draw_text(image, text, &paint, &self.text_layouts, &self.glyph_masks),
 			LayerKind::Solid { size, color } => draw_solid(image, &paint, *size, *color),
 			LayerKind::Still { path, size } => {
 				if let Some(picture) = self.media.still(path, layer.matrix.max_scale()) {

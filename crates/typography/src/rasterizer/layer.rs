@@ -22,8 +22,10 @@
 //! the outline and the layer-wide fill coverage punched out (`stroke · (1 − fill)`), so it never
 //! shows inside a glyph, even under a semi-transparent fill or with `StrokeOverFill`.
 //!
-//! Glyphs are decoded once ([`PreparedGlyph`]) and rasterized one at a time into reusable
-//! coverage buffers, clipped to the layer rect: no per-glyph mask is kept. The caller composites
+//! Glyphs are decoded once ([`PreparedGlyph`]) and rasterized one shape at a time: a whole mask
+//! at the glyph's 1/64 px sub-pixel phase, blitted (clipped to the layer rect) into the layer's
+//! coverage buffers. [`render_text_layer_cached`] keeps those outlines and masks in a
+//! [`GlyphMaskCache`] across frames; glyphs too big to cache are rasterized directly, clipped. The caller composites
 //! the finished layer onto its canvas once, with the layer opacity and blend mode.
 //!
 //! **Animators** ([`EvaluatedText::animators`], see [`crate::animator`]) are evaluated once per
@@ -54,6 +56,7 @@ use super::shader::{Shader, premultiply};
 use super::shape::{ScreenMap, box_coverage, canvas_bounds};
 use super::{GlyphShape, PreparedGlyph, RasterBuffers, intersect, pixel_rect};
 use crate::animator::{GlyphEvalTransform, evaluate_cluster_animators};
+use crate::cache::GlyphMaskCache;
 use crate::layout::{LaidOutCluster, LaidOutGlyph, Rect, TextLayout};
 use crate::model::appearance::{BackgroundScope, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition};
 use crate::model::document::EvaluatedText;
@@ -150,11 +153,26 @@ struct DecorationSegment {
 /// animator support.
 ///
 /// `None` when nothing can be drawn: singular transform, empty canvas, or nothing visible on it.
+/// Same as [`render_text_layer_cached`] without a cache.
 pub fn render_text_layer(
 	layout: &TextLayout,
 	evaluated: &EvaluatedText,
 	matrix: &Affine,
 	canvas: [u32; 2],
+) -> Option<TextLayer> {
+	render_text_layer_cached(layout, evaluated, matrix, canvas, None)
+}
+
+/// [`render_text_layer`] with glyph outlines and coverage masks taken from (and stored in)
+/// `masks`. The result is bit-identical with or without a cache; a cache only skips outline
+/// decoding and rasterization of glyphs seen before at the same size, linear transform, shape
+/// and sub-pixel phase (e.g. every glyph of a layer that only moves).
+pub fn render_text_layer_cached(
+	layout: &TextLayout,
+	evaluated: &EvaluatedText,
+	matrix: &Affine,
+	canvas: [u32; 2],
+	masks: Option<&GlyphMaskCache>,
 ) -> Option<TextLayer> {
 	let inverse = matrix.inverse()?;
 	let map = ScreenMap::new(inverse);
@@ -190,9 +208,9 @@ pub fn render_text_layer(
 				return None;
 			}
 			if animated.matrix == Affine::IDENTITY {
-				PreparedGlyph::new(glyph, matrix)
+				PreparedGlyph::new(glyph, matrix, masks)
 			} else {
-				PreparedGlyph::with_transform(glyph, matrix, &animated.glyph_transform(glyph))
+				PreparedGlyph::with_transform(glyph, matrix, &animated.glyph_transform(glyph), masks)
 			}
 		})
 		.collect();
@@ -336,7 +354,8 @@ pub fn render_text_layer(
 			continue;
 		};
 		let opacity = glyph_opacity(animated(glyph));
-		prepared.rasterize_into(GlyphShape::Fill, [0.0, 0.0], rect, rect, &mut raster, |pixel, value| {
+		let fill = GlyphShape::Fill;
+		prepared.rasterize(fill, [0.0, 0.0], rect, rect, &mut raster, masks, |pixel, value| {
 			if fades {
 				shape_coverage[pixel] = shape_coverage[pixel].max(value);
 			}
@@ -370,7 +389,8 @@ pub fn render_text_layer(
 						let animated = animated(glyph);
 						let opacity = glyph_opacity(animated);
 						let shape = stroke.shape(animated);
-						prepared.rasterize_into(shape, stroke.shift, rect, rect, &mut raster, |pixel, value| {
+						let shift = stroke.shift;
+						prepared.rasterize(shape, shift, rect, rect, &mut raster, masks, |pixel, value| {
 							let value = fade(value, opacity);
 							if value > coverage[pixel] {
 								coverage[pixel] = value;

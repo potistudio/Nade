@@ -30,12 +30,13 @@
 //! taken); `⌥` + arrow therefore never moves the caret by word.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use iced::advanced::input_method;
 use iced::keyboard::{self, Modifiers, key::Named};
 use nade_core::{CompositionId, InstanceId};
 use nade_typography::{
-	CharacterStylePatch, CursorMove, FontCatalog, TextDocument, TextLayout, flatten_spans, layout_text,
+	CharacterStylePatch, CursorMove, FontCatalog, TextDocument, TextLayout, TextLayoutCache, flatten_spans,
 	snap_char_boundary, style_at,
 };
 use nade_viewer_panel::InlineTextOverlay;
@@ -94,8 +95,11 @@ enum Navigation {
 }
 
 /// Layout the caret math runs on: the document at `time`, as the viewer shows it.
-pub fn layout_document(document: &TextDocument, time: f32) -> TextLayout {
-	layout_text(&document.evaluate(time), FontCatalog::global())
+///
+/// Shared through [`TextLayoutCache::global`]: overlay redraws, hit tests and caret moves on
+/// unchanged text never re-shape it.
+pub fn layout_document(document: &TextDocument, time: f32) -> Arc<TextLayout> {
+	TextLayoutCache::global().get_or_layout(&document.evaluate(time), FontCatalog::global())
 }
 
 impl InlineTextEdit {
@@ -214,7 +218,7 @@ impl InlineTextEdit {
 	pub fn handle_key(
 		&mut self,
 		document: &mut TextDocument,
-		layout: impl Fn(&TextDocument) -> TextLayout,
+		layout: impl Fn(&TextDocument) -> Arc<TextLayout>,
 		input: &KeyInput,
 	) -> KeyOutcome {
 		self.clamp_to(&document.text);
@@ -305,7 +309,7 @@ impl InlineTextEdit {
 	fn navigate(
 		&mut self,
 		document: &mut TextDocument,
-		layout: impl Fn(&TextDocument) -> TextLayout,
+		layout: impl Fn(&TextDocument) -> Arc<TextLayout>,
 		navigation: Navigation,
 		extend: bool,
 	) -> KeyOutcome {

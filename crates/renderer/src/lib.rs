@@ -163,7 +163,13 @@ pub fn render_objects<'a>(
 				text.spacing,
 				text.fill_color,
 			);
-			draw_text(&mut img, &document.evaluate(time), &paint);
+			draw_text(
+				&mut img,
+				&document.evaluate(time),
+				&paint,
+				nade_typography::TextLayoutCache::global(),
+				nade_typography::GlyphMaskCache::global(),
+			);
 		}
 	}
 	img

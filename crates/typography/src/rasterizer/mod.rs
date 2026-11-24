@@ -13,6 +13,8 @@
 //! the rasterized pixels) means rotated, enlarged or anisotropically scaled glyphs have no
 //! screen-door gaps.
 
+use std::sync::Arc;
+
 use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{GlyphId, MetadataProvider};
@@ -20,6 +22,7 @@ use zeno::{Command, Fill, Join, Mask, Point, Stroke, Style, Transform};
 
 use nade_core::Affine;
 
+use crate::cache::{GlyphMaskCache, GlyphMaskKey, MAX_CACHED_MASK_BYTES, MaskStyleKey, OutlineKey, canonical_bits};
 use crate::layout::{LaidOutGlyph, Rect, TextLayout};
 use crate::model::appearance::StrokeJoin;
 use crate::model::document::EvaluatedText;
@@ -27,11 +30,13 @@ use crate::shaper::skrifa_location;
 
 #[cfg(test)]
 mod animation_tests;
+#[cfg(test)]
+mod cache_tests;
 mod layer;
 mod shader;
 mod shape;
 
-pub use layer::{TextLayer, render_text_layer};
+pub use layer::{TextLayer, render_text_layer, render_text_layer_cached};
 
 /// Alpha coverage (`0..=255`) of one glyph, positioned on the canvas.
 ///
@@ -144,7 +149,9 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 /// canvas px by `residual` (linear, max column scale 1) plus `origin`.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedGlyph {
-	commands: Vec<Command>,
+	outline: Arc<GlyphOutline>,
+	/// Cache identity of `outline`; `Some` only when rendering through a [`GlyphMaskCache`].
+	outline_key: Option<OutlineKey>,
 	residual: Affine,
 	origin: [f32; 2],
 	/// Layer px → render px for stroke widths.
@@ -155,6 +162,96 @@ pub(crate) struct PreparedGlyph {
 	residual_norm: f32,
 	/// Canvas px control box of the outline (faux bold and strokes excluded).
 	pub(crate) bounds: Rect,
+}
+
+/// A decoded glyph outline (render px, +Y down, origin at the glyph origin) and its control box.
+#[derive(Debug, Clone)]
+pub(crate) struct GlyphOutline {
+	commands: Vec<Command>,
+	control: Rect,
+}
+
+impl GlyphOutline {
+	/// Reads the outline of `glyph` at `size` px. `None` for empty glyphs and bad sizes.
+	fn decode(glyph: &LaidOutGlyph, size: f32) -> Option<Self> {
+		let commands = glyph_outline(glyph, size)?;
+		let control = Rect::from_points(commands.iter().flat_map(command_points))?;
+		Some(Self { commands, control })
+	}
+
+	/// Approximate heap bytes.
+	pub(crate) fn bytes(&self) -> usize {
+		size_of::<Self>() + self.commands.capacity() * size_of::<Command>()
+	}
+}
+
+/// Steps per px of the sub-pixel phase glyph masks are rasterized at (and cached by).
+const PHASE_STEPS: f32 = 64.0;
+
+/// Splits a canvas coordinate into whole pixels and a sub-pixel phase in `1 / PHASE_STEPS` px.
+fn snap_phase(value: f32) -> (i32, u8) {
+	let cell = value.floor();
+	let step = ((value - cell) * PHASE_STEPS).round();
+	let cell = cell.clamp(-1.0e9, 1.0e9) as i32;
+	if step >= PHASE_STEPS {
+		(cell + 1, 0)
+	} else {
+		(cell, step.max(0.0) as u8)
+	}
+}
+
+/// Exact `zeno` parameters (render px) of a [`GlyphShape`] on one glyph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ShapeSpec {
+	/// Non-zero fill, plus a round stroke of this width (faux bold).
+	Fill { bold: Option<f32> },
+	Stroke {
+		width: f32,
+		join: StrokeJoin,
+		miter_limit: f32,
+	},
+}
+
+impl ShapeSpec {
+	/// `zeno` styles: the shape and, for a faux bold fill, the bold stroke.
+	fn styles(self) -> (Style<'static>, Option<Style<'static>>) {
+		match self {
+			Self::Fill { bold } => {
+				let bold = bold.map(|width| {
+					let mut stroke = Stroke::new(width);
+					stroke.join(Join::Round);
+					Style::Stroke(stroke)
+				});
+				(Style::Fill(Fill::NonZero), bold)
+			}
+			Self::Stroke {
+				width,
+				join,
+				miter_limit,
+			} => {
+				let mut stroke = Stroke::new(width);
+				stroke.join(zeno_join(join)).miter_limit(miter_limit);
+				(Style::Stroke(stroke), None)
+			}
+		}
+	}
+
+	fn key(self) -> MaskStyleKey {
+		match self {
+			Self::Fill { bold } => MaskStyleKey::Fill {
+				faux_bold: bold.map(canonical_bits),
+			},
+			Self::Stroke {
+				width,
+				join,
+				miter_limit,
+			} => MaskStyleKey::Stroke {
+				width: canonical_bits(width),
+				join,
+				miter_limit: canonical_bits(miter_limit),
+			},
+		}
+	}
 }
 
 /// Shape rasterized from a [`PreparedGlyph`].
@@ -171,26 +268,38 @@ pub(crate) enum GlyphShape {
 }
 
 impl PreparedGlyph {
-	/// `None` for empty glyphs (spaces), non-positive font sizes and singular transforms.
-	pub(crate) fn new(glyph: &LaidOutGlyph, matrix: &Affine) -> Option<Self> {
-		Self::placed(glyph, matrix, glyph.linear_transform(), [glyph.x, glyph.y])
+	/// `None` for empty glyphs (spaces), non-positive font sizes and singular transforms. With a
+	/// `cache`, the outline comes from (and goes to) it.
+	pub(crate) fn new(glyph: &LaidOutGlyph, matrix: &Affine, cache: Option<&GlyphMaskCache>) -> Option<Self> {
+		Self::placed(glyph, matrix, glyph.linear_transform(), [glyph.x, glyph.y], cache)
 	}
 
 	/// Like [`Self::new`], drawn with `transform` (glyph outline → layer px, e.g. an animated
 	/// [`crate::GlyphEvalTransform::glyph_transform`]) instead of the glyph's own
 	/// [`LaidOutGlyph::local_transform`]. Stroke widths and faux bold scale with whatever
 	/// `transform` adds to the glyph's own scale.
-	pub(crate) fn with_transform(glyph: &LaidOutGlyph, matrix: &Affine, transform: &Affine) -> Option<Self> {
+	pub(crate) fn with_transform(
+		glyph: &LaidOutGlyph,
+		matrix: &Affine,
+		transform: &Affine,
+		cache: Option<&GlyphMaskCache>,
+	) -> Option<Self> {
 		let linear = Affine {
 			tx: 0.0,
 			ty: 0.0,
 			..*transform
 		};
-		Self::placed(glyph, matrix, linear, [transform.tx, transform.ty])
+		Self::placed(glyph, matrix, linear, [transform.tx, transform.ty], cache)
 	}
 
 	/// `glyph_linear` (outline → layer px, linear) placed at the layer px `position`.
-	fn placed(glyph: &LaidOutGlyph, matrix: &Affine, glyph_linear: Affine, position: [f32; 2]) -> Option<Self> {
+	fn placed(
+		glyph: &LaidOutGlyph,
+		matrix: &Affine,
+		glyph_linear: Affine,
+		position: [f32; 2],
+		cache: Option<&GlyphMaskCache>,
+	) -> Option<Self> {
 		if !(glyph.font_size.is_finite() && glyph.font_size > 0.0) {
 			return None;
 		}
@@ -214,8 +323,15 @@ impl PreparedGlyph {
 		if !(origin[0].is_finite() && origin[1].is_finite()) {
 			return None;
 		}
-		let commands = glyph_outline(glyph, render_size)?;
-		let control = Rect::from_points(commands.iter().flat_map(command_points))?;
+		let (outline, outline_key) = match cache {
+			Some(cache) => {
+				let key = OutlineKey::new(glyph, render_size);
+				let outline = cache.outline(&key, || GlyphOutline::decode(glyph, render_size))?;
+				(outline, Some(key))
+			}
+			None => (Arc::new(GlyphOutline::decode(glyph, render_size)?), None),
+		};
+		let control = outline.control;
 		let placed = Affine {
 			tx: origin[0],
 			ty: origin[1],
@@ -235,7 +351,8 @@ impl PreparedGlyph {
 		// bake. An animated scale on top of it is kept: animated glyphs scale their strokes.
 		let glyph_scale = glyph.linear_transform().determinant().abs().sqrt().max(1e-6);
 		Some(Self {
-			commands,
+			outline,
+			outline_key,
 			residual,
 			origin,
 			to_render: bake / glyph_scale,
@@ -270,17 +387,13 @@ impl PreparedGlyph {
 		half_width * self.to_render * self.residual_norm * spike + 2.0
 	}
 
-	/// `zeno` stroke / fill styles of `shape` (a faux bold fill is the fill plus a round stroke).
-	fn styles(&self, shape: GlyphShape) -> Option<(Style<'static>, Option<Style<'static>>)> {
+	/// Exact `zeno` parameters of `shape` (a faux bold fill is the fill plus a round stroke).
+	/// `None` when nothing would be drawn.
+	fn spec(&self, shape: GlyphShape) -> Option<ShapeSpec> {
 		match shape {
-			GlyphShape::Fill => {
-				let bold = (self.faux_bold > 0.0).then(|| {
-					let mut stroke = Stroke::new(2.0 * self.faux_bold * self.to_render);
-					stroke.join(Join::Round);
-					Style::Stroke(stroke)
-				});
-				Some((Style::Fill(Fill::NonZero), bold))
-			}
+			GlyphShape::Fill => Some(ShapeSpec::Fill {
+				bold: (self.faux_bold > 0.0).then_some(2.0 * self.faux_bold * self.to_render),
+			}),
 			GlyphShape::Stroke {
 				width,
 				join,
@@ -290,11 +403,18 @@ impl PreparedGlyph {
 				if !(width.is_finite() && width > 0.0) {
 					return None;
 				}
-				let mut stroke = Stroke::new(width * self.to_render);
-				stroke.join(zeno_join(join)).miter_limit(miter_limit.max(1.0));
-				Some((Style::Stroke(stroke), None))
+				Some(ShapeSpec::Stroke {
+					width: width * self.to_render,
+					join,
+					miter_limit: miter_limit.max(1.0),
+				})
 			}
 		}
+	}
+
+	/// `zeno` stroke / fill styles of `shape`.
+	fn styles(&self, shape: GlyphShape) -> Option<(Style<'static>, Option<Style<'static>>)> {
+		self.spec(shape).map(ShapeSpec::styles)
 	}
 
 	fn transform(&self, shift: [f32; 2]) -> Transform {
@@ -314,7 +434,128 @@ impl PreparedGlyph {
 		let (style, extra) = self.styles(shape)?;
 		let transform = Some(self.transform([0.0, 0.0]));
 		let render = |style: Style<'_>| -> GlyphMask {
-			let (data, placement) = Mask::new(&self.commands).style(style).transform(transform).render();
+			let (data, placement) = Mask::new(&self.outline.commands)
+				.style(style)
+				.transform(transform)
+				.render();
+			GlyphMask {
+				width: placement.width,
+				height: placement.height,
+				left: placement.left,
+				top: placement.top,
+				data,
+			}
+		};
+		let mask = render(style);
+		let mask = match extra {
+			Some(extra) => mask.union_max(&render(extra)),
+			None => mask,
+		};
+		(!mask.is_empty()).then_some(mask)
+	}
+
+	/// Canvas pixels `shape` (moved by `shift`) can touch.
+	fn reach_rect(&self, shape: GlyphShape, shift: [f32; 2]) -> [i32; 4] {
+		let reach = self.reach(shape);
+		pixel_rect(&Rect::new(
+			self.bounds.min_x + shift[0] - reach,
+			self.bounds.min_y + shift[1] - reach,
+			self.bounds.max_x + shift[0] + reach,
+			self.bounds.max_y + shift[1] + reach,
+		))
+	}
+
+	/// Rasterizes `shape`, moved by `shift` canvas px, into the pixels `area` of a row major
+	/// buffer over `target_rect`, like [`Self::rasterize_into`].
+	///
+	/// Glyphs whose mask fits in [`MAX_CACHED_MASK_BYTES`] are rasterized whole at their
+	/// sub-pixel phase (1/64 px) and blitted at their whole-pixel position, through `cache` when
+	/// given: the result is the same with or without a cache, and a layer that only translates
+	/// reuses its masks. Bigger glyphs are rasterized directly, clipped to `area`.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn rasterize(
+		&self,
+		shape: GlyphShape,
+		shift: [f32; 2],
+		area: [i32; 4],
+		target_rect: [i32; 4],
+		buffers: &mut RasterBuffers,
+		cache: Option<&GlyphMaskCache>,
+		mut merge: impl FnMut(usize, u8),
+	) {
+		let Some(spec) = self.spec(shape) else {
+			return;
+		};
+		let reach = self.reach_rect(shape, shift);
+		if intersect(reach, area).is_none() {
+			return;
+		}
+		let estimate = (reach[2] - reach[0]) as usize * (reach[3] - reach[1]) as usize;
+		if estimate > MAX_CACHED_MASK_BYTES {
+			self.rasterize_into(shape, shift, area, target_rect, buffers, merge);
+			return;
+		}
+		let (cell_x, phase_x) = snap_phase(self.origin[0] + shift[0]);
+		let (cell_y, phase_y) = snap_phase(self.origin[1] + shift[1]);
+		let phase = [phase_x, phase_y];
+		let mut render = || self.render_phase_mask(spec, phase, &mut buffers.scratch);
+		let cached;
+		let owned;
+		let mask = match (cache, &self.outline_key) {
+			(Some(cache), Some(outline)) => {
+				let key = GlyphMaskKey {
+					outline: outline.clone(),
+					linear: [self.residual.a, self.residual.b, self.residual.c, self.residual.d].map(canonical_bits),
+					style: spec.key(),
+					phase,
+				};
+				cached = cache.mask(&key, render);
+				cached.as_deref()
+			}
+			_ => {
+				owned = render();
+				owned.as_ref()
+			}
+		};
+		let Some(mask) = mask else {
+			return;
+		};
+		let (left, top) = (cell_x + mask.left, cell_y + mask.top);
+		let placed = [left, top, left + mask.width as i32, top + mask.height as i32];
+		let Some([x0, y0, x1, y1]) = intersect(placed, area) else {
+			return;
+		};
+		let target_width = (target_rect[2] - target_rect[0]) as usize;
+		for y in y0..y1 {
+			let source = (y - top) as usize * mask.width as usize;
+			let target = (y - target_rect[1]) as usize * target_width;
+			for x in x0..x1 {
+				let value = mask.data[source + (x - left) as usize];
+				if value > 0 {
+					merge(target + (x - target_rect[0]) as usize, value);
+				}
+			}
+		}
+	}
+
+	/// The whole mask of `spec` placed at the sub-pixel `phase` (1/64 px) of the canvas pixel
+	/// grid: `left` / `top` are relative to the glyph's whole-pixel cell. Faux bold fills are
+	/// max-unioned with their bold stroke.
+	fn render_phase_mask(&self, spec: ShapeSpec, phase: [u8; 2], scratch: &mut zeno::Scratch) -> Option<GlyphMask> {
+		let (style, extra) = spec.styles();
+		let transform = Transform::new(
+			self.residual.a,
+			self.residual.b,
+			self.residual.c,
+			self.residual.d,
+			f32::from(phase[0]) / PHASE_STEPS,
+			f32::from(phase[1]) / PHASE_STEPS,
+		);
+		let mut render = |style: Style<'_>| -> GlyphMask {
+			let (data, placement) = Mask::with_scratch(&self.outline.commands, scratch)
+				.style(style)
+				.transform(Some(transform))
+				.render();
 			GlyphMask {
 				width: placement.width,
 				height: placement.height,
@@ -335,7 +576,7 @@ impl PreparedGlyph {
 	/// only (`area`) of a row major buffer over `target_rect`: `merge(index, coverage)` is called
 	/// for every non-zero coverage value (once per `zeno` style: a faux bold fill visits a pixel
 	/// twice), `index` being the pixel's index in the target buffer.
-	pub(crate) fn rasterize_into(
+	fn rasterize_into(
 		&self,
 		shape: GlyphShape,
 		shift: [f32; 2],
@@ -347,14 +588,7 @@ impl PreparedGlyph {
 		let Some((style, extra)) = self.styles(shape) else {
 			return;
 		};
-		let reach = self.reach(shape);
-		let bounds = Rect::new(
-			self.bounds.min_x + shift[0] - reach,
-			self.bounds.min_y + shift[1] - reach,
-			self.bounds.max_x + shift[0] + reach,
-			self.bounds.max_y + shift[1] + reach,
-		);
-		let Some([x0, y0, x1, y1]) = intersect(pixel_rect(&bounds), area) else {
+		let Some([x0, y0, x1, y1]) = intersect(self.reach_rect(shape, shift), area) else {
 			return;
 		};
 		let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
@@ -363,7 +597,7 @@ impl PreparedGlyph {
 		for style in std::iter::once(style).chain(extra) {
 			buffers.mask.clear();
 			buffers.mask.resize(width * height, 0);
-			Mask::with_scratch(&self.commands, &mut buffers.scratch)
+			Mask::with_scratch(&self.outline.commands, &mut buffers.scratch)
 				.style(style)
 				.transform(Some(self.transform(local)))
 				.size(width as u32, height as u32)
@@ -419,7 +653,7 @@ pub(crate) fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
 /// Rasterizes one glyph through `matrix` (layer px → canvas px). `None` for empty glyphs
 /// (spaces), non-positive font sizes and singular transforms.
 pub fn rasterize_glyph_mask(glyph: &LaidOutGlyph, matrix: &Affine, style: MaskStyle) -> Option<GlyphMask> {
-	let prepared = PreparedGlyph::new(glyph, matrix)?;
+	let prepared = PreparedGlyph::new(glyph, matrix, None)?;
 	let shape = match style {
 		MaskStyle::Fill => GlyphShape::Fill,
 		MaskStyle::Stroke {

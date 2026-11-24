@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fontdb::{Database, ID, Source, Style};
@@ -182,6 +183,8 @@ struct CharCacheKey {
 ///
 /// Thread safe; lookups cache font bytes, custom files and fallback decisions.
 pub struct FontCatalog {
+	/// Unique per catalog instance (never reused), so caches keyed by it never mix catalogs.
+	id: u64,
 	db: Database,
 	/// Normalized family name (every localized name) → faces.
 	family_index: HashMap<String, Vec<ID>>,
@@ -288,7 +291,9 @@ impl FontCatalog {
 			bundled_dir.as_deref()
 		);
 
+		static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 		Self {
+			id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
 			db,
 			family_index,
 			path_index,
@@ -301,6 +306,12 @@ impl FontCatalog {
 			scan_cache: RwLock::new(HashMap::new()),
 			scan_order: OnceLock::new(),
 		}
+	}
+
+	/// Identity of this catalog instance, unique for the process lifetime. Two catalogs never share
+	/// an id, even after one is dropped.
+	pub fn id(&self) -> u64 {
+		self.id
 	}
 
 	/// The underlying database (for code that needs raw face info).

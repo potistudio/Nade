@@ -2,7 +2,8 @@
 
 use image::RgbaImage;
 use nade_typography::{
-	EvaluatedText, FontCatalog, Rect, TextDocument, TextLayer, WHITE, layout_text, render_text_layer,
+	EvaluatedText, FontCatalog, GlyphMaskCache, Rect, TextDocument, TextLayer, TextLayoutCache, WHITE,
+	render_text_layer_cached,
 };
 use rayon::prelude::*;
 
@@ -11,8 +12,12 @@ use crate::compositor::{self, Paint};
 /// Layout box of `evaluated` in layer px (+Y down, around the layer origin). Used by the UI
 /// for selection gizmos and hit-testing; matches what [`draw_text`] lays out. Text animators
 /// move the drawn glyphs, never this box: gizmos stay put while the text animates.
+///
+/// Layouts come from [`TextLayoutCache::global`], so UI redraws never re-shape unchanged text.
 pub fn measure_text_document(evaluated: &EvaluatedText) -> Rect {
-	layout_text(evaluated, FontCatalog::global()).layout_bounds
+	TextLayoutCache::global()
+		.get_or_layout(evaluated, FontCatalog::global())
+		.layout_bounds
 }
 
 /// Unscaled layout box `[width, height]` of legacy text fields (block centered on the layer
@@ -22,7 +27,11 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 		return None;
 	}
 	let document = TextDocument::from_legacy(text, font_path, font_size, spacing, WHITE);
-	Some(layout_text(&document.evaluate(0.0), FontCatalog::global()).size())
+	Some(
+		TextLayoutCache::global()
+			.get_or_layout(&document.evaluate(0.0), FontCatalog::global())
+			.size(),
+	)
 }
 
 /// Draws a text layer; `paint.matrix` maps layer px to canvas px.
@@ -32,7 +41,16 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 /// blended onto the canvas once with `paint.opacity` and `paint.blend`. Overlapping glyphs,
 /// strokes and boxes therefore never darken each other when the layer is semi-transparent or
 /// uses a blend mode.
-pub(crate) fn draw_text(image: &mut RgbaImage, evaluated: &EvaluatedText, paint: &Paint) {
+///
+/// The layout comes from `layouts` and glyph outlines / masks from `masks`, so a layer that
+/// only moves, fades or changes its appearance is neither re-shaped nor re-rasterized.
+pub(crate) fn draw_text(
+	image: &mut RgbaImage,
+	evaluated: &EvaluatedText,
+	paint: &Paint,
+	layouts: &TextLayoutCache,
+	masks: &GlyphMaskCache,
+) {
 	let opacity = paint.opacity.clamp(0.0, 1.0);
 	if opacity <= 0.0 {
 		return;
@@ -41,8 +59,9 @@ pub(crate) fn draw_text(image: &mut RgbaImage, evaluated: &EvaluatedText, paint:
 	if !determinant.is_finite() || determinant.abs() < 1e-12 {
 		return;
 	}
-	let layout = layout_text(evaluated, FontCatalog::global());
-	let Some(layer) = render_text_layer(&layout, evaluated, &paint.matrix, [image.width(), image.height()]) else {
+	let layout = layouts.get_or_layout(evaluated, FontCatalog::global());
+	let canvas = [image.width(), image.height()];
+	let Some(layer) = render_text_layer_cached(&layout, evaluated, &paint.matrix, canvas, Some(masks)) else {
 		return;
 	};
 	blend_onto(image, &layer, opacity, paint.blend);
@@ -102,6 +121,49 @@ mod tests {
 		layer.set_content(InstanceContent::from_text_document(document));
 		layer.transform.opacity = opacity;
 		Scene::from_composition(&composition, time, 1.0, |_| true, &())
+	}
+
+	#[test]
+	fn compositor_reuses_text_caches_across_moving_frames() {
+		let mut document = nade_typography::TextDocument::new("Cached");
+		document.default_style.font_size = 32.0;
+		document.appearance.add_stroke(nade_typography::TextStroke {
+			color: [1.0, 0.0, 0.0, 1.0],
+			width: 4.0,
+			..nade_typography::TextStroke::default()
+		});
+		let mut composition = Composition::new(nade_core::CompositionId::new(0), "Text", 240, 240, 30.0);
+		composition.set_background([0.0, 0.0, 0.0, 1.0]);
+		let id = {
+			let layer = composition.add_instance_named(NodeId::new(0), "Text");
+			layer.set_content(InstanceContent::from_text_document(document));
+			layer.id()
+		};
+		let mut compositor = crate::Compositor::new();
+		let mut first = None;
+		for frame in 0..10 {
+			let layer = composition.get_mut(id).unwrap();
+			layer.transform.position = [frame as f32 * 4.0 - 60.0, frame as f32 * 3.0 - 20.0, 0.0];
+			layer.transform.opacity = 1.0 - frame as f32 * 0.05;
+			let scene = Scene::from_composition(&composition, frame as f32 / 30.0, 1.0, |_| true, &());
+			let image = compositor.render(&scene);
+			// A cold compositor draws the very same frame.
+			assert_eq!(image, crate::render_scene(&scene), "frame {frame}");
+			assert!(lit_bounds(&image).is_some());
+			let (layouts, masks) = compositor.text_cache_stats();
+			match first {
+				None => {
+					assert_eq!(layouts.misses, 1);
+					assert!(masks.misses > 0);
+					first = Some((layouts.misses, masks.misses));
+				}
+				Some(first) => {
+					assert_eq!((layouts.misses, masks.misses), first, "frame {frame} missed");
+					assert_eq!(layouts.hits, frame);
+					assert!(masks.hits >= frame * first.1);
+				}
+			}
+		}
 	}
 
 	#[test]
