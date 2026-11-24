@@ -15,7 +15,9 @@ use super::rich_text::{
 	floor_char_boundary, floor_grapheme_boundary, next_grapheme_boundary, next_word_boundary, normalize_kerning,
 	prev_grapheme_boundary, prev_word_boundary, snap_char_boundary,
 };
-use super::style::CharacterStylePatch;
+use nade_effect_model::EffectStack;
+
+use super::style::{CharacterStylePatch, TextEffectScope};
 
 /// Pair kerning closer to zero than this (1/1000 em) is removed.
 pub const KERNING_EPSILON: f32 = 1e-3;
@@ -119,6 +121,28 @@ impl TextDocument {
 			merged.merge(&patch);
 			Some(merged)
 		});
+	}
+
+	/// Effect stack of the character starting at `byte_offset`: the last span over it that sets
+	/// one, else the default style's (what [`style_at`](super::rich_text::style_at) resolves,
+	/// without building the whole style).
+	pub fn effects_at(&self, byte_offset: usize) -> &EffectStack {
+		self.spans
+			.iter()
+			.rev()
+			.filter(|span| span.contains(byte_offset))
+			.find_map(|span| span.style.effects.as_ref())
+			.unwrap_or(&self.default_style.effects)
+	}
+
+	/// Effect scope of the character starting at `byte_offset` (see [`Self::effects_at`]).
+	pub fn effect_scope_at(&self, byte_offset: usize) -> TextEffectScope {
+		self.spans
+			.iter()
+			.rev()
+			.filter(|span| span.contains(byte_offset))
+			.find_map(|span| span.style.effect_scope)
+			.unwrap_or(self.default_style.effect_scope)
 	}
 
 	/// Resets `range` (snapped outwards to grapheme boundaries) to the default style.
@@ -556,5 +580,33 @@ mod tests {
 		assert_eq!(document.prev_grapheme_boundary(5), 4);
 		assert_eq!(document.next_word_boundary(0), 2);
 		assert_eq!(document.prev_word_boundary(5), 3);
+	}
+
+	#[test]
+	fn effects_resolve_like_styles_and_survive_edits() {
+		let mut document = TextDocument::new("Hello world");
+		document
+			.default_style
+			.effects
+			.add(nade_effect_model::EffectKind::Invert);
+		let mut glow = EffectStack::new();
+		glow.add(nade_effect_model::EffectKind::Glow);
+		document.apply_style_patch(
+			6..11,
+			CharacterStylePatch {
+				effects: Some(glow.clone()),
+				effect_scope: Some(TextEffectScope::Glyph),
+				..CharacterStylePatch::default()
+			},
+		);
+		assert_eq!(document.effects_at(0), &document.default_style.effects);
+		assert_eq!(document.effect_scope_at(0), TextEffectScope::Span);
+		assert_eq!(document.effects_at(7), &glow);
+		assert_eq!(document.effect_scope_at(7), TextEffectScope::Glyph);
+		assert_eq!(document.evaluate(0.0).style_at(7).effects, glow);
+		// The span follows the text it styles.
+		document.insert_str(0, ">> ");
+		assert_eq!(document.effects_at(10), &glow);
+		assert_ne!(document.effects_at(3), &glow);
 	}
 }
