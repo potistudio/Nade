@@ -14,7 +14,7 @@ use nade_constants::style::{
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
 	BackgroundScope, FillStyle, GradientScope, GradientStop, PaintOrder, StrokeJoin, StrokePosition, TextAppearance,
-	TextBackground, TextDecoration, TextDocument, TextStroke,
+	TextBackground, TextDecoration, TextDocument, TextPropertyChannel, TextStroke,
 };
 
 use crate::draggable_number::number_field;
@@ -23,8 +23,8 @@ use crate::view::ROW_HEIGHT;
 use crate::view::labelled;
 use crate::view::sections::effect_block::small_button;
 use crate::view::sections::fill::{SWATCH_WIDTH, alpha_field, color_rows, color_swatch, color_wells, wells_row};
-use crate::view::sections::text::{fill_segment, segment, toggle_button};
-use crate::{FillKind, InspectorMessage, TextEdit};
+use crate::view::sections::text::{fill_segment, property_key_cluster, segment, toggle_button};
+use crate::{FillKind, InspectorMessage, TextEdit, TextPropertyKeyGroup};
 
 /// Width of a gradient stop offset field.
 const OFFSET_FIELD_WIDTH: f32 = 52.0;
@@ -49,12 +49,14 @@ pub(crate) fn appearance_groups<'a>(
 	decoration: &TextDecoration,
 	selected_fill: Option<[f32; 4]>,
 	ui: &'a InspectorUi,
+	time: f32,
+	keyed: bool,
 ) -> Vec<Vec<Element<'a, InspectorMessage>>> {
 	let appearance = &document.appearance;
 	let mut fill = fill_mode_rows(appearance);
 	match (selected_fill, &appearance.fill) {
-		(Some(color), FillStyle::Solid(_)) => fill.extend(color_rows("Color", color, ui)),
-		_ => fill.extend(fill_detail_rows(appearance, ui)),
+		(Some(color), FillStyle::Solid(_)) => fill.extend(color_rows("Color", color, ui, None)),
+		_ => fill.extend(fill_detail_rows(document, time, keyed, ui)),
 	}
 
 	let mut strokes = Vec::new();
@@ -96,9 +98,20 @@ fn fill_mode_rows<'a>(appearance: &TextAppearance) -> Vec<Element<'a, InspectorM
 	vec![labelled("Fill", modes.into())]
 }
 
-fn fill_detail_rows<'a>(appearance: &'a TextAppearance, ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
+fn fill_detail_rows<'a>(
+	document: &'a TextDocument,
+	time: f32,
+	keyed: bool,
+	ui: &'a InspectorUi,
+) -> Vec<Element<'a, InspectorMessage>> {
+	let appearance = &document.appearance;
 	match &appearance.fill {
-		FillStyle::Solid(color) => color_rows("Color", *color, ui),
+		FillStyle::Solid(_) => {
+			let color =
+				TextPropertyChannel::FILL_COLOR.map(|channel| document.property_at(channel, time).unwrap_or(1.0));
+			let keys = keyed.then(|| property_key_cluster(document, TextPropertyKeyGroup::FillColor, time));
+			color_rows("Color", color, ui, keys)
+		}
 		FillStyle::LinearGradient {
 			angle_deg,
 			stops,
@@ -666,7 +679,7 @@ mod tests {
 	fn solid_fill_groups() {
 		let ui = InspectorUi::default();
 		let document = TextDocument::default();
-		let groups = appearance_groups(&document, &document.default_style.decoration, None, &ui);
+		let groups = appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true);
 
 		assert_eq!(groups.len(), 4);
 		// Mode toggle, the swatch / hex / opacity row and the color wells.
@@ -690,7 +703,7 @@ mod tests {
 			scope: GradientScope::Block,
 		};
 		// Mode, scope, angle, stops header, stop list.
-		let linear = appearance_groups(&document, &document.default_style.decoration, None, &ui)[0].len();
+		let linear = appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true)[0].len();
 		assert_eq!(linear, 5);
 
 		document.appearance.fill = FillStyle::RadialGradient {
@@ -700,7 +713,7 @@ mod tests {
 			scope: GradientScope::PerLine,
 		};
 		// One row more than linear: center and radius instead of the angle.
-		let radial = appearance_groups(&document, &document.default_style.decoration, None, &ui)[0].len();
+		let radial = appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true)[0].len();
 		assert_eq!(radial, 6);
 	}
 
@@ -713,7 +726,7 @@ mod tests {
 		document.appearance.add_stroke(TextStroke::default());
 		// Paint order, header, two cards.
 		assert_eq!(
-			appearance_groups(&document, &document.default_style.decoration, None, &ui)[1].len(),
+			appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true)[1].len(),
 			4
 		);
 	}
@@ -723,13 +736,13 @@ mod tests {
 	fn background_groups_expand() {
 		let ui = InspectorUi::default();
 		let mut document = TextDocument::default();
-		let folded = appearance_groups(&document, &document.default_style.decoration, None, &ui)[2].len();
+		let folded = appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true)[2].len();
 		assert_eq!(folded, 1);
 
 		document.appearance.background.enabled = true;
 		// Switch, scope, color, wells, padding, corner, border, border wells.
 		assert_eq!(
-			appearance_groups(&document, &document.default_style.decoration, None, &ui)[2].len(),
+			appearance_groups(&document, &document.default_style.decoration, None, &ui, 0.0, true)[2].len(),
 			8
 		);
 	}

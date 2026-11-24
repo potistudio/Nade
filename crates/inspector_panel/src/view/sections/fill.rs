@@ -8,7 +8,7 @@ use nade_constants::widgets;
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
 use crate::state::InspectorUi;
-use crate::view::{LABEL_WIDTH, LEADING_WIDTH, labelled};
+use crate::view::{LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
 
 /// Width of a color swatch in a row.
 pub(crate) const SWATCH_WIDTH: f32 = 22.0;
@@ -27,14 +27,16 @@ pub(crate) fn to_hex(color: [f32; 4]) -> String {
 
 /// Fill color rows of a solid layer.
 pub(crate) fn fill_rows<'a>(fill: [f32; 4], ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
-	color_rows("Fill", fill, ui)
+	color_rows("Fill", fill, ui, None)
 }
 
-/// Swatch, hex, opacity row and the color wells, labeled `label`.
+/// Swatch, hex, opacity row and the color wells, labeled `label` and prefixed by the key
+/// cluster of `keys` when the color is keyframeable.
 pub(crate) fn color_rows<'a>(
 	label: &'a str,
 	fill: [f32; 4],
 	ui: &'a InspectorUi,
+	keys: Option<Element<'a, InspectorMessage>>,
 ) -> Vec<Element<'a, InspectorMessage>> {
 	let hex = ui.hex_draft.clone().unwrap_or_else(|| to_hex(fill));
 	let fill_row = row![
@@ -52,10 +54,11 @@ pub(crate) fn color_rows<'a>(
 	.spacing(SPACE_2)
 	.align_y(Alignment::Center);
 
-	vec![
-		labelled(label, fill_row.into()),
-		wells_row(fill, InspectorMessage::SetFillRgb),
-	]
+	let label_row = match keys {
+		Some(keys) => keyed(keys, label, fill_row.into()),
+		None => labelled(label, fill_row.into()),
+	};
+	vec![label_row, wells_row(fill, InspectorMessage::SetFillRgb)]
 }
 
 /// Solid swatch of a color (opacity is shown by the alpha field).

@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, update};
 use nade_domain::{
-	AssetType, Instance, InstanceContent, MediaKind, MediaSource, Project, TransformAnimation, TransformProperty,
+	AssetType, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project, TransformAnimation,
+	TransformProperty,
 };
 use nade_renderer::Scene;
 use nade_typography::{BoxMode, OverflowMode};
@@ -244,9 +245,17 @@ struct AssetDrop {
 struct KeyDragSession {
 	clip_id: usize,
 	origin: f32,
-	keys: Vec<(TransformProperty, u64)>,
-	/// `(effect id, slot, key id)` of effect keys on `origin`.
-	effect_keys: Vec<(u32, usize, u64)>,
+	/// Every key (transform, effect, text property, source text and animator) that sat on
+	/// `origin` when the drag started.
+	keys: Vec<InstanceKey>,
+}
+
+/// Moves every pinned key of a drag to `time`. Keys keep their value and are clamped between
+/// their neighbours, so the pinned handles keep following the pointer for the whole drag.
+fn move_pinned_keys(layer: &mut Instance, keys: &[InstanceKey], time: f32) {
+	for key in keys {
+		layer.move_key(*key, time);
+	}
 }
 
 /// Main application state managing the UI, rendering, and project data
@@ -2587,41 +2596,13 @@ impl NadeApp {
 			.as_ref()
 			.is_some_and(|drag| drag.clip_id == clip_id && drag.origin == origin);
 		if !same_drag {
-			let keys = TransformProperty::ALL
-				.into_iter()
-				.filter_map(|property| Some((property, layer.animation.curve(property).key_at(origin)?.id)))
-				.collect();
-			let effect_keys = layer
-				.effects
-				.iter()
-				.flat_map(|effect| {
-					effect
-						.keys_at(origin)
-						.into_iter()
-						.map(move |(slot, key)| (effect.id, slot, key))
-				})
-				.collect();
-			self.key_drag = Some(KeyDragSession {
-				clip_id,
-				origin,
-				keys,
-				effect_keys,
-			});
+			let keys = layer.keys_at(origin);
+			self.key_drag = Some(KeyDragSession { clip_id, origin, keys });
 		}
-		let Some(KeyDragSession { keys, effect_keys, .. }) = &self.key_drag else {
+		let Some(KeyDragSession { keys, .. }) = &self.key_drag else {
 			return;
 		};
-		for (property, id) in keys {
-			let curve = layer.animation.curve_mut(*property);
-			if let Some(value) = curve.key(*id).map(|key| key.value) {
-				curve.set_key(*id, time, value);
-			}
-		}
-		for (effect, slot, key) in effect_keys {
-			if let Some(effect) = layer.effect_mut(*effect) {
-				effect.move_key(*slot, *key, time);
-			}
-		}
+		move_pinned_keys(layer, keys, time);
 		if !same_drag {
 			self.select_object(ObjectId::Instance { composition, instance });
 		}
@@ -2751,17 +2732,18 @@ impl NadeApp {
 	/// インスペクターの本文エディタを選択中のテキストレイヤーに合わせる。
 	/// レイヤーか本文が変わった時だけ読み直すので、入力中のカーソル位置は保たれる。
 	fn sync_inspector_text_editor(&mut self) {
+		let time = self.current_model.preview.time;
 		let selected_text = match self.project_pane.selected_id {
 			Some(ObjectId::Instance { composition, instance }) => self
 				.project
 				.composition(&composition)
 				.and_then(|comp| comp.get(instance))
 				.and_then(|obj| obj.content().as_text_document())
-				.map(|document| (instance, document.text.as_str())),
+				.map(|document| (instance, editor_text(document, time))),
 			_ => None,
 		};
 		match selected_text {
-			Some((instance, text)) => self.inspector_ui.sync_text_editor(Some(instance), text),
+			Some((instance, text)) => self.inspector_ui.sync_text_editor(Some(instance), &text),
 			None => self.inspector_ui.sync_text_editor(None, ""),
 		}
 	}
@@ -2811,6 +2793,9 @@ impl NadeApp {
 				self.inspector_ui
 					.toggle(nade_inspector_panel::Section::Effects, self.now);
 			}
+		}
+		if let Some(animator) = outcome.added_animator {
+			self.inspector_ui.expand_animator(instance, animator);
 		}
 		if let Some((icon, text)) = outcome.toast {
 			self.show_toast(icon, text);
@@ -3661,6 +3646,16 @@ impl NadeApp {
 	}
 }
 
+/// Text the inspector editor shows for `document` at `time`: a source text key holds the
+/// text from its time on, so the editor always shows what the layer renders.
+fn editor_text(document: &nade_typography::TextDocument, time: f32) -> String {
+	document
+		.source_text
+		.evaluate_at(time, &document.text, &document.spans)
+		.0
+		.to_string()
+}
+
 /// `#RRGGBB` / `RRGGBB` / `#RGB` → linear 0..1 RGB.
 /// Apply an inspector edit to effect `id` of `layer`. Returns the toast to
 /// show and the time to jump to, if any.
@@ -3759,6 +3754,57 @@ mod tests {
 
 	fn press(key: &str, modifiers: Modifiers) -> Option<Message> {
 		shortcut(&Key::Character(key.into()), modifiers)
+	}
+
+	/// A timeline key drag pins every key at the origin, so text property, source text and
+	/// animator keys move with the transform keys.
+	#[test]
+	fn timeline_key_drag_moves_text_keys() {
+		use super::move_pinned_keys;
+		use nade_core::{InstanceId, NodeId};
+		use nade_domain::{Instance, InstanceContent, InstanceKey, TransformProperty};
+		use nade_typography::{TextAnimatorPreset, TextDocument};
+
+		let mut layer = Instance::new(InstanceId::new(0), NodeId::new(0), "Title", 0.0, 5.0);
+		let mut document = TextDocument::new("Hi");
+		document.animation.font_size.add_key(1.0, 24.0);
+		document.animation.font_size.add_key(3.0, 48.0);
+		document.source_text.add_key(1.0, "Hello", Vec::new());
+		let mut animator = TextAnimatorPreset::FadeUp.build(0);
+		animator.shift_times(1.0);
+		document.add_animator(animator);
+		layer.set_content(InstanceContent::from_text_document(document));
+		layer.toggle_key_at(TransformProperty::Opacity, 1.0);
+
+		let pinned = layer.keys_at(1.0);
+		let text_keys = pinned.iter().filter(|key| matches!(key, InstanceKey::Text(_))).count();
+		assert_eq!(text_keys, 3, "font size, source text and animator key");
+		assert!(pinned.iter().any(|key| matches!(
+			key,
+			InstanceKey::Transform {
+				property: TransformProperty::Opacity,
+				..
+			}
+		)));
+
+		// Like the timeline drag: the pinned handles follow the pointer.
+		for time in [1.5, 1.25] {
+			move_pinned_keys(&mut layer, &pinned, time);
+		}
+
+		let mut times: Vec<f32> = layer.key_times().collect();
+		times.sort_by(f32::total_cmp);
+		times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+		assert_eq!(times, vec![1.25, 2.0, 3.0]);
+
+		let document = layer.content().as_text_document().expect("text layer");
+		assert_eq!(document.source_text.keys[0].time, 1.25);
+		assert_eq!(document.source_text.keys[0].text, "Hello");
+		assert_eq!(document.animation.font_size.keys()[0].time, 1.25);
+		assert_eq!(document.animators[0].selector.offset_curve.keys()[0].time, 1.25);
+		assert_eq!(layer.animation.curve(TransformProperty::Opacity).keys()[0].time, 1.25);
+		// Moving keys never changes their values.
+		assert_eq!(document.animation.font_size.keys()[0].value, 24.0);
 	}
 
 	#[test]

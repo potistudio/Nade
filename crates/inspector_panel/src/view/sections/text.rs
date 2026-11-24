@@ -13,17 +13,21 @@ use nade_constants::style::{
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
 	BlockAlign, BoxMode, CharacterStyle, FontTag, LineBreakMode, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
-	OverflowMode, TextAlign, TextDocument, TextOrientation, TextTransform, VariableAxisInfo, WritingMode,
+	OverflowMode, TextAlign, TextDocument, TextOrientation, TextPropertyChannel, TextTransform, VariableAxisInfo,
+	WritingMode,
 };
 use std::fmt;
 use std::ops::Range;
 
-use crate::draggable_number::number_field;
+use crate::draggable_number::{KeyState, number_field};
 use crate::fonts::WeightChoice;
 use crate::state::InspectorUi;
+use crate::target::LayerTarget;
+use crate::view::sections::key_cluster::{RowKeys, key_cluster};
+use crate::view::sections::text_animators::animator_rows;
 use crate::view::sections::text_appearance::appearance_groups;
-use crate::view::{ROW_HEIGHT, labelled, labelled_top};
-use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit};
+use crate::view::{LABEL_WIDTH, ROW_HEIGHT, keyed, labelled};
+use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit, TextPropertyKeyGroup};
 
 /// Content editor height: about four lines of UI text.
 const EDITOR_HEIGHT: f32 = 72.0;
@@ -56,11 +60,12 @@ fn control_line_height() -> LineHeight {
 }
 
 pub(crate) fn text_rows<'a>(
+	layer: &LayerTarget<'a>,
 	document: &'a TextDocument,
-	time: f32,
-	selection: Option<Range<usize>>,
 	ui: &'a InspectorUi,
 ) -> Element<'a, InspectorMessage> {
+	let time = layer.time;
+	let selection = layer.text_selection.clone();
 	let vertical = document.paragraph.writing_mode.is_vertical();
 	// 選択範囲があれば、その先頭文字の実際のスタイルを表示・編集する
 	let selection = selection.filter(|range| range.start < range.end && range.end <= document.text.len());
@@ -75,22 +80,33 @@ pub(crate) fn text_rows<'a>(
 		.zip(evaluated.as_ref())
 		.map(|(range, evaluated)| evaluated.fill_color_at(range.start, 0.0));
 
-	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![vec![content_row(ui)]];
+	// 選択範囲の編集中はスタイルが範囲のものになるので、キーフレームは出さない
+	let keyframed = selection.is_none();
+
+	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![vec![content_row(document, time, ui)]];
 	if let Some(range) = &selection {
 		groups[0].push(selection_row(document, range.clone()));
 	}
 	groups.extend([
 		font_rows(style, ui),
-		metric_rows(document, style),
+		metric_rows(document, style, time, keyframed),
 		layout_rows(document, style),
 		character_rows(style),
 		vec![feature_row(style, vertical)],
 	]);
-	let axes = variable_axis_rows(style, ui);
+	let axes = variable_axis_rows(document, style, time, keyframed, ui);
 	if !axes.is_empty() {
 		groups.push(axes);
 	}
-	groups.extend(appearance_groups(document, &style.decoration, selected_fill, ui));
+	groups.extend(appearance_groups(
+		document,
+		&style.decoration,
+		selected_fill,
+		ui,
+		time,
+		keyframed,
+	));
+	groups.push(vec![animator_rows(document, layer.instance.id(), time, ui)]);
 
 	let mut rows = column![].spacing(SPACE_1 + 1.0);
 	for (index, group) in groups.into_iter().enumerate() {
@@ -108,7 +124,7 @@ pub(crate) fn text_rows<'a>(
 // Content
 // ---------------------------------------------------------------------------
 
-fn content_row(ui: &InspectorUi) -> Element<'_, InspectorMessage> {
+fn content_row<'a>(document: &'a TextDocument, time: f32, ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
 	let editor = text_editor(&ui.text_editor)
 		.placeholder("Text")
 		.on_action(|action| msg(TextEdit::EditorAction(action)))
@@ -117,7 +133,90 @@ fn content_row(ui: &InspectorUi) -> Element<'_, InspectorMessage> {
 		.padding([SPACE_2, 7.0])
 		.height(EDITOR_HEIGHT)
 		.style(widgets::text_editor);
-	labelled_top("Content", editor.into())
+	let track = &document.source_text;
+	let keys = RowKeys {
+		animated: !track.is_empty(),
+		on_key: track.has_key_at(time),
+		previous: track.previous_key_time(time).is_some(),
+		next: track.next_key_time(time).is_some(),
+	};
+	let cluster = key_cluster(keys, msg(TextEdit::ToggleSourceTextKey), |forward| {
+		msg(TextEdit::JumpToSourceTextKey { forward })
+	});
+	row![
+		cluster,
+		container(ui_label("Content", FONT_UI).color(TEXT_SECONDARY_COLOR))
+			.width(LABEL_WIDTH)
+			.height(ROW_HEIGHT)
+			.align_y(Alignment::Center),
+		editor,
+	]
+	.spacing(SPACE_2)
+	.align_y(Alignment::Start)
+	.into()
+}
+
+// ---------------------------------------------------------------------------
+// Keyframes
+// ---------------------------------------------------------------------------
+
+/// Whether `channel` is animated and has a key on the playhead.
+fn property_key_state(document: &TextDocument, channel: TextPropertyChannel, time: f32) -> KeyState {
+	if !document.animation.is_animated(channel) {
+		return KeyState::Static;
+	}
+	if document.has_property_key_at(channel, time) {
+		KeyState::OnKey
+	} else {
+		KeyState::Animated
+	}
+}
+
+/// `[‹][◆][›]` of a layer property row (every channel of `group`).
+pub(crate) fn property_key_cluster<'a>(
+	document: &TextDocument,
+	group: TextPropertyKeyGroup,
+	time: f32,
+) -> Element<'a, InspectorMessage> {
+	let channels = group.channels();
+	let has_adjacent = |forward: bool| {
+		channels.iter().any(|channel| {
+			document.animation.curve(*channel).is_some_and(|curve| {
+				if forward {
+					curve.next_key_time(time).is_some()
+				} else {
+					curve.previous_key_time(time).is_some()
+				}
+			})
+		})
+	};
+	let keys = RowKeys {
+		animated: channels.iter().any(|channel| document.animation.is_animated(*channel)),
+		on_key: channels
+			.iter()
+			.any(|channel| document.has_property_key_at(*channel, time)),
+		previous: has_adjacent(false),
+		next: has_adjacent(true),
+	};
+	key_cluster(keys, msg(TextEdit::TogglePropertyKey(group)), move |forward| {
+		msg(TextEdit::JumpToPropertyKey { group, forward })
+	})
+}
+
+/// A labelled row with `group`'s key cluster in front (or an empty gap while text is selected).
+fn property_row<'a>(
+	document: &TextDocument,
+	group: TextPropertyKeyGroup,
+	time: f32,
+	keyframed: bool,
+	label: impl iced::widget::text::IntoFragment<'a>,
+	content: Element<'a, InspectorMessage>,
+) -> Element<'a, InspectorMessage> {
+	if keyframed {
+		keyed(property_key_cluster(document, group, time), label, content)
+	} else {
+		labelled(label, content)
+	}
 }
 
 /// Default editor bindings, except that Command + letter shortcuts other than the editing
@@ -259,26 +358,43 @@ fn missing_badge<'a>() -> Element<'a, InspectorMessage> {
 // Metrics
 // ---------------------------------------------------------------------------
 
-fn metric_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
-	let font_size = style.font_size;
+fn metric_rows<'a>(
+	document: &TextDocument,
+	style: &CharacterStyle,
+	time: f32,
+	keyframed: bool,
+) -> Vec<Element<'a, InspectorMessage>> {
+	// アニメーションしている値は現在時刻の評価値を見せる
+	let font_size = document
+		.property_at(TextPropertyChannel::FontSize, time)
+		.unwrap_or(style.font_size);
+	let tracking = document
+		.property_at(TextPropertyChannel::Tracking, time)
+		.unwrap_or(style.tracking);
 
-	let size = row![
-		number_field(font_size, |value| msg(TextEdit::SetFontSize(value)))
-			.default_value(nade_typography::DEFAULT_FONT_SIZE)
-			.suffix(" px")
-			.step(0.5)
-			.precision(0),
-		// Tracking in 1/1000 em.
-		number_field(style.tracking, |value| msg(TextEdit::SetTracking(value)))
-			.prefix("⇔", TEXT_MUTED_COLOR)
-			.default_value(0.0)
-			.step(1.0)
-			.precision(0),
-	]
-	.spacing(SPACE_2);
+	let size = number_field(font_size, |value| msg(TextEdit::SetFontSize(value)))
+		.default_value(nade_typography::DEFAULT_FONT_SIZE)
+		.suffix(" px")
+		.step(0.5)
+		.precision(0)
+		.key_state(property_key_state(document, TextPropertyChannel::FontSize, time))
+		.into();
+	// Tracking in 1/1000 em.
+	let track = number_field(tracking, |value| msg(TextEdit::SetTracking(value)))
+		.prefix("⇔", TEXT_MUTED_COLOR)
+		.default_value(0.0)
+		.step(1.0)
+		.precision(0)
+		.key_state(property_key_state(document, TextPropertyChannel::Tracking, time))
+		.into();
 
-	let line_height = document.paragraph.line_height;
-	let is_auto = matches!(line_height, LineHeightMode::Auto(_));
+	let mode = document.paragraph.line_height;
+	let is_auto = matches!(mode, LineHeightMode::Auto(_));
+	let line_height = mode.with_value(
+		document
+			.property_at(TextPropertyChannel::LineHeight, time)
+			.unwrap_or_else(|| mode.value()),
+	);
 	// モード切り替えでは見た目の行送りを保つ
 	let pixels = line_height.resolve(font_size);
 	let as_auto = LineHeightMode::Auto(pixels / font_size.max(1.0));
@@ -298,7 +414,8 @@ fn metric_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Eleme
 		.suffix(" px")
 		.step(0.5)
 		.precision(1),
-	};
+	}
+	.key_state(property_key_state(document, TextPropertyChannel::LineHeight, time));
 	let leading = row![
 		segment(
 			"Auto",
@@ -312,7 +429,25 @@ fn metric_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Eleme
 	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 
-	vec![labelled("Size", size.into()), labelled("Leading", leading.into())]
+	vec![
+		property_row(document, TextPropertyKeyGroup::FontSize, time, keyframed, "Size", size),
+		property_row(
+			document,
+			TextPropertyKeyGroup::Tracking,
+			time,
+			keyframed,
+			"Track",
+			track,
+		),
+		property_row(
+			document,
+			TextPropertyKeyGroup::LineHeight,
+			time,
+			keyframed,
+			"Lead",
+			leading.into(),
+		),
+	]
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +824,13 @@ fn feature_row<'a>(style: &CharacterStyle, vertical: bool) -> Element<'a, Inspec
 // Variable font axes
 // ---------------------------------------------------------------------------
 
-fn variable_axis_rows<'a>(style: &CharacterStyle, ui: &InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
+fn variable_axis_rows<'a>(
+	document: &TextDocument,
+	style: &CharacterStyle,
+	time: f32,
+	keyframed: bool,
+	ui: &InspectorUi,
+) -> Vec<Element<'a, InspectorMessage>> {
 	let info = ui.font_info(&style.font);
 	if info.axes.is_empty() {
 		return Vec::new();
@@ -711,13 +852,25 @@ fn variable_axis_rows<'a>(style: &CharacterStyle, ui: &InspectorUi) -> Vec<Eleme
 	.align_y(Alignment::Center);
 
 	let mut rows = vec![labelled("Variable", caption.into())];
-	rows.extend(info.axes.iter().map(|axis| axis_row(axis, style)));
+	rows.extend(
+		info.axes
+			.iter()
+			.map(|axis| axis_row(document, axis, style, time, keyframed)),
+	);
 	rows
 }
 
-fn axis_row<'a>(axis: &VariableAxisInfo, style: &CharacterStyle) -> Element<'a, InspectorMessage> {
+fn axis_row<'a>(
+	document: &TextDocument,
+	axis: &VariableAxisInfo,
+	style: &CharacterStyle,
+	time: f32,
+	keyframed: bool,
+) -> Element<'a, InspectorMessage> {
 	let tag = axis.tag;
-	let value = axis_value(axis, style);
+	let value = document
+		.property_at(TextPropertyChannel::Variation(tag), time)
+		.unwrap_or_else(|| axis_value(axis, style));
 	let wide = axis.max_value - axis.min_value > 50.0;
 	let (step, precision) = if wide { (1.0, 0) } else { (0.1, 1) };
 
@@ -732,7 +885,8 @@ fn axis_row<'a>(axis: &VariableAxisInfo, style: &CharacterStyle) -> Element<'a, 
 		.default_value(axis.default_value)
 		.step(step)
 		.precision(precision)
-		.width(AXIS_FIELD_WIDTH);
+		.width(AXIS_FIELD_WIDTH)
+		.key_state(property_key_state(document, TextPropertyChannel::Variation(tag), time));
 	let reset = icon_button(
 		Icon::Reset,
 		"Reset Axis",
@@ -747,7 +901,11 @@ fn axis_row<'a>(axis: &VariableAxisInfo, style: &CharacterStyle) -> Element<'a, 
 	} else {
 		axis.name.clone()
 	};
-	labelled(
+	property_row(
+		document,
+		TextPropertyKeyGroup::Variation(tag),
+		time,
+		keyframed,
 		label,
 		row![rail, field, reset]
 			.spacing(SPACE_2)
@@ -838,6 +996,21 @@ mod tests {
 			max_value: 900.0,
 			hidden: false,
 		}
+	}
+
+	#[test]
+	fn property_key_state_follows_the_channels() {
+		let mut document = TextDocument::default();
+		let channel = TextPropertyChannel::FontSize;
+		assert_eq!(property_key_state(&document, channel, 1.0), KeyState::Static);
+		document.toggle_property_key(channel, 1.0);
+		assert_eq!(property_key_state(&document, channel, 1.0), KeyState::OnKey);
+		assert_eq!(property_key_state(&document, channel, 0.5), KeyState::Animated);
+		// A channel without curves is static even when a neighbour is animated.
+		assert_eq!(
+			property_key_state(&document, TextPropertyChannel::Tracking, 1.0),
+			KeyState::Static
+		);
 	}
 
 	#[test]

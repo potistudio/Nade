@@ -4,9 +4,9 @@ use iced::widget::text_editor;
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, TransformProperty};
 use nade_typography::{
-	BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope, LineBreakMode, LineHeightMode,
-	OpenTypeFeatures, OverflowMode, PaintOrder, StrokeJoin, StrokePosition, TextAlign, TextOrientation, TextTransform,
-	WritingMode,
+	AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope,
+	LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, PaintOrder, RangeShape, RangeUnit, StrokeJoin,
+	StrokePosition, TextAlign, TextAnimatorPreset, TextOrientation, TextPropertyChannel, TextTransform, WritingMode,
 };
 
 /// A row in the Transform section. Vector rows edit several channels.
@@ -160,6 +160,214 @@ impl OpenTypeFeatureKind {
 		};
 		*slot = !*slot;
 	}
+}
+
+/// Group of keyframeable layer text properties (one stopwatch per inspector row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextPropertyKeyGroup {
+	FontSize,
+	Tracking,
+	LineHeight,
+	/// The RGBA channels of a solid fill.
+	FillColor,
+	/// Width of the stroke with this id.
+	StrokeWidth(u32),
+	/// The RGBA channels of the stroke with this id.
+	StrokeColor(u32),
+	/// One variable font axis of the default style.
+	Variation(FontTag),
+}
+
+impl TextPropertyKeyGroup {
+	/// Property channels the stopwatch keys together.
+	pub fn channels(self) -> Vec<TextPropertyChannel> {
+		match self {
+			Self::FontSize => vec![TextPropertyChannel::FontSize],
+			Self::Tracking => vec![TextPropertyChannel::Tracking],
+			Self::LineHeight => vec![TextPropertyChannel::LineHeight],
+			Self::FillColor => TextPropertyChannel::FILL_COLOR.to_vec(),
+			Self::StrokeWidth(id) => vec![TextPropertyChannel::StrokeWidth(id)],
+			Self::StrokeColor(id) => TextPropertyChannel::stroke_color(id).to_vec(),
+			Self::Variation(tag) => vec![TextPropertyChannel::Variation(tag)],
+		}
+	}
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::FontSize => "Font Size",
+			Self::Tracking => "Tracking",
+			Self::LineHeight => "Line Height",
+			Self::FillColor => "Fill Color",
+			Self::StrokeWidth(_) => "Stroke Width",
+			Self::StrokeColor(_) => "Stroke Color",
+			Self::Variation(_) => "Variation",
+		}
+	}
+}
+
+/// The channels one animator row keys together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatorKeyGroup {
+	SelectorStart,
+	SelectorEnd,
+	SelectorOffset,
+	SelectorAmount,
+	SelectorEaseHigh,
+	SelectorEaseLow,
+	Position,
+	Scale,
+	Rotation,
+	Skew,
+	Tracking,
+	Opacity,
+	FillColor,
+	StrokeColor,
+	StrokeWidth,
+}
+
+impl AnimatorKeyGroup {
+	/// Channels the row's stopwatch keys together.
+	pub fn channels(self) -> &'static [AnimatorChannel] {
+		match self {
+			Self::SelectorStart => &[AnimatorChannel::SelectorStart],
+			Self::SelectorEnd => &[AnimatorChannel::SelectorEnd],
+			Self::SelectorOffset => &[AnimatorChannel::SelectorOffset],
+			Self::SelectorAmount => &[AnimatorChannel::SelectorAmount],
+			Self::SelectorEaseHigh => &[AnimatorChannel::SelectorEaseHigh],
+			Self::SelectorEaseLow => &[AnimatorChannel::SelectorEaseLow],
+			Self::Position => &[AnimatorChannel::PositionX, AnimatorChannel::PositionY],
+			Self::Scale => &[AnimatorChannel::ScaleX, AnimatorChannel::ScaleY],
+			Self::Rotation => &[AnimatorChannel::Rotation],
+			Self::Skew => &[AnimatorChannel::Skew, AnimatorChannel::SkewAxis],
+			Self::Tracking => &[AnimatorChannel::Tracking],
+			Self::Opacity => &[AnimatorChannel::Opacity],
+			Self::FillColor => &[
+				AnimatorChannel::FillColor(0),
+				AnimatorChannel::FillColor(1),
+				AnimatorChannel::FillColor(2),
+				AnimatorChannel::FillColor(3),
+			],
+			Self::StrokeColor => &[
+				AnimatorChannel::StrokeColor(0),
+				AnimatorChannel::StrokeColor(1),
+				AnimatorChannel::StrokeColor(2),
+				AnimatorChannel::StrokeColor(3),
+			],
+			Self::StrokeWidth => &[AnimatorChannel::StrokeWidth],
+		}
+	}
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::SelectorStart => "Start",
+			Self::SelectorEnd => "End",
+			Self::SelectorOffset => "Offset",
+			Self::SelectorAmount => "Amount",
+			Self::SelectorEaseHigh => "Ease Hi",
+			Self::SelectorEaseLow => "Ease Lo",
+			Self::Position => "Position",
+			Self::Scale => "Scale",
+			Self::Rotation => "Rotation",
+			Self::Skew => "Skew",
+			Self::Tracking => "Tracking",
+			Self::Opacity => "Opacity",
+			Self::FillColor => "Fill Color",
+			Self::StrokeColor => "Stroke Color",
+			Self::StrokeWidth => "Stroke Width",
+		}
+	}
+}
+
+/// Properties an animator only applies while they are switched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatorOptionalProp {
+	/// Target opacity, `0..=1`.
+	Opacity,
+	FillColor,
+	StrokeColor,
+	/// Target stroke width, px.
+	StrokeWidth,
+}
+
+impl AnimatorOptionalProp {
+	pub const ALL: [Self; 4] = [Self::Opacity, Self::FillColor, Self::StrokeColor, Self::StrokeWidth];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Opacity => "Opacity",
+			Self::FillColor => "Fill",
+			Self::StrokeColor => "Stroke",
+			Self::StrokeWidth => "Width",
+		}
+	}
+
+	/// Value the property starts with when it is switched on.
+	pub fn default_scalar(self) -> f32 {
+		match self {
+			Self::Opacity => 0.0,
+			Self::StrokeWidth => 4.0,
+			Self::FillColor | Self::StrokeColor => 1.0,
+		}
+	}
+
+	/// Color the property starts with when it is switched on.
+	pub fn default_color(self) -> [f32; 4] {
+		match self {
+			Self::FillColor => [1.0, 0.2, 0.2, 1.0],
+			Self::StrokeColor | Self::StrokeWidth => [0.0, 0.0, 0.0, 1.0],
+			Self::Opacity => [1.0; 4],
+		}
+	}
+}
+
+/// Which of an animator's two optional colors an edit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatorColorTarget {
+	Fill,
+	Stroke,
+}
+
+/// An edit of one animator of the selected text layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextAnimatorEdit {
+	/// The "fx" switch.
+	ToggleEnabled,
+	/// Show / hide the animator's controls.
+	ToggleExpanded,
+	Remove,
+	/// One step up (earlier) or down the stack.
+	Move {
+		up: bool,
+	},
+	SetUnit(RangeUnit),
+	SetShape(RangeShape),
+	SetAnchorGrouping(AnchorGrouping),
+	/// Anchor inside each group, percent of the group bounds.
+	SetGroupingAlignment {
+		x: f32,
+		y: f32,
+	},
+	ToggleRandomize,
+	SetRandomSeed(u32),
+	/// Edit one channel at the current time (keys it when animated).
+	SetChannel {
+		channel: AnimatorChannel,
+		value: f32,
+	},
+	/// Stopwatch of a channel row.
+	ToggleChannelGroupKey(AnimatorKeyGroup),
+	/// Move the playhead to the previous / next key of a channel row.
+	JumpToChannelGroupKey {
+		group: AnimatorKeyGroup,
+		forward: bool,
+	},
+	/// Switch an optional property on (with a default value) or off (dropping its curves).
+	ToggleOptionalProperty(AnimatorOptionalProp),
+	/// RGB of an optional color, keeping its alpha.
+	SetColorRgb {
+		target: AnimatorColorTarget,
+		rgb: [f32; 3],
+	},
 }
 
 /// How the glyph interiors are painted.
@@ -345,6 +553,32 @@ pub enum TextEdit {
 
 	/// Reset the selected text (inline editing in the viewer) to the layer's default style.
 	ClearSelectionStyle,
+
+	// Keyframes.
+	/// Stopwatch of the Content row (source text hold keys).
+	ToggleSourceTextKey,
+	/// Move the playhead to the previous / next source text key.
+	JumpToSourceTextKey {
+		forward: bool,
+	},
+	/// Stopwatch of a layer property row (all of its channels).
+	TogglePropertyKey(TextPropertyKeyGroup),
+	/// Move the playhead to the previous / next key of a layer property row.
+	JumpToPropertyKey {
+		group: TextPropertyKeyGroup,
+		forward: bool,
+	},
+
+	// Animators.
+	/// Append a blank animator.
+	AddAnimator,
+	/// Append a keyed preset animator.
+	AddAnimatorPreset(TextAnimatorPreset),
+	/// Edit animator `id` of the selected text layer.
+	Animator {
+		id: u32,
+		edit: TextAnimatorEdit,
+	},
 }
 
 /// Messages for the inspector panel
@@ -421,6 +655,81 @@ mod tests {
 		}
 		assert_eq!(PropertyGroup::default_value(TransformProperty::ScaleX), 1.0);
 		assert_eq!(PropertyGroup::default_value(TransformProperty::PositionY), 0.0);
+	}
+
+	#[test]
+	fn property_key_groups_cover_distinct_channels() {
+		let groups = [
+			TextPropertyKeyGroup::FontSize,
+			TextPropertyKeyGroup::Tracking,
+			TextPropertyKeyGroup::LineHeight,
+			TextPropertyKeyGroup::FillColor,
+			TextPropertyKeyGroup::StrokeWidth(1),
+			TextPropertyKeyGroup::StrokeColor(1),
+			TextPropertyKeyGroup::Variation(FontTag::WEIGHT),
+		];
+		let mut seen: Vec<TextPropertyChannel> = Vec::new();
+		for group in groups {
+			assert!(!group.label().is_empty());
+			for channel in group.channels() {
+				assert!(!seen.contains(&channel), "{channel:?} is in two rows");
+				seen.push(channel);
+			}
+		}
+		assert_eq!(TextPropertyKeyGroup::FillColor.channels().len(), 4);
+		assert_eq!(TextPropertyKeyGroup::StrokeColor(3).channels().len(), 4);
+		assert_eq!(
+			TextPropertyKeyGroup::StrokeWidth(2).channels(),
+			vec![TextPropertyChannel::StrokeWidth(2)]
+		);
+	}
+
+	#[test]
+	fn animator_key_groups_cover_their_rows() {
+		let groups = [
+			AnimatorKeyGroup::SelectorStart,
+			AnimatorKeyGroup::SelectorEnd,
+			AnimatorKeyGroup::SelectorOffset,
+			AnimatorKeyGroup::SelectorAmount,
+			AnimatorKeyGroup::SelectorEaseHigh,
+			AnimatorKeyGroup::SelectorEaseLow,
+			AnimatorKeyGroup::Position,
+			AnimatorKeyGroup::Scale,
+			AnimatorKeyGroup::Rotation,
+			AnimatorKeyGroup::Skew,
+			AnimatorKeyGroup::Tracking,
+			AnimatorKeyGroup::Opacity,
+			AnimatorKeyGroup::FillColor,
+			AnimatorKeyGroup::StrokeColor,
+			AnimatorKeyGroup::StrokeWidth,
+		];
+		let mut seen: Vec<AnimatorChannel> = Vec::new();
+		for group in groups {
+			assert!(!group.label().is_empty());
+			assert!(!group.channels().is_empty());
+			for channel in group.channels() {
+				assert!(!seen.contains(channel), "{channel:?} is in two rows");
+				seen.push(*channel);
+			}
+		}
+		assert_eq!(
+			AnimatorKeyGroup::Position.channels(),
+			&[AnimatorChannel::PositionX, AnimatorChannel::PositionY]
+		);
+		assert_eq!(AnimatorKeyGroup::FillColor.channels().len(), 4);
+		assert_eq!(seen.len(), AnimatorChannel::ALL.len(), "every channel has a row");
+	}
+
+	#[test]
+	fn optional_animator_properties_have_defaults() {
+		assert_eq!(AnimatorOptionalProp::ALL.len(), 4);
+		assert_eq!(AnimatorOptionalProp::Opacity.default_scalar(), 0.0);
+		assert_eq!(AnimatorOptionalProp::StrokeWidth.default_scalar(), 4.0);
+		assert_eq!(AnimatorOptionalProp::FillColor.default_color(), [1.0, 0.2, 0.2, 1.0]);
+		assert_eq!(AnimatorOptionalProp::StrokeColor.default_color(), [0.0, 0.0, 0.0, 1.0]);
+		for prop in AnimatorOptionalProp::ALL {
+			assert!(!prop.label().is_empty());
+		}
 	}
 
 	#[test]

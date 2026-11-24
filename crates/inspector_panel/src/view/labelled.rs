@@ -1,6 +1,6 @@
 //! A label column followed by a control, aligned with the transform rows.
 
-use iced::widget::{Space, container, row, text};
+use iced::widget::{Space, row, text};
 use iced::{Alignment, Element};
 use nade_constants::style::{FONT_UI, SPACE_2, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::ui_label;
@@ -15,32 +15,22 @@ pub(crate) fn labelled<'a>(
 	label: impl text::IntoFragment<'a>,
 	content: Element<'a, InspectorMessage>,
 ) -> Element<'a, InspectorMessage> {
+	keyed(Space::new().width(LEADING_WIDTH).into(), label, content)
+}
+
+/// [`labelled`] with a leading widget (the `[‹][◆][›]` key cluster) instead of an empty gap.
+pub(crate) fn keyed<'a>(
+	keys: Element<'a, InspectorMessage>,
+	label: impl text::IntoFragment<'a>,
+	content: Element<'a, InspectorMessage>,
+) -> Element<'a, InspectorMessage> {
 	row![
-		Space::new().width(LEADING_WIDTH),
+		keys,
 		ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR).width(LABEL_WIDTH),
 		content,
 	]
 	.spacing(SPACE_2)
 	.align_y(Alignment::Center)
 	.height(ROW_HEIGHT)
-	.into()
-}
-
-/// [`labelled`] for controls taller than a row (multiline editors): the label stays centered
-/// on the control's first row.
-pub(crate) fn labelled_top<'a>(
-	label: impl text::IntoFragment<'a>,
-	content: Element<'a, InspectorMessage>,
-) -> Element<'a, InspectorMessage> {
-	row![
-		Space::new().width(LEADING_WIDTH),
-		container(ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR))
-			.width(LABEL_WIDTH)
-			.height(ROW_HEIGHT)
-			.align_y(Alignment::Center),
-		content,
-	]
-	.spacing(SPACE_2)
-	.align_y(Alignment::Start)
 	.into()
 }

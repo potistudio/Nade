@@ -62,7 +62,7 @@ pub(crate) fn layer_view<'a>(
 			None,
 			ui,
 			now,
-			text_rows(document, layer.time, layer.text_selection.clone(), ui),
+			text_rows(&layer, document, ui),
 		));
 	}
 

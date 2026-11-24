@@ -4,13 +4,17 @@
 use std::ops::Range;
 
 use crate::fonts::closest_variant;
-use crate::message::{EffectEdit, FillKind, InspectorMessage, PropertyGroup, TextEdit};
+use crate::message::{
+	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, FillKind, InspectorMessage, PropertyGroup,
+	TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
+};
 use nade_constants::icons::Icon;
+use nade_core::AnimationCurve;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
 	BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop,
-	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextDocument, TextStroke, VariableAxisInfo,
-	flatten_spans, sample_stops, style_at,
+	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextAnimator, TextDocument, TextPropertyChannel,
+	TextStroke, VariableAxisInfo, WHITE, flatten_spans, sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -83,6 +87,8 @@ pub struct EditOutcome {
 	pub renamed: Option<String>,
 	/// Id of the added effect; the shell expands and reveals the section.
 	pub added_effect: Option<u32>,
+	/// Id of the added text animator; the shell unfolds its controls.
+	pub added_animator: Option<u32>,
 }
 
 /// Applies a layer edit to the instance, returning the shell work.
@@ -159,8 +165,21 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			outcome.renamed = Some(name);
 		}
 		InspectorMessage::Text(edit) => {
+			let adds_animator = matches!(&edit, TextEdit::AddAnimator | TextEdit::AddAnimatorPreset(_));
 			if let Some(document) = obj.content_mut().text_document_mut() {
-				edit_text(document, edit, FontCatalog::global(), ctx.text_selection.clone());
+				let (toast, jump) = edit_text(
+					document,
+					edit,
+					FontCatalog::global(),
+					ctx.text_selection.clone(),
+					time,
+					ctx.fps,
+				);
+				outcome.toast = toast;
+				outcome.jump = jump;
+				if adds_animator {
+					outcome.added_animator = document.animators.last().map(|animator| animator.id);
+				}
 			}
 		}
 		// 選択範囲があるテキストは、塗り色を範囲のスタイルとして上書きする
@@ -172,21 +191,32 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			}
 		}
 		InspectorMessage::SetFillChannel { index, value } => {
-			if let Some(color) = obj.content_mut().fill_color_mut()
+			if let Some(document) = obj.content_mut().text_document_mut() {
+				edit_fill(document, time, |color| {
+					if let Some(slot) = color.get_mut(index) {
+						*slot = value.clamp(0.0, 1.0);
+					}
+				});
+			} else if let Some(color) = obj.content_mut().fill_color_mut()
 				&& let Some(slot) = color.get_mut(index)
 			{
 				*slot = value.clamp(0.0, 1.0);
 			}
 		}
 		InspectorMessage::SetFillRgb(rgb) => {
-			if let Some(color) = obj.content_mut().fill_color_mut() {
+			if let Some(document) = obj.content_mut().text_document_mut() {
+				edit_fill(document, time, |color| color[..3].copy_from_slice(&rgb));
+			} else if let Some(color) = obj.content_mut().fill_color_mut() {
 				color[..3].copy_from_slice(&rgb);
 			}
 		}
 		InspectorMessage::HexSubmitted => {
-			if let Some(rgb) = ctx.hex_draft.as_deref().and_then(parse_hex_color)
-				&& let Some(color) = obj.content_mut().fill_color_mut()
-			{
+			let Some(rgb) = ctx.hex_draft.as_deref().and_then(parse_hex_color) else {
+				return outcome;
+			};
+			if let Some(document) = obj.content_mut().text_document_mut() {
+				edit_fill(document, time, |color| color[..3].copy_from_slice(&rgb));
+			} else if let Some(color) = obj.content_mut().fill_color_mut() {
 				color[..3].copy_from_slice(&rgb);
 			}
 		}
@@ -239,33 +269,71 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 /// non-empty `selection`, character-level edits to that range as a style span.
 ///
 /// Numeric input is clamped (size ≥ 1 px, line height ≥ 0.1× / 1 px, weight 100..=900,
-/// axis coordinates to the axis range); non-finite values are ignored.
-fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog, selection: Option<Range<usize>>) {
+/// axis coordinates to the axis range); non-finite values are ignored. Edits of an animated
+/// channel key its current value at `time` instead of changing the static value.
+///
+/// Returns the toast to show and the time to jump to, if any.
+fn edit_text(
+	document: &mut TextDocument,
+	edit: TextEdit,
+	catalog: &FontCatalog,
+	selection: Option<Range<usize>>,
+	time: f32,
+	fps: f32,
+) -> (Option<(Icon, String)>, Option<f32>) {
 	let selection = selection.filter(|range| range.start < range.end);
 	if edit == TextEdit::ClearSelectionStyle {
 		if let Some(range) = selection {
 			document.clear_style_in_range(range);
 		}
-		return;
+		return (None, None);
 	}
 	if let Some(range) = selection
 		&& is_character_edit(&edit)
 	{
 		edit_selection_style(document, range, edit, catalog);
-		return;
+		return (None, None);
 	}
 	if is_character_edit(&edit) {
+		// アニメーションしているチャンネルは、静的値を変えずに現在時刻にキーを打つ
+		if let Some(channel) = keyframeable_channel(&edit)
+			&& document.animation.is_animated(channel)
+		{
+			let mut probe = document.default_style.clone();
+			edit_character_style(&mut probe, edit, catalog);
+			if let Some(value) = style_channel_value(&probe, channel) {
+				document.set_property_at(channel, time, value);
+			}
+			return (None, None);
+		}
 		edit_character_style(&mut document.default_style, edit, catalog);
-		return;
+		return (None, None);
 	}
 	match edit {
-		TextEdit::SetText(text) => document.text = text,
+		TextEdit::SetText(text) => {
+			// ソーステキストがアニメーションしているなら、現在時刻のキーを書き換える
+			// (AE と同じ: キーが無ければ今の時刻に打つ)
+			if !document.source_text.is_empty() {
+				let spans = document.spans.clone();
+				document.source_text.add_key(time, text.clone(), spans);
+			}
+			document.text = text;
+		}
 		TextEdit::SetLineHeightMode(mode) => {
 			if mode.value().is_finite() {
-				document.paragraph.line_height = match mode {
+				let mode = match mode {
 					LineHeightMode::Auto(value) => LineHeightMode::Auto(value.max(MIN_AUTO_LINE_HEIGHT)),
 					LineHeightMode::Fixed(value) => LineHeightMode::Fixed(value.max(MIN_FIXED_LINE_HEIGHT)),
 				};
+				let channel = TextPropertyChannel::LineHeight;
+				if document.animation.is_animated(channel) {
+					// モードだけ切り替え、値は現在時刻のキーに書く
+					let base = document.paragraph.line_height.value();
+					document.paragraph.line_height = mode.with_value(base);
+					document.set_property_at(channel, time, mode.value());
+				} else {
+					document.paragraph.line_height = mode;
+				}
 			}
 		}
 		TextEdit::SetWritingMode(mode) => document.paragraph.writing_mode = mode,
@@ -289,7 +357,7 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog,
 		}
 		TextEdit::SetAreaSize { width, height } => {
 			if !width.is_finite() || !height.is_finite() {
-				return;
+				return (None, None);
 			}
 			let [width, height] = clamp_area_size(width, height);
 			// ポイントテキストからの切り替えでは既存の設定を引き継ぐ
@@ -381,7 +449,10 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog,
 		TextEdit::AddStroke => {
 			document.appearance.add_stroke(TextStroke::default());
 		}
-		TextEdit::RemoveStroke(id) => document.appearance.strokes.retain(|stroke| stroke.id != id),
+		TextEdit::RemoveStroke(id) => {
+			document.appearance.strokes.retain(|stroke| stroke.id != id);
+			document.animation.remove_stroke(id);
+		}
 		TextEdit::MoveStroke { id, up } => move_stroke(&mut document.appearance.strokes, id, up),
 		TextEdit::ToggleStrokeEnabled(id) => {
 			if let Some(stroke) = document.appearance.stroke_mut(id) {
@@ -389,15 +460,23 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog,
 			}
 		}
 		TextEdit::SetStrokeWidth { id, width } => {
-			if width.is_finite()
-				&& let Some(stroke) = document.appearance.stroke_mut(id)
-			{
-				stroke.width = width.max(0.0);
+			if width.is_finite() {
+				let channel = TextPropertyChannel::StrokeWidth(id);
+				if document.animation.is_animated(channel) {
+					document.set_property_at(channel, time, width);
+				} else if let Some(stroke) = document.appearance.stroke_mut(id) {
+					stroke.width = width.max(0.0);
+				}
 			}
 		}
 		TextEdit::SetStrokeColor { id, color } => {
-			if let Some(stroke) = document.appearance.stroke_mut(id) {
-				stroke.color = clamp_color(color);
+			let color = clamp_color(color);
+			for (component, channel) in TextPropertyChannel::stroke_color(id).into_iter().enumerate() {
+				if document.animation.is_animated(channel) {
+					document.set_property_at(channel, time, color[component]);
+				} else if let Some(stroke) = document.appearance.stroke_mut(id) {
+					stroke.color[component] = color[component];
+				}
 			}
 		}
 		TextEdit::SetStrokePosition { id, position } => {
@@ -452,10 +531,280 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog,
 		TextEdit::SetBackgroundBorderColor(color) => {
 			document.appearance.background.border_color = clamp_color(color);
 		}
+		TextEdit::ToggleSourceTextKey => {
+			let added = document.toggle_source_text_key(time);
+			return (Some(source_text_toast(added, time, fps)), None);
+		}
+		TextEdit::JumpToSourceTextKey { forward } => {
+			return (None, document.source_text.adjacent_key_time(time, forward));
+		}
+		TextEdit::TogglePropertyKey(group) => return (Some(property_key_toast(document, group, time, fps)), None),
+		TextEdit::JumpToPropertyKey { group, forward } => {
+			let times = group.channels().into_iter().filter_map(|channel| {
+				let curve = document.animation.curve(channel)?;
+				if forward {
+					curve.next_key_time(time)
+				} else {
+					curve.previous_key_time(time)
+				}
+			});
+			let jump = if forward {
+				times.reduce(f32::min)
+			} else {
+				times.reduce(f32::max)
+			};
+			return (None, jump);
+		}
+		TextEdit::AddAnimator => {
+			let animator = TextAnimator::new(0, format!("Animator {}", document.animators.len() + 1));
+			document.add_animator(animator);
+			return (Some((Icon::Sparkle, "Added animator".to_string())), None);
+		}
+		TextEdit::AddAnimatorPreset(preset) => {
+			document.add_animator(preset.build(0));
+			return (Some((Icon::Sparkle, format!("Added {}", preset.label()))), None);
+		}
+		TextEdit::Animator { id, edit } => return edit_animator(document, id, edit, time, fps),
 		// パネル内 UI の状態（InspectorUi が処理済み）
 		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
 		// 文字単位の編集は上で処理済み
 		_ => {}
+	}
+	(None, None)
+}
+
+/// Toast of a source text stopwatch toggle.
+fn source_text_toast(added: bool, time: f32, fps: f32) -> (Icon, String) {
+	let timecode = nade_core::timecode::format(time, fps);
+	if added {
+		(Icon::KeyframeFilled, format!("Keyed Source Text at {timecode}"))
+	} else {
+		(Icon::Keyframe, format!("Removed Source Text key at {timecode}"))
+	}
+}
+
+/// Stopwatch of a layer property row: keys or removes every channel of `group` and returns the
+/// toast describing what happened.
+fn property_key_toast(document: &mut TextDocument, group: TextPropertyKeyGroup, time: f32, fps: f32) -> (Icon, String) {
+	let channels = group.channels();
+	let on_key = channels
+		.iter()
+		.any(|channel| document.has_property_key_at(*channel, time));
+	for channel in &channels {
+		if document.has_property_key_at(*channel, time) == on_key {
+			document.toggle_property_key(*channel, time);
+		}
+	}
+	let timecode = nade_core::timecode::format(time, fps);
+	if on_key {
+		(Icon::Keyframe, format!("Removed {} key at {timecode}", group.label()))
+	} else {
+		(Icon::KeyframeFilled, format!("Keyed {} at {timecode}", group.label()))
+	}
+}
+
+/// Channel an edit of the default style keys when it is animated.
+fn keyframeable_channel(edit: &TextEdit) -> Option<TextPropertyChannel> {
+	match edit {
+		TextEdit::SetFontSize(_) => Some(TextPropertyChannel::FontSize),
+		TextEdit::SetTracking(_) => Some(TextPropertyChannel::Tracking),
+		TextEdit::SetVariationAxis { tag, .. } => Some(TextPropertyChannel::Variation(*tag)),
+		_ => None,
+	}
+}
+
+/// Value of a keyframeable style field after an edit was applied to a scratch style, with the
+/// clamping the edit does.
+fn style_channel_value(style: &CharacterStyle, channel: TextPropertyChannel) -> Option<f32> {
+	match channel {
+		TextPropertyChannel::FontSize => Some(style.font_size.max(MIN_FONT_SIZE)),
+		TextPropertyChannel::Tracking => Some(style.tracking),
+		TextPropertyChannel::Variation(tag) => Some(style.font.variation(tag).unwrap_or_default()),
+		_ => None,
+	}
+}
+
+/// Solid fill edit of a text layer: every RGBA channel is written at `time`, so animated
+/// channels get a key. Returns `false` when the fill is not a solid color.
+fn edit_fill(document: &mut TextDocument, time: f32, edit: impl FnOnce(&mut [f32; 4])) -> bool {
+	let mut color = [0.0f32; 4];
+	for (index, channel) in TextPropertyChannel::FILL_COLOR.into_iter().enumerate() {
+		match document.property_at(channel, time) {
+			Some(value) => color[index] = value,
+			None => return false,
+		}
+	}
+	edit(&mut color);
+	for (index, channel) in TextPropertyChannel::FILL_COLOR.into_iter().enumerate() {
+		document.set_property_at(channel, time, color[index]);
+	}
+	true
+}
+
+/// Applies an animator edit (switch / fold / order / selector / properties / keys).
+fn edit_animator(
+	document: &mut TextDocument,
+	id: u32,
+	edit: TextAnimatorEdit,
+	time: f32,
+	fps: f32,
+) -> (Option<(Icon, String)>, Option<f32>) {
+	let Some(name) = document.animator(id).map(|animator| animator.name.clone()) else {
+		return (None, None);
+	};
+	match edit {
+		TextAnimatorEdit::Remove => {
+			document.animators.retain(|animator| animator.id != id);
+			return (Some((Icon::Trash, format!("Removed {name}"))), None);
+		}
+		TextAnimatorEdit::Move { up } => {
+			move_animator(&mut document.animators, id, up);
+			return (None, None);
+		}
+		_ => {}
+	}
+	let Some(animator) = document.animator_mut(id) else {
+		return (None, None);
+	};
+	match edit {
+		TextAnimatorEdit::ToggleEnabled => {
+			animator.enabled = !animator.enabled;
+			(None, None)
+		}
+		TextAnimatorEdit::SetUnit(unit) => {
+			animator.selector.unit = unit;
+			(None, None)
+		}
+		TextAnimatorEdit::SetShape(shape) => {
+			animator.selector.shape = shape;
+			(None, None)
+		}
+		TextAnimatorEdit::SetAnchorGrouping(grouping) => {
+			animator.anchor_grouping = grouping;
+			(None, None)
+		}
+		TextAnimatorEdit::SetGroupingAlignment { x, y } => {
+			if x.is_finite() && y.is_finite() {
+				animator.grouping_alignment = [x, y];
+			}
+			(None, None)
+		}
+		TextAnimatorEdit::ToggleRandomize => {
+			animator.selector.randomize_order = !animator.selector.randomize_order;
+			(None, None)
+		}
+		TextAnimatorEdit::SetRandomSeed(seed) => {
+			animator.selector.random_seed = seed;
+			(None, None)
+		}
+		TextAnimatorEdit::SetChannel { channel, value } => {
+			animator.set_value_at(channel, time, value);
+			(None, None)
+		}
+		TextAnimatorEdit::ToggleChannelGroupKey(group) => {
+			let channels = group.channels();
+			let on_key = channels.iter().any(|channel| animator.has_key_at(*channel, time));
+			for channel in channels {
+				if animator.has_key_at(*channel, time) == on_key {
+					animator.toggle_key_at(*channel, time);
+				}
+			}
+			let timecode = nade_core::timecode::format(time, fps);
+			let toast = if on_key {
+				(Icon::Keyframe, format!("Removed {} key at {timecode}", group.label()))
+			} else {
+				(Icon::KeyframeFilled, format!("Keyed {} at {timecode}", group.label()))
+			};
+			(Some(toast), None)
+		}
+		TextAnimatorEdit::JumpToChannelGroupKey { group, forward } => {
+			let times = group.channels().iter().filter_map(|channel| {
+				let curve = animator.curve(*channel)?;
+				if forward {
+					curve.next_key_time(time)
+				} else {
+					curve.previous_key_time(time)
+				}
+			});
+			let jump = if forward {
+				times.reduce(f32::min)
+			} else {
+				times.reduce(f32::max)
+			};
+			(None, jump)
+		}
+		TextAnimatorEdit::ToggleOptionalProperty(prop) => {
+			toggle_optional_property(animator, prop);
+			(None, None)
+		}
+		TextAnimatorEdit::SetColorRgb { target, rgb } => {
+			set_animator_color(animator, target, rgb, time);
+			(None, None)
+		}
+		TextAnimatorEdit::ToggleExpanded | TextAnimatorEdit::Remove | TextAnimatorEdit::Move { .. } => (None, None),
+	}
+}
+
+/// Switches an optional animator property on with its default value, or off and drops its
+/// curves.
+fn toggle_optional_property(animator: &mut TextAnimator, prop: AnimatorOptionalProp) {
+	let properties = &mut animator.properties;
+	match prop {
+		AnimatorOptionalProp::Opacity => {
+			properties.opacity = properties.opacity.is_none().then(|| prop.default_scalar());
+			if properties.opacity.is_none() {
+				properties.opacity_curve = AnimationCurve::default();
+			}
+		}
+		AnimatorOptionalProp::FillColor => {
+			properties.fill_color = properties.fill_color.is_none().then(|| prop.default_color());
+			if properties.fill_color.is_none() {
+				properties.fill_color_curves = Default::default();
+			}
+		}
+		AnimatorOptionalProp::StrokeColor => {
+			properties.stroke_color = properties.stroke_color.is_none().then(|| prop.default_color());
+			if properties.stroke_color.is_none() {
+				properties.stroke_color_curves = Default::default();
+			}
+		}
+		AnimatorOptionalProp::StrokeWidth => {
+			properties.stroke_width = properties.stroke_width.is_none().then(|| prop.default_scalar());
+			if properties.stroke_width.is_none() {
+				properties.stroke_width_curve = AnimationCurve::default();
+			}
+		}
+	}
+}
+
+/// Writes the RGB of an optional animator color, keeping its alpha (enabling it if needed).
+fn set_animator_color(animator: &mut TextAnimator, target: AnimatorColorTarget, rgb: [f32; 3], time: f32) {
+	let (base, channels) = match target {
+		AnimatorColorTarget::Fill => (
+			animator.properties.fill_color.unwrap_or(WHITE),
+			AnimatorKeyGroup::FillColor.channels(),
+		),
+		AnimatorColorTarget::Stroke => (
+			animator.properties.stroke_color.unwrap_or(BLACK),
+			AnimatorKeyGroup::StrokeColor.channels(),
+		),
+	};
+	for (component, channel) in channels.iter().enumerate() {
+		let value = if component < 3 { rgb[component] } else { base[3] };
+		if value.is_finite() {
+			animator.set_value_at(*channel, time, value);
+		}
+	}
+}
+
+/// Moves animator `id` one step towards the front (`up`) or the back of the stack.
+fn move_animator(animators: &mut [TextAnimator], id: u32, up: bool) {
+	let Some(index) = animators.iter().position(|animator| animator.id == id) else {
+		return;
+	};
+	let target = if up { index.checked_sub(1) } else { Some(index + 1) };
+	if let Some(target) = target.filter(|target| *target < animators.len()) {
+		animators.swap(index, target);
 	}
 }
 
@@ -847,11 +1196,15 @@ fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::OpenTypeFeatureKind;
+	use crate::{
+		AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, OpenTypeFeatureKind, TextAnimatorEdit,
+		TextPropertyKeyGroup,
+	};
 	use nade_core::{InstanceId, NodeId};
 	use nade_typography::{
-		BackgroundScope, BlockAlign, BoxMode, LineBreakMode, OverflowMode, PaintOrder, StrokeJoin, StrokePosition,
-		TextAlign, TextOrientation, TextTransform, WritingMode,
+		AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, LineBreakMode, OverflowMode, PaintOrder,
+		RangeShape, RangeUnit, StrokeJoin, StrokePosition, TextAlign, TextAnimatorPreset, TextOrientation,
+		TextTransform, WritingMode,
 	};
 
 	fn layer() -> Instance {
@@ -1142,6 +1495,8 @@ mod tests {
 			TextEdit::SetFontFamily("inter".to_string()),
 			&catalog,
 			None,
+			0.0,
+			30.0,
 		);
 
 		let font = &document.default_style.font;
@@ -1840,6 +2195,581 @@ mod tests {
 		);
 		assert!(document(&obj).spans.is_empty());
 		assert_eq!(style_of(&obj, 0).font_size, 48.0);
+	}
+
+	// ---- Keyframes of text properties ---------------------------------------------------
+
+	fn ctx_at(time: f32) -> EditContext {
+		EditContext { time, ..ctx() }
+	}
+
+	fn text_edit_at(obj: &mut Instance, edit: TextEdit, time: f32) -> EditOutcome {
+		apply_layer_edit(obj, InspectorMessage::Text(edit), &ctx_at(time))
+	}
+
+	fn animator_edit_at(obj: &mut Instance, id: u32, edit: TextAnimatorEdit, time: f32) -> EditOutcome {
+		text_edit_at(obj, TextEdit::Animator { id, edit }, time)
+	}
+
+	fn animator_edit(obj: &mut Instance, id: u32, edit: TextAnimatorEdit) -> EditOutcome {
+		animator_edit_at(obj, id, edit, 1.0)
+	}
+
+	fn animator(obj: &Instance, id: u32) -> &TextAnimator {
+		document(obj).animator(id).expect("animator exists")
+	}
+
+	/// The stopwatch keys every channel of the row; later edits key the current time and
+	/// leaving the key on the playhead updates it in place.
+	#[test]
+	fn property_stopwatch_keys_and_animated_edits_add_keys() {
+		let mut obj = text_layer();
+		let group = TextPropertyKeyGroup::FontSize;
+		let outcome = text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 1.0);
+		assert!(outcome.toast.is_some());
+		assert!(document(&obj).has_property_key_at(TextPropertyChannel::FontSize, 1.0));
+
+		text_edit_at(&mut obj, TextEdit::SetFontSize(72.0), 2.0);
+		let doc = document(&obj);
+		assert_eq!(doc.animation.font_size.keys().len(), 2);
+		assert_eq!(doc.property_at(TextPropertyChannel::FontSize, 2.0), Some(72.0));
+		assert_eq!(
+			doc.property_at(TextPropertyChannel::FontSize, 1.0),
+			Some(nade_typography::DEFAULT_FONT_SIZE)
+		);
+		assert_eq!(
+			doc.default_style.font_size,
+			nade_typography::DEFAULT_FONT_SIZE,
+			"the static value stays"
+		);
+
+		// A static channel still changes its base value.
+		text_edit_at(&mut obj, TextEdit::SetTracking(50.0), 2.0);
+		let doc = document(&obj);
+		assert_eq!(doc.default_style.tracking, 50.0);
+		assert!(!doc.animation.is_animated(TextPropertyChannel::Tracking));
+
+		// Two keys at the same time collapse into one.
+		text_edit_at(&mut obj, TextEdit::SetFontSize(36.0), 2.0);
+		assert_eq!(document(&obj).animation.font_size.keys().len(), 2);
+		assert_eq!(
+			document(&obj).property_at(TextPropertyChannel::FontSize, 2.0),
+			Some(36.0)
+		);
+	}
+
+	/// Prev / next jumps walk the keys of the row and stop at the ends.
+	#[test]
+	fn property_key_jumps() {
+		let mut obj = text_layer();
+		let group = TextPropertyKeyGroup::Tracking;
+		text_edit_at(&mut obj, TextEdit::SetTracking(10.0), 0.5);
+		text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 1.0);
+		text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 3.0);
+
+		let jump = |obj: &mut Instance, forward: bool, time: f32| {
+			text_edit_at(obj, TextEdit::JumpToPropertyKey { group, forward }, time).jump
+		};
+		assert_eq!(jump(&mut obj, false, 3.0), Some(1.0));
+		assert_eq!(jump(&mut obj, false, 1.0), None);
+		assert_eq!(jump(&mut obj, true, 1.0), Some(3.0));
+		assert_eq!(jump(&mut obj, true, 3.0), None);
+	}
+
+	/// Removing the last key keeps its value as the static one.
+	#[test]
+	fn removing_the_last_property_key_keeps_the_value() {
+		let mut obj = text_layer();
+		let group = TextPropertyKeyGroup::LineHeight;
+		text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 1.0);
+		text_edit_at(&mut obj, TextEdit::SetLineHeightMode(LineHeightMode::Fixed(80.0)), 1.0);
+		assert!(document(&obj).animation.is_animated(TextPropertyChannel::LineHeight));
+
+		text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 1.0);
+		let doc = document(&obj);
+		assert!(!doc.animation.is_animated(TextPropertyChannel::LineHeight));
+		assert_eq!(doc.paragraph.line_height, LineHeightMode::Fixed(80.0));
+	}
+
+	/// Fill color keys all four channels and keeps keying them from hex / RGB edits.
+	#[test]
+	fn fill_color_stopwatch_and_color_edits() {
+		let mut obj = text_layer();
+		let group = TextPropertyKeyGroup::FillColor;
+		text_edit_at(&mut obj, TextEdit::TogglePropertyKey(group), 1.0);
+		let doc = document(&obj);
+		for channel in TextPropertyChannel::FILL_COLOR {
+			assert!(doc.has_property_key_at(channel, 1.0));
+		}
+
+		apply_layer_edit(&mut obj, InspectorMessage::SetFillRgb([1.0, 0.0, 0.0]), &ctx_at(2.0));
+		let doc = document(&obj);
+		assert_eq!(doc.property_at(TextPropertyChannel::FillColor(0), 2.0), Some(1.0));
+		assert_eq!(doc.property_at(TextPropertyChannel::FillColor(2), 2.0), Some(0.0));
+		assert_eq!(
+			doc.appearance.fill,
+			FillStyle::Solid([1.0, 1.0, 1.0, 1.0]),
+			"the static fill stays"
+		);
+
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::SetFillChannel { index: 3, value: 0.5 },
+			&ctx_at(2.0),
+		);
+		assert_eq!(
+			document(&obj).property_at(TextPropertyChannel::FillColor(3), 2.0),
+			Some(0.5)
+		);
+
+		let ctx = EditContext {
+			hex_draft: Some("#00FF00".to_string()),
+			..ctx_at(2.0)
+		};
+		apply_layer_edit(&mut obj, InspectorMessage::HexSubmitted, &ctx);
+		let doc = document(&obj);
+		assert_eq!(doc.property_at(TextPropertyChannel::FillColor(1), 2.0), Some(1.0));
+		assert_eq!(doc.property_at(TextPropertyChannel::FillColor(0), 2.0), Some(0.0));
+	}
+
+	/// A gradient fill has no solid channels to key.
+	#[test]
+	fn gradient_fill_ignores_fill_keyframes() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::SetFillKind(FillKind::Linear), 1.0);
+		let outcome = text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::FillColor),
+			1.0,
+		);
+		assert!(outcome.toast.is_some());
+		let doc = document(&obj);
+		for channel in TextPropertyChannel::FILL_COLOR {
+			assert!(!doc.has_property_key_at(channel, 1.0));
+		}
+		apply_layer_edit(&mut obj, InspectorMessage::SetFillRgb([1.0, 0.0, 0.0]), &ctx_at(2.0));
+		assert!(document(&obj).key_times().is_empty());
+	}
+
+	/// Stroke rows key like the fill when they are animated, and a removed stroke drops its
+	/// tracks.
+	#[test]
+	fn stroke_property_keys_follow_the_stroke() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddStroke, 1.0);
+		let id = document(&obj).appearance.strokes[0].id;
+		let width = TextPropertyChannel::StrokeWidth(id);
+
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::StrokeWidth(id)),
+			1.0,
+		);
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::StrokeColor(id)),
+			1.0,
+		);
+		assert!(document(&obj).has_property_key_at(width, 1.0));
+		assert!(document(&obj).has_property_key_at(TextPropertyChannel::StrokeColor(id, 2), 1.0));
+
+		text_edit_at(&mut obj, TextEdit::SetStrokeWidth { id, width: 12.0 }, 2.0);
+		text_edit_at(
+			&mut obj,
+			TextEdit::SetStrokeColor {
+				id,
+				color: [1.0, 0.0, 0.0, 1.0],
+			},
+			2.0,
+		);
+		let doc = document(&obj);
+		assert_eq!(doc.property_at(width, 2.0), Some(12.0));
+		assert_eq!(doc.property_at(TextPropertyChannel::StrokeColor(id, 0), 2.0), Some(1.0));
+		assert_eq!(doc.appearance.stroke(id).unwrap().width, 4.0, "the static width stays");
+
+		text_edit_at(&mut obj, TextEdit::RemoveStroke(id), 2.0);
+		let doc = document(&obj);
+		assert!(!doc.animation.is_animated(width));
+		assert!(!doc.animation.is_animated(TextPropertyChannel::StrokeColor(id, 0)));
+	}
+
+	/// Variable axis edits key the axis once its row is animated.
+	#[test]
+	fn variation_axis_edits_key_when_animated() {
+		let mut obj = text_layer();
+		let channel = TextPropertyChannel::Variation(FontTag::WEIGHT);
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::Variation(FontTag::WEIGHT)),
+			1.0,
+		);
+		text_edit_at(
+			&mut obj,
+			TextEdit::SetVariationAxis {
+				tag: FontTag::WEIGHT,
+				value: 700.0,
+			},
+			2.0,
+		);
+		let doc = document(&obj);
+		assert_eq!(doc.property_at(channel, 2.0), Some(700.0));
+		assert_eq!(doc.property_at(channel, 1.0), Some(0.0));
+		assert_eq!(doc.animation.variations.len(), 1);
+
+		// Static axes still change the base coordinate (and the weight readout).
+		text_edit_at(
+			&mut obj,
+			TextEdit::SetVariationAxis {
+				tag: FontTag::WIDTH,
+				value: 90.0,
+			},
+			2.0,
+		);
+		let doc = document(&obj);
+		assert_eq!(doc.default_style.font.variation(FontTag::WIDTH), Some(90.0));
+		assert!(
+			!doc.animation
+				.is_animated(TextPropertyChannel::Variation(FontTag::WIDTH))
+		);
+	}
+
+	/// Source text keys hold the text shown at the time; typing rewrites the key on the
+	/// playhead (or keys a new one there) so the editor never fights the animation.
+	#[test]
+	fn source_text_keyframes_toggle_jump_and_edit() {
+		let mut obj = text_layer();
+		let outcome = text_edit_at(&mut obj, TextEdit::ToggleSourceTextKey, 1.0);
+		assert!(outcome.toast.is_some());
+		assert_eq!(document(&obj).source_text.key_at(1.0).unwrap().text, "Text");
+
+		text_edit_at(&mut obj, TextEdit::SetText("Keyed".to_string()), 1.0);
+		assert_eq!(document(&obj).source_text.key_at(1.0).unwrap().text, "Keyed");
+
+		text_edit_at(&mut obj, TextEdit::SetText("Later".to_string()), 2.0);
+		assert_eq!(document(&obj).source_text.keys.len(), 2);
+		assert_eq!(document(&obj).source_text.key_at(2.0).unwrap().text, "Later");
+
+		text_edit_at(&mut obj, TextEdit::ToggleSourceTextKey, 3.0);
+		assert_eq!(document(&obj).source_text.keys.len(), 3);
+
+		let jump = |obj: &mut Instance, forward: bool, time: f32| {
+			text_edit_at(obj, TextEdit::JumpToSourceTextKey { forward }, time).jump
+		};
+		assert_eq!(jump(&mut obj, true, 1.0), Some(2.0));
+		assert_eq!(jump(&mut obj, false, 2.0), Some(1.0));
+		assert_eq!(jump(&mut obj, true, 2.0), Some(3.0));
+		assert_eq!(jump(&mut obj, false, 1.0), None);
+
+		text_edit_at(&mut obj, TextEdit::ToggleSourceTextKey, 3.0);
+		assert!(document(&obj).source_text.key_at(3.0).is_none());
+	}
+
+	// ---- Animators ---------------------------------------------------------------------
+
+	fn text_with_animators() -> (Instance, u32, u32) {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimatorPreset(TextAnimatorPreset::FadeUp), 1.0);
+		text_edit_at(
+			&mut obj,
+			TextEdit::AddAnimatorPreset(TextAnimatorPreset::Typewriter),
+			1.0,
+		);
+		let ids: Vec<u32> = document(&obj).animators.iter().map(|animator| animator.id).collect();
+		(obj, ids[0], ids[1])
+	}
+
+	/// A blank animator starts unkeyed, presets bring their own keys.
+	#[test]
+	fn adding_animators_and_presets() {
+		let mut obj = text_layer();
+		let outcome = text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		assert!(outcome.toast.is_some());
+		let doc = document(&obj);
+		assert_eq!(doc.animators.len(), 1);
+		assert_eq!(doc.animators[0].name, "Animator 1");
+		assert!(doc.animators[0].key_times().is_empty());
+		// The panel unfolds the animator the edit just added.
+		assert_eq!(outcome.added_animator, Some(doc.animators[0].id));
+
+		text_edit_at(&mut obj, TextEdit::AddAnimatorPreset(TextAnimatorPreset::FadeUp), 1.0);
+		text_edit_at(
+			&mut obj,
+			TextEdit::AddAnimatorPreset(TextAnimatorPreset::Typewriter),
+			1.0,
+		);
+		let doc = document(&obj);
+		assert_eq!(doc.animators.len(), 3);
+		assert_eq!(doc.animators[1].name, "Fade Up");
+		assert_eq!(doc.animators[2].name, "Typewriter");
+		assert_eq!(doc.animators[1].key_times(), vec![0.0, 1.0]);
+		assert_eq!(doc.animators[2].selector.unit, RangeUnit::CharactersExcludingSpaces);
+	}
+
+	/// The switch, the stack order and removal all act on the document.
+	#[test]
+	fn animators_toggle_reorder_and_remove() {
+		let (mut obj, first, second) = text_with_animators();
+		animator_edit(&mut obj, first, TextAnimatorEdit::Move { up: false });
+		assert_eq!(
+			document(&obj)
+				.animators
+				.iter()
+				.map(|animator| animator.id)
+				.collect::<Vec<_>>(),
+			vec![second, first]
+		);
+		// Already at the ends of the stack: nothing moves.
+		animator_edit(&mut obj, first, TextAnimatorEdit::Move { up: false });
+		animator_edit(&mut obj, second, TextAnimatorEdit::Move { up: true });
+		assert_eq!(document(&obj).animators[0].id, second);
+
+		animator_edit(&mut obj, first, TextAnimatorEdit::ToggleEnabled);
+		assert!(!animator(&obj, first).enabled);
+		let evaluated = document(&obj).evaluate(0.5);
+		assert_eq!(evaluated.animators.len(), 1);
+		assert_eq!(evaluated.animators[0].id, second);
+
+		// Folding is panel-local and never reaches the document.
+		animator_edit(&mut obj, first, TextAnimatorEdit::ToggleExpanded);
+		assert!(!animator(&obj, first).enabled);
+
+		let outcome = animator_edit(&mut obj, first, TextAnimatorEdit::Remove);
+		assert!(outcome.toast.is_some());
+		assert!(document(&obj).animator(first).is_none());
+		assert!(document(&obj).animator(second).is_some());
+
+		// Ids are never reused, and missing ids are ignored.
+		animator_edit(&mut obj, 999, TextAnimatorEdit::ToggleEnabled);
+		animator_edit(&mut obj, 999, TextAnimatorEdit::Remove);
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		assert!(document(&obj).animator(first).is_none());
+		assert!(document(&obj).animators.len() == 2);
+	}
+
+	/// Selector options, channels and anchor grouping land on the animator.
+	#[test]
+	fn animator_selector_and_property_edits() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+
+		animator_edit(&mut obj, id, TextAnimatorEdit::SetUnit(RangeUnit::Words));
+		animator_edit(&mut obj, id, TextAnimatorEdit::SetShape(RangeShape::RampUp));
+		animator_edit(&mut obj, id, TextAnimatorEdit::SetAnchorGrouping(AnchorGrouping::Line));
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetGroupingAlignment { x: 25.0, y: -50.0 },
+		);
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetGroupingAlignment { x: f32::NAN, y: 0.0 },
+		);
+		animator_edit(&mut obj, id, TextAnimatorEdit::ToggleRandomize);
+		animator_edit(&mut obj, id, TextAnimatorEdit::SetRandomSeed(11));
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: AnimatorChannel::PositionX,
+				value: 12.0,
+			},
+		);
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: AnimatorChannel::Rotation,
+				value: 30.0,
+			},
+		);
+
+		let current = animator(&obj, id);
+		assert_eq!(current.selector.unit, RangeUnit::Words);
+		assert_eq!(current.selector.shape, RangeShape::RampUp);
+		assert_eq!(current.anchor_grouping, AnchorGrouping::Line);
+		assert_eq!(current.grouping_alignment, [25.0, -50.0]);
+		assert!(current.selector.randomize_order);
+		assert_eq!(current.selector.random_seed, 11);
+		assert_eq!(current.properties.position, [12.0, 0.0]);
+		assert_eq!(current.properties.rotation, 30.0);
+		assert!(current.key_times().is_empty(), "static edits add no keys");
+	}
+
+	/// Channel row stopwatches key their whole row and later edits key the context time.
+	#[test]
+	fn animator_channel_keys_and_jumps() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: AnimatorChannel::ScaleX,
+				value: 0.5,
+			},
+		);
+
+		let outcome = animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::Scale),
+			1.0,
+		);
+		assert!(outcome.toast.is_some());
+		for channel in [AnimatorChannel::ScaleX, AnimatorChannel::ScaleY] {
+			assert!(animator(&obj, id).has_key_at(channel, 1.0));
+		}
+
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: AnimatorChannel::ScaleX,
+				value: 2.0,
+			},
+			2.0,
+		);
+		let current = animator(&obj, id);
+		assert_eq!(current.properties.scale_curves[0].keys().len(), 2);
+		assert_eq!(current.value_at(AnimatorChannel::ScaleX, 2.0), Some(2.0));
+		assert_eq!(current.properties.scale[0], 0.5, "the static value stays");
+
+		let jump = |obj: &mut Instance, forward: bool, time: f32| {
+			animator_edit_at(
+				obj,
+				id,
+				TextAnimatorEdit::JumpToChannelGroupKey {
+					group: AnimatorKeyGroup::Scale,
+					forward,
+				},
+				time,
+			)
+			.jump
+		};
+		assert_eq!(jump(&mut obj, false, 2.0), Some(1.0));
+		assert_eq!(jump(&mut obj, true, 1.0), Some(2.0));
+		assert_eq!(jump(&mut obj, true, 2.0), None);
+
+		// The stopwatch removes the row's keys again.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::Scale),
+			1.0,
+		);
+		for channel in [AnimatorChannel::ScaleX, AnimatorChannel::ScaleY] {
+			assert!(!animator(&obj, id).has_key_at(channel, 1.0));
+		}
+	}
+
+	/// Optional properties switch on with a default value and off without their curves.
+	#[test]
+	fn optional_animator_properties() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+		let toggle = |obj: &mut Instance, prop| {
+			animator_edit(obj, id, TextAnimatorEdit::ToggleOptionalProperty(prop));
+		};
+
+		assert_eq!(animator(&obj, id).properties.opacity, None);
+		toggle(&mut obj, AnimatorOptionalProp::Opacity);
+		assert_eq!(animator(&obj, id).properties.opacity, Some(0.0));
+		toggle(&mut obj, AnimatorOptionalProp::FillColor);
+		assert_eq!(animator(&obj, id).properties.fill_color, Some([1.0, 0.2, 0.2, 1.0]));
+		toggle(&mut obj, AnimatorOptionalProp::StrokeColor);
+		assert_eq!(animator(&obj, id).properties.stroke_color, Some([0.0, 0.0, 0.0, 1.0]));
+		toggle(&mut obj, AnimatorOptionalProp::StrokeWidth);
+		assert_eq!(animator(&obj, id).properties.stroke_width, Some(4.0));
+
+		assert_eq!(animator(&obj, id).evaluate(0.0).properties.stroke_width, Some(4.0));
+
+		// Keyed opacity drops its curve when switched off.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::Opacity),
+			1.0,
+		);
+		assert!(!animator(&obj, id).properties.opacity_curve.is_empty());
+		toggle(&mut obj, AnimatorOptionalProp::Opacity);
+		assert_eq!(animator(&obj, id).properties.opacity, None);
+		assert!(animator(&obj, id).properties.opacity_curve.is_empty());
+
+		// Keying a disabled property does nothing.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::Opacity),
+			2.0,
+		);
+		assert!(animator(&obj, id).properties.opacity_curve.is_empty());
+	}
+
+	/// Animator colors keep their alpha, enable themselves and key when animated.
+	#[test]
+	fn animator_color_edits() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Fill,
+				rgb: [0.0, 0.5, 1.0],
+			},
+		);
+		assert_eq!(animator(&obj, id).properties.fill_color, Some([0.0, 0.5, 1.0, 1.0]));
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Stroke,
+				rgb: [1.0, 1.0, 0.0],
+			},
+		);
+		assert_eq!(animator(&obj, id).properties.stroke_color, Some([1.0, 1.0, 0.0, 1.0]));
+
+		// Keyed colors keep their base and get keys instead.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::FillColor),
+			1.0,
+		);
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Fill,
+				rgb: [1.0, 0.0, 0.0],
+			},
+			2.0,
+		);
+		let current = animator(&obj, id);
+		assert_eq!(current.properties.fill_color, Some([0.0, 0.5, 1.0, 1.0]));
+		assert_eq!(current.value_at(AnimatorChannel::FillColor(0), 2.0), Some(1.0));
+		assert_eq!(
+			current.value_at(AnimatorChannel::FillColor(3), 2.0),
+			Some(1.0),
+			"alpha is kept"
+		);
+
+		// Non-finite channels are ignored.
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Stroke,
+				rgb: [f32::NAN; 3],
+			},
+		);
+		assert_eq!(animator(&obj, id).properties.stroke_color, Some([1.0, 1.0, 0.0, 1.0]));
 	}
 
 	/// Without a selection (or with a collapsed one) edits still change the default style.

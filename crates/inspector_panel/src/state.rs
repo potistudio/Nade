@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::fonts::{FontFaceInfo, filter_families};
-use crate::{EffectEdit, InspectorMessage, Section, TextEdit};
+use crate::{EffectEdit, InspectorMessage, Section, TextAnimatorEdit, TextEdit};
 
 /// Panel-local UI state owned by the app (section disclosure, links, drafts).
 pub struct InspectorUi {
@@ -24,6 +24,8 @@ pub struct InspectorUi {
 	effects_open: Animation<bool>,
 	/// Effects whose controls are folded, per layer.
 	collapsed_effects: HashSet<(InstanceId, u32)>,
+	/// Text animators whose controls are folded, per layer.
+	collapsed_animators: HashSet<(InstanceId, u32)>,
 	pub scale_linked: bool,
 	pub hex_draft: Option<String>,
 	/// Multiline content editor of the Text section.
@@ -48,6 +50,7 @@ impl fmt::Debug for InspectorUi {
 		formatter
 			.debug_struct("InspectorUi")
 			.field("collapsed_effects", &self.collapsed_effects)
+			.field("collapsed_animators", &self.collapsed_animators)
 			.field("scale_linked", &self.scale_linked)
 			.field("hex_draft", &self.hex_draft)
 			.field("text_editor_layer", &self.text_editor_layer)
@@ -71,6 +74,7 @@ impl Default for InspectorUi {
 			footage_open: disclosure(),
 			effects_open: disclosure(),
 			collapsed_effects: HashSet::new(),
+			collapsed_animators: HashSet::new(),
 			scale_linked: true,
 			hex_draft: None,
 			text_editor: text_editor::Content::new(),
@@ -119,6 +123,15 @@ impl InspectorUi {
 				}
 				None
 			}
+			InspectorMessage::Text(TextEdit::Animator {
+				id,
+				edit: TextAnimatorEdit::ToggleExpanded,
+			}) => {
+				if let Some(instance) = selected {
+					self.toggle_animator(instance, id);
+				}
+				None
+			}
 			other => Some(other),
 		}
 	}
@@ -164,6 +177,22 @@ impl InspectorUi {
 
 	pub(crate) fn is_effect_open(&self, layer: InstanceId, effect: u32) -> bool {
 		!self.collapsed_effects.contains(&(layer, effect))
+	}
+
+	/// Fold / unfold the controls of one text animator.
+	pub fn toggle_animator(&mut self, layer: InstanceId, animator: u32) {
+		if !self.collapsed_animators.remove(&(layer, animator)) {
+			self.collapsed_animators.insert((layer, animator));
+		}
+	}
+
+	/// Unfold a text animator (e.g. right after adding it).
+	pub fn expand_animator(&mut self, layer: InstanceId, animator: u32) {
+		self.collapsed_animators.remove(&(layer, animator));
+	}
+
+	pub(crate) fn is_animator_open(&self, layer: InstanceId, animator: u32) -> bool {
+		!self.collapsed_animators.contains(&(layer, animator))
 	}
 
 	/// Points the content editor at `layer`'s `text`.
@@ -344,6 +373,54 @@ mod tests {
 
 		assert!(out.is_none());
 		assert_eq!(ui.filtered_families(), ["Rubik".to_string()]);
+	}
+
+	#[test]
+	fn animator_folding_is_panel_local() {
+		let mut ui = InspectorUi::default();
+		let layer = InstanceId::new(1);
+		assert!(ui.is_animator_open(layer, 4));
+
+		let fold = || TextEdit::Animator {
+			id: 4,
+			edit: TextAnimatorEdit::ToggleExpanded,
+		};
+		assert!(apply(&mut ui, fold(), Some(layer)).is_none());
+		assert!(!ui.is_animator_open(layer, 4));
+		assert!(apply(&mut ui, fold(), Some(layer)).is_none());
+		assert!(ui.is_animator_open(layer, 4));
+
+		// Every layer folds its own animators.
+		apply(&mut ui, fold(), Some(InstanceId::new(2)));
+		assert!(ui.is_animator_open(layer, 4));
+		assert!(!ui.is_animator_open(InstanceId::new(2), 4));
+
+		// Both adding and unfolding reach the layer.
+		ui.expand_animator(layer, 4);
+		assert!(ui.is_animator_open(layer, 4));
+
+		// Other animator edits still reach the layer.
+		let out = apply(
+			&mut ui,
+			TextEdit::Animator {
+				id: 4,
+				edit: TextAnimatorEdit::ToggleEnabled,
+			},
+			Some(layer),
+		);
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::Animator { .. }))));
+
+		// Without a selection a fold is dropped.
+		let out = apply(
+			&mut ui,
+			TextEdit::Animator {
+				id: 5,
+				edit: TextAnimatorEdit::ToggleExpanded,
+			},
+			None,
+		);
+		assert!(out.is_none());
+		assert!(ui.is_animator_open(layer, 5));
 	}
 
 	#[test]

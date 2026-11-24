@@ -5,9 +5,11 @@ pub(crate) mod effect_param;
 pub(crate) mod effects;
 pub(crate) mod fill;
 pub(crate) mod footage;
+pub(crate) mod key_cluster;
 pub(crate) mod layer;
 pub(crate) mod solid;
 pub(crate) mod text;
+pub(crate) mod text_animators;
 pub(crate) mod text_appearance;
 pub(crate) mod transform;
 
