@@ -999,8 +999,8 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 	]
 }
 
-/// Synthetic bold / slant: Nade expands or shears the outlines after shaping. Separated from
-/// the font rows and captioned so it never reads as a font-provided style or feature.
+/// Synthetic bold / slant: Nade expands or shears the outlines after shaping. Kept away from
+/// the font rows so they do not read as font-provided styles or features.
 fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let bold = number_field(style.faux_bold, |value| msg(TextEdit::SetFauxBold(value)))
 		.default_value(0.0)
@@ -1012,15 +1012,11 @@ fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 		.suffix("°")
 		.step(0.5)
 		.precision(1);
-	let caption = ui_label("not part of the font", FONT_TINY)
-		.color(TEXT_MUTED_COLOR)
-		.width(Length::Fill);
 
 	vec![
 		Space::new().height(SPACE_4).into(),
-		labelled("Synthetic", caption.into()),
-		labelled("Bold", bold.into()),
-		labelled("Slant", slant.into()),
+		labelled("Faux Bold", bold.into()),
+		labelled("Faux Slant", slant.into()),
 	]
 }
 
