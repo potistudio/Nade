@@ -20,6 +20,7 @@
 //! | `⌫` / `⌦`                         | Delete the selection or the previous / next grapheme       |
 //! | `⌥⌫` / `⌥⌦`                       | Delete the previous / next word                            |
 //! | `Enter`                           | Line break                                                 |
+//! | `⌘Enter` / `Ctrl+Enter`           | Commit and end editing                                     |
 //! | `⌘A` / `⌘C` / `⌘X` / `⌘V`         | Select all / copy / cut / paste (system clipboard)         |
 //! | `⌘Z` `⇧⌘Z` `⌘S` `⇧⌘S` `⌘O` `⌘I` `⌘E` `⌘M` | Passed on to the app (undo, redo, save, open, …) |
 //! | `Esc` / click outside             | End editing (handled by the shell / viewer)                |
@@ -41,6 +42,8 @@ use nade_typography::{
 };
 use nade_viewer_panel::InlineTextOverlay;
 
+use crate::history::CoalesceKind;
+
 /// Manual kerning / tracking step of `⌥` + arrow (1/1000 em) …
 pub const KERNING_STEP: f32 = 20.0;
 /// … and with `⇧` held.
@@ -59,6 +62,9 @@ pub struct InlineTextEdit {
 	pub preedit: String,
 	/// Clause of `preedit` the IME is converting (byte range inside `preedit`).
 	pub preedit_selection: Option<Range<usize>>,
+	/// Another text field (Properties) is being typed in: the canvas stops asking for the IME
+	/// until the user comes back to the text (a click on it or a key the editor receives).
+	pub ime_suspended: bool,
 }
 
 /// A key press for the inline editor.
@@ -79,6 +85,8 @@ pub enum KeyOutcome {
 	Copy { text: String, cut: bool },
 	/// Read the system clipboard and insert it ([`InlineTextEdit::insert`]).
 	Paste,
+	/// Commit and end inline editing (`⌘Enter` / `Ctrl+Enter`).
+	Finish,
 	/// Not an editing key: let the app shortcuts have it (undo, save, …).
 	Shortcut,
 }
@@ -111,7 +119,14 @@ impl InlineTextEdit {
 			anchor: cursor,
 			preedit: String::new(),
 			preedit_selection: None,
+			ime_suspended: false,
 		}
+	}
+
+	/// Drops the IME composition (after undo / redo replaced the text under it).
+	pub fn clear_preedit(&mut self) {
+		self.preedit.clear();
+		self.preedit_selection = None;
 	}
 
 	/// Selection as an ordered byte range (empty when collapsed).
@@ -232,6 +247,10 @@ impl InlineTextEdit {
 			&& let keyboard::Key::Character(c) = input.key.as_ref()
 		{
 			return self.command_key(document, &c.to_lowercase(), modifiers.shift());
+		}
+
+		if is_finish_key(input) {
+			return KeyOutcome::Finish;
 		}
 
 		if let keyboard::Key::Named(named) = input.key.as_ref() {
@@ -395,6 +414,7 @@ impl InlineTextEdit {
 			},
 			writing_mode: shown.paragraph.writing_mode,
 			is_area_text,
+			requests_ime: !self.ime_suspended,
 		}
 	}
 }
@@ -452,6 +472,34 @@ fn navigation(named: Named, modifiers: Modifiers, vertical: bool) -> Option<Navi
 	}))
 }
 
+/// `⌘Enter` / `Ctrl+Enter`: commit and stop editing (plain `Enter` breaks the line).
+fn is_finish_key(input: &KeyInput) -> bool {
+	matches!(input.key.as_ref(), keyboard::Key::Named(Named::Enter))
+		&& (input.modifiers.command() || input.modifiers.control())
+}
+
+/// Undo grouping of a key press that changed the document: typing and deleting characters
+/// (and `⌥` + arrow kerning) merge into one undo step while they follow each other quickly;
+/// line breaks, cut / paste and everything else get their own step (`None`).
+pub fn coalesce_kind(input: &KeyInput) -> Option<CoalesceKind> {
+	let modifiers = input.modifiers;
+	match input.key.as_ref() {
+		keyboard::Key::Named(Named::Backspace | Named::Delete) => Some(CoalesceKind::Typing),
+		keyboard::Key::Named(Named::ArrowLeft | Named::ArrowRight | Named::ArrowUp | Named::ArrowDown)
+			if modifiers.alt() =>
+		{
+			Some(CoalesceKind::Kerning)
+		}
+		keyboard::Key::Named(Named::Enter) => None,
+		_ if modifiers.command() || modifiers.control() => None,
+		_ => input
+			.text
+			.as_deref()
+			.is_some_and(|text| text.chars().any(is_typed_char))
+			.then_some(CoalesceKind::Typing),
+	}
+}
+
 /// `⌘` + arrow jumps to line / document edges (macOS only: elsewhere `Ctrl` is the word key).
 fn is_line_jump(modifiers: Modifiers) -> bool {
 	cfg!(target_os = "macos") && modifiers.logo()
@@ -502,6 +550,57 @@ mod tests {
 
 	fn press(edit: &mut InlineTextEdit, document: &mut TextDocument, input: KeyInput) -> KeyOutcome {
 		edit.handle_key(document, |document| layout_document(document, 0.0), &input)
+	}
+
+	/// `⌘Enter` / `Ctrl+Enter` ends editing without typing a line break; plain `Enter` breaks.
+	#[test]
+	fn command_enter_finishes_editing() {
+		let mut doc = document("Hi");
+		let mut edit = edit_at(2);
+		for modifiers in [Modifiers::COMMAND, Modifiers::CTRL] {
+			assert_eq!(
+				press(&mut edit, &mut doc, named(Named::Enter, modifiers)),
+				KeyOutcome::Finish
+			);
+		}
+		assert_eq!(doc.text, "Hi");
+		assert_eq!(
+			press(&mut edit, &mut doc, named(Named::Enter, Modifiers::SHIFT)),
+			KeyOutcome::Handled { changed: true }
+		);
+		assert_eq!(doc.text, "Hi\n");
+	}
+
+	/// Typing, deleting and kerning coalesce; line breaks and command keys do not.
+	#[test]
+	fn key_presses_classify_their_undo_grouping() {
+		assert_eq!(coalesce_kind(&typed("a")), Some(CoalesceKind::Typing));
+		assert_eq!(
+			coalesce_kind(&named(Named::Backspace, Modifiers::ALT)),
+			Some(CoalesceKind::Typing)
+		);
+		assert_eq!(
+			coalesce_kind(&named(Named::ArrowRight, Modifiers::ALT | Modifiers::SHIFT)),
+			Some(CoalesceKind::Kerning)
+		);
+		assert_eq!(coalesce_kind(&named(Named::Enter, Modifiers::empty())), None);
+		assert_eq!(coalesce_kind(&command("v", Modifiers::empty())), None);
+		assert_eq!(coalesce_kind(&command("x", Modifiers::empty())), None);
+	}
+
+	/// A suspended session keeps its caret but stops asking the viewer for the IME.
+	#[test]
+	fn suspended_sessions_do_not_request_the_ime() {
+		let doc = document("Hi");
+		let mut edit = edit_at(1);
+		assert!(edit.overlay(&doc, 0.0, false).requests_ime);
+		edit.ime_suspended = true;
+		assert!(!edit.overlay(&doc, 0.0, false).requests_ime);
+
+		edit.preedit = "か".to_string();
+		edit.preedit_selection = Some(0..3);
+		edit.clear_preedit();
+		assert!(edit.preedit.is_empty() && edit.preedit_selection.is_none());
 	}
 
 	#[test]

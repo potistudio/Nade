@@ -1,9 +1,33 @@
 //! Undo / redo history of project snapshots.
 
+use std::time::{Duration, Instant};
+
+use nade_core::{CompositionId, InstanceId};
 use nade_domain::{Project, ProjectSnapshot};
 
 /// Maximum number of undo steps kept.
 const LIMIT: usize = 200;
+/// Consecutive edits of one [`CoalesceKey`] closer together than this share an undo step.
+pub const COALESCE_WINDOW: Duration = Duration::from_millis(600);
+
+/// What kind of rapid, repeated edit a coalesced checkpoint records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoalesceKind {
+	/// Typing / deleting characters (inline, the Properties content editor).
+	Typing,
+	/// `⌥` + arrow kerning / tracking nudges.
+	Kerning,
+	/// Typing a layer name.
+	Rename,
+}
+
+/// Group of edits that merge into one undo step while they follow each other quickly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CoalesceKey {
+	pub composition: CompositionId,
+	pub instance: InstanceId,
+	pub kind: CoalesceKind,
+}
 
 /// Linear undo history. The app calls [`History::checkpoint`] whenever an
 /// edit gesture is complete; any difference since the previous checkpoint
@@ -12,6 +36,8 @@ pub struct History {
 	undo: Vec<ProjectSnapshot>,
 	redo: Vec<ProjectSnapshot>,
 	current: ProjectSnapshot,
+	/// Group and time of the last coalesced step, while it may still absorb edits.
+	coalescing: Option<(CoalesceKey, Instant)>,
 }
 
 impl History {
@@ -26,6 +52,7 @@ impl History {
 			undo: Vec::new(),
 			redo: Vec::new(),
 			current,
+			coalescing: None,
 		}
 	}
 
@@ -36,17 +63,52 @@ impl History {
 		if now == self.current {
 			return false;
 		}
+		self.push_step(now);
+		self.coalescing = None;
+		true
+	}
+
+	/// [`Self::checkpoint`] for a rapid, repeated edit (typing, kerning nudges, renaming): when
+	/// the previous step was the same `key` less than [`COALESCE_WINDOW`] before `now`, the change
+	/// joins that step instead of adding one. Any other step, an undo / redo, a pause or
+	/// [`Self::break_coalescing`] starts a fresh one. Returns `true` when a new step was recorded.
+	pub fn checkpoint_coalesced(&mut self, project: &Project, key: CoalesceKey, now: Instant) -> bool {
+		let snapshot = project.snapshot();
+		if snapshot == self.current {
+			return false;
+		}
+		let joins = self.coalescing.is_some_and(|(last, at)| {
+			last == key && now.saturating_duration_since(at) < COALESCE_WINDOW && !self.undo.is_empty()
+		});
+		self.coalescing = Some((key, now));
+		if joins {
+			// 直前のステップに含める: 取り消し先（undo の先頭）はそのまま、現在の状態だけ進める
+			self.current = snapshot;
+			self.redo.clear();
+			return false;
+		}
+		self.push_step(snapshot);
+		true
+	}
+
+	/// The next coalesced edit starts its own step (caret moved elsewhere, layer or selection
+	/// changed, editing ended).
+	pub fn break_coalescing(&mut self) {
+		self.coalescing = None;
+	}
+
+	fn push_step(&mut self, now: ProjectSnapshot) {
 		self.undo.push(std::mem::replace(&mut self.current, now));
 		if self.undo.len() > LIMIT {
 			self.undo.remove(0);
 		}
 		self.redo.clear();
-		true
 	}
 
 	/// Step back. Returns `false` when there is nothing to undo.
 	pub fn undo(&mut self, project: &mut Project) -> bool {
 		self.checkpoint(project);
+		self.coalescing = None;
 		let Some(previous) = self.undo.pop() else {
 			return false;
 		};
@@ -57,6 +119,7 @@ impl History {
 
 	/// Step forward. Returns `false` when there is nothing to redo.
 	pub fn redo(&mut self, project: &mut Project) -> bool {
+		self.coalescing = None;
 		if self.checkpoint(project) {
 			// 新しい編集があればやり直し履歴は無効
 			return false;
@@ -101,6 +164,86 @@ mod tests {
 		assert!(history.redo(&mut project));
 		assert_eq!(project.composition(&comp).unwrap().len(), 2);
 		assert!(!history.redo(&mut project));
+	}
+
+	fn typing_key(project: &mut Project) -> (CompositionId, CoalesceKey) {
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let key = CoalesceKey {
+			composition: comp,
+			instance: InstanceId::new(0),
+			kind: CoalesceKind::Typing,
+		};
+		(comp, key)
+	}
+
+	fn set_duration(project: &mut Project, comp: CompositionId, duration: f32) {
+		project.composition_mut(&comp).unwrap().set_duration(duration);
+	}
+
+	#[test]
+	fn rapid_typing_coalesces_into_one_step() {
+		let mut project = Project::default();
+		let (comp, key) = typing_key(&mut project);
+		let mut history = History::new(&project);
+		let start = Instant::now();
+		let original = project.composition(&comp).unwrap().duration();
+
+		for (index, duration) in [11.0, 12.0, 13.0, 14.0].into_iter().enumerate() {
+			set_duration(&mut project, comp, duration);
+			let now = start + Duration::from_millis(200 * index as u64);
+			let recorded = history.checkpoint_coalesced(&project, key, now);
+			assert_eq!(recorded, index == 0, "only the first keystroke records a step");
+		}
+		// Unchanged checkpoints in between (caret blinks, ticks) keep the group open.
+		assert!(!history.checkpoint(&project));
+
+		assert!(history.undo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().duration(), original);
+		assert!(!history.undo(&mut project), "one undo step for the whole burst");
+		assert!(history.redo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().duration(), 14.0);
+	}
+
+	#[test]
+	fn pauses_other_edits_and_groups_break_coalescing() {
+		let mut project = Project::default();
+		let (comp, key) = typing_key(&mut project);
+		let mut history = History::new(&project);
+		let start = Instant::now();
+		let original = project.composition(&comp).unwrap().duration();
+
+		set_duration(&mut project, comp, 11.0);
+		assert!(history.checkpoint_coalesced(&project, key, start));
+		// A pause.
+		set_duration(&mut project, comp, 12.0);
+		assert!(history.checkpoint_coalesced(&project, key, start + COALESCE_WINDOW * 2));
+		// Another group (kerning on the same layer).
+		let kerning = CoalesceKey {
+			kind: CoalesceKind::Kerning,
+			..key
+		};
+		set_duration(&mut project, comp, 13.0);
+		assert!(history.checkpoint_coalesced(&project, kerning, start + COALESCE_WINDOW * 2));
+		// A plain edit (newline, paste, anything else) is its own step and ends the group.
+		set_duration(&mut project, comp, 14.0);
+		assert!(history.checkpoint(&project));
+		set_duration(&mut project, comp, 15.0);
+		assert!(history.checkpoint_coalesced(&project, kerning, start + COALESCE_WINDOW * 2));
+		// An explicit break (selection change).
+		history.break_coalescing();
+		set_duration(&mut project, comp, 16.0);
+		assert!(history.checkpoint_coalesced(&project, kerning, start + COALESCE_WINDOW * 2));
+		// Undo ends the group as well.
+		assert!(history.undo(&mut project));
+		set_duration(&mut project, comp, 17.0);
+		assert!(history.checkpoint_coalesced(&project, kerning, start + COALESCE_WINDOW * 2));
+
+		let mut steps = 0;
+		while history.undo(&mut project) {
+			steps += 1;
+		}
+		assert_eq!(steps, 6);
+		assert_eq!(project.composition(&comp).unwrap().duration(), original);
 	}
 
 	#[test]

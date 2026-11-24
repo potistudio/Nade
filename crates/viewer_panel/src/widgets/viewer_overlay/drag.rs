@@ -367,6 +367,7 @@ mod tests {
 			preedit_focus_rects: Vec::new(),
 			writing_mode: WritingMode::HorizontalTb,
 			is_area_text: layer.is_area_text,
+			requests_ime: true,
 		}
 	}
 

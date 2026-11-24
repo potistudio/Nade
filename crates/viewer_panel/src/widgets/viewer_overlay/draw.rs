@@ -14,6 +14,19 @@ const AREA_BOX_DASH: LineDash<'static> = LineDash {
 	offset: 0,
 };
 
+/// Stroke of the selection gizmo outline: エリアテキストは破線のボックスでポイントテキストと
+/// 区別する (a solid stroke on top would hide the dashes).
+fn gizmo_outline_stroke(is_area_text: bool) -> Stroke<'static> {
+	if is_area_text {
+		Stroke {
+			line_dash: AREA_BOX_DASH,
+			..Stroke::default().with_color(ACCENT_BRIGHT_COLOR).with_width(1.0)
+		}
+	} else {
+		Stroke::default().with_color(ACCENT_COLOR).with_width(1.25)
+	}
+}
+
 impl ViewerOverlay {
 	pub(super) fn draw_guides(&self, frame: &mut Frame, rect: Rectangle) {
 		frame.stroke(
@@ -100,17 +113,7 @@ impl ViewerOverlay {
 
 	pub(super) fn draw_gizmo(&self, frame: &mut Frame, viewport: &Viewport, layer: &LayerBox) {
 		if let Some(outline) = Self::layer_outline(viewport, layer) {
-			if layer.is_area_text {
-				// エリアテキストは破線のボックスでポイントテキストと区別する
-				frame.stroke(
-					&outline,
-					Stroke {
-						line_dash: AREA_BOX_DASH,
-						..Stroke::default().with_color(ACCENT_BRIGHT_COLOR).with_width(1.0)
-					},
-				);
-			}
-			frame.stroke(&outline, Stroke::default().with_color(ACCENT_COLOR).with_width(1.25));
+			frame.stroke(&outline, gizmo_outline_stroke(layer.is_area_text));
 			for handle in HANDLES {
 				let point = viewport.comp_to_screen(layer.matrix.apply(layer.handle_local(handle)));
 				let handle = Path::rectangle(
@@ -201,5 +204,20 @@ impl ViewerOverlay {
 				..Stroke::default().with_color(ACCENT_BRIGHT_COLOR).with_width(1.0)
 			},
 		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn area_text_outline_is_dashed_and_point_text_solid() {
+		let area = gizmo_outline_stroke(true);
+		assert_eq!(area.line_dash.segments, AREA_BOX_DASH.segments);
+		assert_eq!(area.width, 1.0);
+		let point = gizmo_outline_stroke(false);
+		assert!(point.line_dash.segments.is_empty());
+		assert_eq!(point.width, 1.25);
 	}
 }

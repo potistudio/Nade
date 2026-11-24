@@ -1,12 +1,13 @@
 //! Fill rows: swatch, hex field, opacity and color wells.
 
+use iced::widget::text::LineHeight;
 use iced::widget::{Space, button, container, row, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
-use nade_constants::style::{FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_2};
+use nade_constants::style::{CONTROL_CONTENT_HEIGHT, FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_2};
 use nade_constants::widgets;
 
 use crate::InspectorMessage;
-use crate::draggable_number::number_field;
+use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::view::{LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
 
@@ -46,6 +47,7 @@ pub(crate) fn color_rows<'a>(
 			.on_submit(InspectorMessage::HexSubmitted)
 			.font(MONOSPACE_FONT)
 			.size(FONT_UI)
+			.line_height(LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into()))
 			.padding([2, 6])
 			.width(Length::Fill)
 			.style(widgets::text_input),
@@ -80,6 +82,15 @@ pub(crate) fn alpha_field<'a>(
 	alpha: f32,
 	on_change: impl Fn(f32) -> InspectorMessage + 'a,
 ) -> Element<'a, InspectorMessage> {
+	keyed_alpha_field(alpha, KeyState::Static, on_change)
+}
+
+/// [`alpha_field`] tinted by the key state of a keyframeable color.
+pub(crate) fn keyed_alpha_field<'a>(
+	alpha: f32,
+	key_state: KeyState,
+	on_change: impl Fn(f32) -> InspectorMessage + 'a,
+) -> Element<'a, InspectorMessage> {
 	number_field(alpha, on_change)
 		.default_value(1.0)
 		.scale(100.0)
@@ -87,6 +98,7 @@ pub(crate) fn alpha_field<'a>(
 		.step(0.005)
 		.precision(0)
 		.width(ALPHA_FIELD_WIDTH)
+		.key_state(key_state)
 		.into()
 }
 

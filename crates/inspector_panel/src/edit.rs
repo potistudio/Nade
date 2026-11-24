@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::fonts::closest_variant;
+use crate::fonts::{axis_value, closest_variant};
 use crate::message::{
 	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, FillKind, InspectorMessage, PropertyGroup,
 	TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
@@ -15,8 +15,9 @@ use nade_core::AnimationCurve;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
 	BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop,
-	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextAnimator, TextDocument, TextPropertyChannel,
-	TextStroke, VariableAxisInfo, WHITE, builtin_preset, flatten_spans, sample_stops, style_at,
+	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, StyleSpan, TextAnimator, TextDocument,
+	TextPropertyChannel, TextStroke, VariableAxisInfo, WHITE, builtin_preset, flatten_spans, normalize_spans,
+	sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -95,6 +96,10 @@ pub struct EditOutcome {
 	pub added_animator: Option<u32>,
 	/// The user preset library changed (saved or deleted); the shell reloads the panel's cache.
 	pub presets_changed: bool,
+	/// Name of the user preset that was just saved (the picker selects it).
+	pub saved_user_preset: Option<String>,
+	/// Name of the user preset that was just deleted (the picker drops it).
+	pub deleted_user_preset: Option<String>,
 }
 
 /// Applies a layer edit to the instance, returning the shell work.
@@ -174,14 +179,30 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			let (toast, changed) = save_preset(obj.content().as_text_document(), &name, ctx.preset_dir.as_deref());
 			outcome.toast = Some(toast);
 			outcome.presets_changed = changed;
+			outcome.saved_user_preset = changed.then(|| name.trim().to_string());
 		}
 		InspectorMessage::Text(TextEdit::DeleteUserPreset(name)) => {
 			let (toast, changed) = delete_preset(&name, ctx.preset_dir.as_deref());
 			outcome.toast = Some(toast);
 			outcome.presets_changed = changed;
+			outcome.deleted_user_preset = changed.then(|| name.trim().to_string());
+		}
+		InspectorMessage::Text(TextEdit::AddAnimatorPreset(preset)) => {
+			// プリセットのキーはレイヤーが見えている範囲（再生ヘッドか、外ならレイヤーの先頭）に合わせる
+			let anchor_time = if time >= obj.start_time() && time < obj.end_time() {
+				time
+			} else {
+				obj.start_time()
+			};
+			if let Some(document) = obj.content_mut().text_document_mut() {
+				let mut animator = preset.build(0);
+				animator.shift_times(anchor_time);
+				outcome.added_animator = Some(document.add_animator(animator));
+				outcome.toast = Some((Icon::Sparkle, format!("Added {}", preset.label())));
+			}
 		}
 		InspectorMessage::Text(edit) => {
-			let adds_animator = matches!(&edit, TextEdit::AddAnimator | TextEdit::AddAnimatorPreset(_));
+			let adds_animator = matches!(&edit, TextEdit::AddAnimator);
 			if let Some(document) = obj.content_mut().text_document_mut() {
 				let (toast, jump) = edit_text(
 					document,
@@ -203,7 +224,7 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			if ctx.span_selection().is_some() && obj.content().as_text_document().is_some() =>
 		{
 			if let (Some(range), Some(document)) = (ctx.span_selection(), obj.content_mut().text_document_mut()) {
-				edit_selection_fill(document, range, &msg, ctx.hex_draft.as_deref());
+				edit_selection_fill(document, range, &msg, ctx.hex_draft.as_deref(), time);
 			}
 		}
 		InspectorMessage::SetFillChannel { index, value } => {
@@ -315,6 +336,10 @@ fn edit_text(
 		if let Some(channel) = keyframeable_channel(&edit)
 			&& document.animation.is_animated(channel)
 		{
+			// 非有限値は何もしない（今の値でキーを打たない）
+			if !edit_scalar(&edit).is_some_and(f32::is_finite) {
+				return (None, None);
+			}
 			let mut probe = document.default_style.clone();
 			edit_character_style(&mut probe, edit, catalog);
 			if let Some(value) = style_channel_value(&probe, channel) {
@@ -328,12 +353,15 @@ fn edit_text(
 	match edit {
 		TextEdit::SetText(text) => {
 			// ソーステキストがアニメーションしているなら、現在時刻のキーを書き換える
-			// (AE と同じ: キーが無ければ今の時刻に打つ)
-			if !document.source_text.is_empty() {
-				let spans = document.spans.clone();
-				document.source_text.add_key(time, text.clone(), spans);
+			// (AE と同じ: キーが無ければ今の時刻に打つ)。最初のキーより前に見える
+			// ベースのテキストには触れない。
+			if document.source_text.is_empty() {
+				document.text = text;
+			} else {
+				let (shown, spans) = document.source_text.evaluate_at(time, &document.text, &document.spans);
+				let spans = respan_edited_text(shown, spans, &text);
+				document.source_text.add_key(time, text, spans);
 			}
-			document.text = text;
 		}
 		TextEdit::SetLineHeightMode(mode) => {
 			if mode.value().is_finite() {
@@ -577,6 +605,7 @@ fn edit_text(
 			return (Some((Icon::Sparkle, "Added animator".to_string())), None);
 		}
 		TextEdit::AddAnimatorPreset(preset) => {
+			// Normally anchored by `apply_layer_edit`; without a layer the keys start at 0.
 			document.add_animator(preset.build(0));
 			return (Some((Icon::Sparkle, format!("Added {}", preset.label()))), None);
 		}
@@ -650,6 +679,11 @@ fn property_key_toast(document: &mut TextDocument, group: TextPropertyKeyGroup, 
 	let on_key = channels
 		.iter()
 		.any(|channel| document.has_property_key_at(*channel, time));
+	// 未設定の軸の最初のキーは 0 ではなく、今見えている座標で打つ
+	if !on_key && let TextPropertyKeyGroup::Variation(tag) = group {
+		let axes = FontCatalog::global().variable_axes(&document.default_style.font);
+		seed_unset_axis(document, tag, &axes);
+	}
 	for channel in &channels {
 		if document.has_property_key_at(*channel, time) == on_key {
 			document.toggle_property_key(*channel, time);
@@ -660,6 +694,65 @@ fn property_key_toast(document: &mut TextDocument, group: TextPropertyKeyGroup, 
 		(Icon::Keyframe, format!("Removed {} key at {timecode}", group.label()))
 	} else {
 		(Icon::KeyframeFilled, format!("Keyed {} at {timecode}", group.label()))
+	}
+}
+
+/// Gives an unset, static variation axis its real coordinate as the static value (the weight
+/// for `wght`, else the axis default from `axes`), so keying it starts there instead of at the
+/// `0.0` an unset channel evaluates to. Axes the font does not list (other than `wght`) stay
+/// untouched.
+fn seed_unset_axis(document: &mut TextDocument, tag: FontTag, axes: &[VariableAxisInfo]) {
+	let channel = TextPropertyChannel::Variation(tag);
+	let style = &document.default_style;
+	if document.animation.is_animated(channel) || style.font.variation(tag).is_some() {
+		return;
+	}
+	let value = match axes.iter().find(|axis| axis.tag == tag) {
+		Some(axis) => axis_value(axis, style),
+		None if tag == FontTag::WEIGHT => f32::from(style.font.weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT)),
+		None => return,
+	};
+	document.set_property_base(channel, value);
+}
+
+/// Spans of a source text key whose text changed from `old` to `new`: the edit is located by
+/// the common prefix / suffix (on char boundaries) and applied like typing, so styled
+/// characters around it keep their spans.
+fn respan_edited_text(old: &str, spans: &[StyleSpan], new: &str) -> Vec<StyleSpan> {
+	let prefix = old
+		.char_indices()
+		.zip(new.chars())
+		.find(|((_, a), b)| a != b)
+		.map_or_else(|| old.len().min(new.len()), |((index, _), _)| index);
+	let max_suffix = old.len().min(new.len()) - prefix;
+	let suffix = old[prefix..]
+		.chars()
+		.rev()
+		.zip(new[prefix..].chars().rev())
+		.take_while(|(a, b)| a == b)
+		.map(|(a, _)| a.len_utf8())
+		.scan(0, |total, len| {
+			*total += len;
+			Some(*total)
+		})
+		.take_while(|total| *total <= max_suffix)
+		.last()
+		.unwrap_or(0);
+
+	let mut scratch = TextDocument::new(old);
+	scratch.spans = normalize_spans(old, spans);
+	scratch.replace_range(prefix..old.len() - suffix, &new[prefix..new.len() - suffix]);
+	debug_assert_eq!(scratch.text, new);
+	normalize_spans(new, &scratch.spans)
+}
+
+/// Numeric value an edit carries (for the non-finite guard).
+fn edit_scalar(edit: &TextEdit) -> Option<f32> {
+	match edit {
+		TextEdit::SetFontSize(value) | TextEdit::SetTracking(value) | TextEdit::SetVariationAxis { value, .. } => {
+			Some(*value)
+		}
+		_ => None,
 	}
 }
 
@@ -944,10 +1037,17 @@ fn edit_selection_style(document: &mut TextDocument, range: Range<usize>, edit: 
 
 /// Solid fill color edit (`SetFillChannel` / `SetFillRgb` / `HexSubmitted`) applied to `range`
 /// as a fill color override, starting from the color the first selected character shows.
-fn edit_selection_fill(document: &mut TextDocument, range: Range<usize>, msg: &InspectorMessage, hex: Option<&str>) {
+fn edit_selection_fill(
+	document: &mut TextDocument,
+	range: Range<usize>,
+	msg: &InspectorMessage,
+	hex: Option<&str>,
+	time: f32,
+) {
+	// 範囲に色が無ければ、今の時刻に見えているレイヤーの塗り（アニメーション込み）から始める
 	let mut color = static_style_at(document, range.start)
 		.fill_color
-		.unwrap_or_else(|| document.appearance.fill.sample(0.0));
+		.unwrap_or_else(|| document.evaluate(time).appearance.fill.sample(0.0));
 	match msg {
 		InspectorMessage::SetFillChannel { index, value } => {
 			let Some(slot) = color.get_mut(*index) else {
@@ -1240,6 +1340,10 @@ fn edit_effect(
 /// Parses `#RGB` / `#RRGGBB` (with or without `#`) into linear RGB.
 fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
 	let hex = input.trim().trim_start_matches('#');
+	// 全角文字（IME の「ｆ」など）は 1 文字が複数バイトなので、バイト単位で切ると panic する
+	if !hex.is_ascii() {
+		return None;
+	}
 	let expanded: String = match hex.len() {
 		3 => hex.chars().flat_map(|c| [c, c]).collect(),
 		6 => hex.to_string(),
@@ -1585,6 +1689,11 @@ mod tests {
 		assert_eq!(parse_hex_color("0f0"), Some([0.0, 1.0, 0.0]));
 		assert_eq!(parse_hex_color("#12345"), None);
 		assert_eq!(parse_hex_color("#GG0000"), None);
+		// Fullwidth IME input is several bytes per char: never sliced, never a panic.
+		assert_eq!(parse_hex_color("ｆ"), None);
+		assert_eq!(parse_hex_color("ｆｆ"), None);
+		assert_eq!(parse_hex_color("#ｆｆｆ"), None);
+		assert_eq!(parse_hex_color("aé"), None);
 	}
 
 	/// Box mode switches between point and area text; area sides are clamped.
@@ -2478,7 +2587,8 @@ mod tests {
 		);
 		let doc = document(&obj);
 		assert_eq!(doc.property_at(channel, 2.0), Some(700.0));
-		assert_eq!(doc.property_at(channel, 1.0), Some(0.0));
+		// The first key holds the coordinate shown (the weight), never 0.
+		assert_eq!(doc.property_at(channel, 1.0), Some(400.0));
 		assert_eq!(doc.animation.variations.len(), 1);
 
 		// Static axes still change the base coordinate (and the weight readout).
@@ -2566,8 +2676,28 @@ mod tests {
 		assert_eq!(doc.animators.len(), 3);
 		assert_eq!(doc.animators[1].name, "Fade Up");
 		assert_eq!(doc.animators[2].name, "Typewriter");
-		assert_eq!(doc.animators[1].key_times(), vec![0.0, 1.0]);
+		// Preset keys start at the playhead (inside the layer).
+		assert_eq!(doc.animators[1].key_times(), vec![1.0, 2.0]);
 		assert_eq!(doc.animators[2].selector.unit, RangeUnit::CharactersExcludingSpaces);
+	}
+
+	/// Outside the layer the preset keys start at the layer's in point, so they always play.
+	#[test]
+	fn animator_presets_anchor_inside_the_layer() {
+		let mut obj = text_layer();
+		obj.move_to(2.0);
+		assert_eq!((obj.start_time(), obj.end_time()), (2.0, 7.0));
+
+		let outcome = text_edit_at(&mut obj, TextEdit::AddAnimatorPreset(TextAnimatorPreset::FadeUp), 0.5);
+		let doc = document(&obj);
+		assert_eq!(doc.animators[0].key_times(), vec![2.0, 3.0]);
+		assert_eq!(outcome.added_animator, Some(doc.animators[0].id));
+		assert!(outcome.toast.is_some());
+
+		text_edit_at(&mut obj, TextEdit::AddAnimatorPreset(TextAnimatorPreset::FadeUp), 7.0);
+		assert_eq!(document(&obj).animators[1].key_times(), vec![2.0, 3.0]);
+		text_edit_at(&mut obj, TextEdit::AddAnimatorPreset(TextAnimatorPreset::FadeUp), 4.0);
+		assert_eq!(document(&obj).animators[2].key_times(), vec![4.0, 5.0]);
 	}
 
 	/// The switch, the stack order and removal all act on the document.
@@ -2938,6 +3068,8 @@ mod tests {
 		);
 		assert!(outcome.presets_changed);
 		assert!(outcome.toast.is_some());
+		assert_eq!(outcome.saved_user_preset.as_deref(), Some("My Look"));
+		assert_eq!(outcome.deleted_user_preset, None);
 		let file = dir.join("My Look.json");
 		assert!(file.is_file());
 		let saved = nade_typography::load_presets_from_dir(&dir);
@@ -2953,6 +3085,7 @@ mod tests {
 			&ctx,
 		);
 		assert!(!unnamed.presets_changed);
+		assert_eq!(unnamed.saved_user_preset, None);
 		let builtin = apply_layer_edit(
 			&mut obj,
 			InspectorMessage::Text(TextEdit::SaveUserPreset(
@@ -2961,6 +3094,7 @@ mod tests {
 			&ctx,
 		);
 		assert!(!builtin.presets_changed);
+		assert_eq!(builtin.saved_user_preset, None, "a refused save selects nothing");
 		assert_eq!(nade_typography::load_presets_from_dir(&dir).len(), 1);
 
 		let deleted = apply_layer_edit(
@@ -2969,6 +3103,7 @@ mod tests {
 			&ctx,
 		);
 		assert!(deleted.presets_changed);
+		assert_eq!(deleted.deleted_user_preset.as_deref(), Some("My Look"));
 		assert!(!file.exists());
 		assert!(nade_typography::load_presets_from_dir(&dir).is_empty());
 
@@ -2980,9 +3115,161 @@ mod tests {
 				&ctx,
 			);
 			assert!(!outcome.presets_changed);
+			assert_eq!(outcome.deleted_user_preset, None);
 			assert!(outcome.toast.is_some());
 		}
 
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	// ---- Round 1 review fixes ------------------------------------------------------------
+
+	fn size_patch(size: f32) -> CharacterStylePatch {
+		CharacterStylePatch {
+			font_size: Some(size),
+			..CharacterStylePatch::default()
+		}
+	}
+
+	/// A subtitle layer: blank base text and one cue key with styled words.
+	fn cue_layer() -> Instance {
+		let mut obj = text_layer();
+		let doc = document_mut(&mut obj);
+		doc.text.clear();
+		doc.source_text.add_key(
+			1.0,
+			"Hello world",
+			vec![
+				nade_typography::StyleSpan::new(0, 5, size_patch(80.0)),
+				nade_typography::StyleSpan::new(6, 11, size_patch(20.0)),
+			],
+		);
+		obj
+	}
+
+	/// Editing a cue never writes the base text, so frames before the first cue stay blank.
+	#[test]
+	fn editing_a_cue_keeps_the_base_text_blank() {
+		let mut obj = cue_layer();
+		text_edit_at(&mut obj, TextEdit::SetText("Hello big world".to_string()), 1.0);
+		let doc = document(&obj);
+		assert_eq!(doc.text, "");
+		assert_eq!(doc.evaluate(0.5).text, "");
+		assert_eq!(doc.evaluate(1.0).text, "Hello big world");
+		assert_eq!(doc.source_text.keys.len(), 1);
+	}
+
+	/// Cue spans follow their characters through an edit in the middle of the cue.
+	#[test]
+	fn editing_a_cue_keeps_its_style_spans() {
+		let mut obj = cue_layer();
+		text_edit_at(&mut obj, TextEdit::SetText("Hello big world".to_string()), 1.0);
+		let evaluated = document(&obj).evaluate(1.0);
+		assert_eq!(evaluated.style_at(0).font_size, 80.0);
+		assert_eq!(evaluated.style_at(4).font_size, 80.0);
+		assert_eq!(evaluated.style_at(7).font_size, 48.0, "inserted word is unstyled");
+		assert_eq!(evaluated.style_at(10).font_size, 20.0);
+		assert_eq!(evaluated.style_at(14).font_size, 20.0);
+
+		// Deleting into a span shrinks it; the rest stays attached.
+		text_edit_at(&mut obj, TextEdit::SetText("Help big world".to_string()), 1.0);
+		let evaluated = document(&obj).evaluate(1.0);
+		assert_eq!(evaluated.text, "Help big world");
+		assert_eq!(evaluated.style_at(3).font_size, 80.0);
+		assert_eq!(evaluated.style_at(9).font_size, 20.0);
+
+		// Clearing and multi-byte text never panic.
+		text_edit_at(&mut obj, TextEdit::SetText("世界 big world".to_string()), 1.0);
+		text_edit_at(&mut obj, TextEdit::SetText(String::new()), 1.0);
+		assert_eq!(document(&obj).evaluate(1.0).text, "");
+		assert!(document(&obj).source_text.keys[0].spans.is_empty());
+	}
+
+	#[test]
+	fn respan_handles_prefix_suffix_overlap() {
+		let spans = vec![nade_typography::StyleSpan::new(0, 2, size_patch(10.0))];
+		// "aa" -> "aaa": the common prefix and suffix overlap; the insert lands at the end.
+		let out = respan_edited_text("aa", &spans, "aaa");
+		assert_eq!(out.len(), 1);
+		assert_eq!((out[0].start, out[0].end), (0, 3));
+		let out = respan_edited_text("aaa", &[nade_typography::StyleSpan::new(1, 3, size_patch(10.0))], "aa");
+		assert_eq!((out[0].start, out[0].end), (1, 2));
+		assert!(respan_edited_text("é", &spans, "ë").len() <= 1);
+	}
+
+	/// The first key of an unset axis starts at its real coordinate.
+	#[test]
+	fn unset_axis_keys_start_at_the_axis_default() {
+		let width = VariableAxisInfo {
+			tag: FontTag::WIDTH,
+			name: "Width".to_string(),
+			min_value: 50.0,
+			default_value: 100.0,
+			max_value: 200.0,
+			hidden: false,
+		};
+		let mut doc = TextDocument::new("A");
+		doc.default_style.font.weight = 600;
+		seed_unset_axis(&mut doc, FontTag::WIDTH, std::slice::from_ref(&width));
+		assert_eq!(doc.default_style.font.variation(FontTag::WIDTH), Some(100.0));
+		seed_unset_axis(&mut doc, FontTag::WEIGHT, &[]);
+		assert_eq!(doc.default_style.font.variation(FontTag::WEIGHT), Some(600.0));
+
+		// Set or animated axes are left alone; unknown axes too.
+		doc.default_style.font.set_variation(FontTag::WIDTH, 150.0);
+		seed_unset_axis(&mut doc, FontTag::WIDTH, std::slice::from_ref(&width));
+		assert_eq!(doc.default_style.font.variation(FontTag::WIDTH), Some(150.0));
+		let slant = FontTag::SLANT;
+		seed_unset_axis(&mut doc, slant, &[]);
+		assert_eq!(doc.default_style.font.variation(slant), None);
+
+		let (_, text) = property_key_toast(&mut doc, TextPropertyKeyGroup::Variation(FontTag::WIDTH), 1.0, 30.0);
+		assert!(text.starts_with("Keyed"), "{text}");
+		assert_eq!(
+			doc.property_at(TextPropertyChannel::Variation(FontTag::WIDTH), 1.0),
+			Some(150.0)
+		);
+	}
+
+	/// Non-finite input never keys an animated channel.
+	#[test]
+	fn non_finite_values_never_key_animated_channels() {
+		let mut obj = text_layer();
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::FontSize),
+			1.0,
+		);
+		for value in [f32::NAN, f32::INFINITY] {
+			text_edit_at(&mut obj, TextEdit::SetFontSize(value), 2.0);
+			text_edit_at(&mut obj, TextEdit::SetTracking(value), 2.0);
+		}
+		let doc = document(&obj);
+		let curve = doc.animation.curve(TextPropertyChannel::FontSize).unwrap();
+		assert_eq!(curve.keys().len(), 1);
+		assert!(!doc.has_property_key_at(TextPropertyChannel::FontSize, 2.0));
+		assert!(doc.property_at(TextPropertyChannel::FontSize, 2.0).unwrap().is_finite());
+	}
+
+	/// A selection without its own color starts from the fill shown at the playhead.
+	#[test]
+	fn selection_fill_starts_from_the_animated_fill() {
+		let mut obj = selected_text_layer();
+		let doc = document_mut(&mut obj);
+		for channel in TextPropertyChannel::FILL_COLOR {
+			doc.toggle_property_key(channel, 0.0);
+		}
+		doc.set_property_at(TextPropertyChannel::FillColor(0), 2.0, 0.0);
+		doc.set_property_at(TextPropertyChannel::FillColor(1), 2.0, 0.5);
+		let ctx = EditContext {
+			time: 2.0,
+			..selection_ctx()
+		};
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::SetFillChannel { index: 2, value: 0.25 },
+			&ctx,
+		);
+		assert_eq!(style_of(&obj, 0).fill_color, Some([0.0, 0.5, 0.25, 1.0]));
 	}
 }

@@ -228,11 +228,20 @@ pub fn overlay<'a>(entries: Vec<Entry>, position: Point) -> Element<'a, Message>
 ///
 /// Built here (instead of inline in the app) so the menu items and their actions can be
 /// tested without an app instance.
-pub fn import_entries(shell: impl Fn(ShellMessage) -> Message) -> Vec<Entry> {
+///
+/// Subtitles land in the open composition, so both subtitle items are disabled without one
+/// (`has_comp`).
+pub fn import_entries(has_comp: bool, shell: impl Fn(ShellMessage) -> Message) -> Vec<Entry> {
 	vec![
 		Entry::item("Import Media…", "⌘I", shell(ShellMessage::ImportMedia)),
-		Entry::item("Import Subtitles (.srt)…", "", shell(ShellMessage::ImportSubtitles)),
-		Entry::item(
+		Entry::when(
+			has_comp,
+			"Import Subtitles (.srt)…",
+			"",
+			shell(ShellMessage::ImportSubtitles),
+		),
+		Entry::when(
+			has_comp,
 			"Import Subtitles as Clips (.srt)…",
 			"",
 			shell(ShellMessage::ImportSubtitlesAsClips),
@@ -247,7 +256,7 @@ mod tests {
 	/// The File menu offers both subtitle workflows next to the media import.
 	#[test]
 	fn import_entries_cover_media_and_subtitles() {
-		let entries = import_entries(Message::Shell);
+		let entries = import_entries(true, Message::Shell);
 		let labels: Vec<&str> = entries
 			.iter()
 			.map(|entry| match entry {
@@ -281,6 +290,19 @@ mod tests {
 			Some(Message::Shell(ShellMessage::ImportSubtitlesAsClips))
 		));
 		assert!(actions.next().is_none());
+	}
+
+	/// Without an open composition only the media import stays enabled.
+	#[test]
+	fn subtitle_imports_need_a_composition() {
+		let enabled: Vec<bool> = import_entries(false, Message::Shell)
+			.into_iter()
+			.map(|entry| match entry {
+				Entry::Item { action, .. } => action.is_some(),
+				Entry::Separator => unreachable!(),
+			})
+			.collect();
+		assert_eq!(enabled, vec![true, false, false]);
 	}
 
 	#[test]

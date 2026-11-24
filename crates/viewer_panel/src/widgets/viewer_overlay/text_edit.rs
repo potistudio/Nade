@@ -42,6 +42,9 @@ pub struct InlineTextOverlay {
 	pub writing_mode: WritingMode,
 	/// Area text: the handles resize the box instead of scaling the layer.
 	pub is_area_text: bool,
+	/// Whether the canvas asks for the platform IME at the caret. Off while another text field
+	/// (e.g. in the Properties panel) is being typed in, so the two never fight over the IME.
+	pub requests_ime: bool,
 }
 
 /// Screen-space quad of a layer-local rect.

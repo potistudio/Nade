@@ -17,17 +17,21 @@ pub(super) fn viewport<'a>(props: &ViewerProps<'a>) -> Element<'a, PreviewMessag
 	});
 
 	let offset = Vector::new(props.preview.view_offset[0], props.preview.view_offset[1]);
-	// インライン編集中はキャレット位置で IME を有効にする
-	let caret = props.text_edit.as_ref().and_then(|edit| {
-		let layer = props.layers.iter().find(|layer| layer.id == edit.instance)?;
-		Some(CaretGeometry {
-			frame: frame_size,
-			zoom: props.preview.view_zoom,
-			offset,
-			matrix: layer.matrix,
-			caret: edit.caret,
-		})
-	});
+	// インライン編集中はキャレット位置で IME を有効にする（他の入力欄を使っている間は求めない）
+	let caret = props
+		.text_edit
+		.as_ref()
+		.filter(|edit| edit.requests_ime)
+		.and_then(|edit| {
+			let layer = props.layers.iter().find(|layer| layer.id == edit.instance)?;
+			Some(CaretGeometry {
+				frame: frame_size,
+				zoom: props.preview.view_zoom,
+				offset,
+				matrix: layer.matrix,
+				caret: edit.caret,
+			})
+		});
 	let overlay = Canvas::new(ViewerOverlay {
 		frame: frame_size,
 		zoom: props.preview.view_zoom,

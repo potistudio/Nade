@@ -5,13 +5,13 @@
 //! channels it edits (nothing for the selector's unit / shape, which cannot be keyed), so the
 //! whole stack reads like the effect controls.
 
-use iced::widget::text::{self, Wrapping};
+use iced::widget::text::{self, LineHeight, Wrapping};
 use iced::widget::{Space, button, column, container, pick_list, row, tooltip};
 use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon, icon_transformed};
 use nade_constants::style::{
-	ACCENT_BRIGHT_COLOR, AXIS_X_COLOR, AXIS_Y_COLOR, FONT_TINY, FONT_UI, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
-	TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
+	ACCENT_BRIGHT_COLOR, AXIS_X_COLOR, AXIS_Y_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, SPACE_1, SPACE_2,
+	SPACE_3, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_core::InstanceId;
@@ -24,7 +24,7 @@ use std::fmt;
 use crate::draggable_number::{KeyState, NumberField, number_field};
 use crate::state::InspectorUi;
 use crate::view::sections::effect_block::small_button;
-use crate::view::sections::fill::color_swatch;
+use crate::view::sections::fill::{color_swatch, keyed_alpha_field};
 use crate::view::sections::key_cluster::{RowKeys, key_cluster, no_keys};
 use crate::view::sections::text::{fill_segment, toggle_button};
 use crate::view::{ROW_HEIGHT, labelled};
@@ -34,8 +34,13 @@ use crate::{
 
 /// Width of the label column inside an animator card.
 const ANIMATOR_LABEL_WIDTH: f32 = 70.0;
-/// Width of one component field of an animator color.
-const COLOR_FIELD_WIDTH: f32 = 40.0;
+/// Unit (1.0 = 100 %) step of the percentage fields (scale, opacity).
+const PERCENT_STEP: f32 = 0.005;
+
+/// The 20px control line height required by the design rules.
+fn control_line_height() -> LineHeight {
+	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
+}
 
 fn msg(edit: TextEdit) -> InspectorMessage {
 	InspectorMessage::Text(edit)
@@ -74,6 +79,7 @@ pub(crate) fn animator_rows<'a>(
 	})
 	.placeholder("Add Preset…")
 	.text_size(FONT_UI)
+	.text_line_height(control_line_height())
 	.padding([2, 8])
 	.width(Length::Fill)
 	.style(widgets::pick_list)
@@ -247,6 +253,7 @@ fn selector_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 		move |choice: UnitChoice| animator_message(id, TextAnimatorEdit::SetUnit(choice.0)),
 	)
 	.text_size(FONT_UI)
+	.text_line_height(control_line_height())
 	.padding([2, 8])
 	.width(Length::Fill)
 	.style(widgets::pick_list)
@@ -269,6 +276,7 @@ fn selector_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 		move |choice: ShapeChoice| animator_message(id, TextAnimatorEdit::SetShape(choice.0)),
 	)
 	.text_size(FONT_UI)
+	.text_line_height(control_line_height())
 	.padding([2, 8])
 	.width(Length::Fill)
 	.style(widgets::pick_list)
@@ -398,16 +406,14 @@ fn property_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 		channel_field(animator, AnimatorChannel::ScaleX, time)
 			.prefix("X", AXIS_X_COLOR)
 			.scale(100.0)
-			.default_value(100.0)
 			.suffix("%")
-			.step(0.5)
+			.step(PERCENT_STEP)
 			.precision(1),
 		channel_field(animator, AnimatorChannel::ScaleY, time)
 			.prefix("Y", AXIS_Y_COLOR)
 			.scale(100.0)
-			.default_value(100.0)
 			.suffix("%")
-			.step(0.5)
+			.step(PERCENT_STEP)
 			.precision(1),
 	]
 	.spacing(SPACE_2);
@@ -500,9 +506,10 @@ fn optional_row<'a>(animator: &TextAnimator, prop: AnimatorOptionalProp, time: f
 		AnimatorOptionalProp::Opacity => {
 			let field = channel_field(animator, AnimatorChannel::Opacity, time)
 				.scale(100.0)
-				.default_value(100.0)
+				// `default_value` / `step` are model units (1.0 = 100 %); `scale` only displays.
+				.default_value(1.0)
 				.suffix("%")
-				.step(1.0)
+				.step(PERCENT_STEP)
 				.precision(0);
 			widget_row(animator, AnimatorKeyGroup::Opacity, time, switch, field.into())
 		}
@@ -519,7 +526,7 @@ fn optional_row<'a>(animator: &TextAnimator, prop: AnimatorOptionalProp, time: f
 	}
 }
 
-/// Optional color row: swatch plus editable R / G / B, alpha untouched.
+/// Optional color row: swatch, editable R / G / B (sharing the row) and the alpha `%`.
 fn color_row<'a>(
 	animator: &TextAnimator,
 	target: AnimatorColorTarget,
@@ -528,6 +535,11 @@ fn color_row<'a>(
 ) -> Element<'a, InspectorMessage> {
 	let id = animator.id;
 	let color = animator_color(animator, target, time);
+	let group = match target {
+		AnimatorColorTarget::Fill => AnimatorKeyGroup::FillColor,
+		AnimatorColorTarget::Stroke => AnimatorKeyGroup::StrokeColor,
+	};
+	let channels = group.channels();
 	let component = |index: usize, label: &'static str| {
 		number_field(color[index], move |value| {
 			let mut rgb = [color[0], color[1], color[2]];
@@ -539,20 +551,32 @@ fn color_row<'a>(
 		.scale(255.0)
 		.step(0.004)
 		.precision(0)
-		.width(COLOR_FIELD_WIDTH)
+		.width(Length::Fill)
+		.key_state(channel_key_state(animator, channels[index], time))
 	};
+	let alpha_channel = channels[3];
+	let alpha = keyed_alpha_field(
+		color[3],
+		channel_key_state(animator, alpha_channel, time),
+		move |value| {
+			animator_message(
+				id,
+				TextAnimatorEdit::SetChannel {
+					channel: alpha_channel,
+					value: value.clamp(0.0, 1.0),
+				},
+			)
+		},
+	);
 	let content = row![
 		color_swatch(color),
 		component(0, "R"),
 		component(1, "G"),
 		component(2, "B"),
+		alpha,
 	]
 	.spacing(SPACE_1 + 1.0)
 	.align_y(Alignment::Center);
-	let group = match target {
-		AnimatorColorTarget::Fill => AnimatorKeyGroup::FillColor,
-		AnimatorColorTarget::Stroke => AnimatorKeyGroup::StrokeColor,
-	};
 	widget_row(animator, group, time, switch, content.into())
 }
 

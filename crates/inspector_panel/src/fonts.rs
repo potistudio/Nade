@@ -4,7 +4,7 @@
 use std::fmt;
 
 use nade_typography::{
-	FontCatalog, FontSpec, FontTag, FontVariantInfo, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, VariableAxisInfo,
+	CharacterStyle, FontCatalog, FontSpec, FontTag, FontVariantInfo, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, VariableAxisInfo,
 };
 
 /// What the Text section needs to know about the face a [`FontSpec`] resolves to.
@@ -140,6 +140,19 @@ fn weight_name(weight: u16) -> Option<&'static str> {
 		900 => "Black",
 		_ => return None,
 	})
+}
+
+/// Current coordinate of `axis`: the explicit variation, `wght` from the weight, else the
+/// font default (clamped into the axis range).
+pub(crate) fn axis_value(axis: &VariableAxisInfo, style: &CharacterStyle) -> f32 {
+	let value = style.font.variation(axis.tag).unwrap_or_else(|| {
+		if axis.tag == FontTag::WEIGHT {
+			f32::from(style.font.weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT))
+		} else {
+			axis.default_value
+		}
+	});
+	value.clamp(axis.min_value, axis.max_value)
 }
 
 #[cfg(test)]

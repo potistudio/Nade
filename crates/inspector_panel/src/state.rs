@@ -58,6 +58,8 @@ pub struct InspectorUi {
 	/// User preset the layer's look was last applied from. Built-in presets are never stored
 	/// here: only user presets can be deleted.
 	pub selected_user_preset: Option<String>,
+	/// Layer the per-layer drafts (`selected_user_preset`, `hex_draft`) belong to.
+	draft_layer: Option<InstanceId>,
 }
 
 impl fmt::Debug for InspectorUi {
@@ -108,6 +110,7 @@ impl Default for InspectorUi {
 			preset_save_open: false,
 			preset_name_draft: String::new(),
 			selected_user_preset: None,
+			draft_layer: None,
 		}
 	}
 }
@@ -153,17 +156,8 @@ impl InspectorUi {
 				self.selected_user_preset = self.is_user_preset(&preset.name).then(|| preset.name.clone());
 				Some(InspectorMessage::Text(TextEdit::ApplyPreset(preset)))
 			}
-			InspectorMessage::Text(TextEdit::SaveUserPreset(name)) => {
-				// The saved preset becomes the selection once the shell reloads the library.
-				self.selected_user_preset = Some(name.clone());
-				Some(InspectorMessage::Text(TextEdit::SaveUserPreset(name)))
-			}
-			InspectorMessage::Text(TextEdit::DeleteUserPreset(name)) => {
-				if self.selected_user_preset.as_deref() == Some(name.as_str()) {
-					self.selected_user_preset = None;
-				}
-				Some(InspectorMessage::Text(TextEdit::DeleteUserPreset(name)))
-			}
+			// Save / delete only change the selection once the shell confirms them
+			// (`finish_preset_change`): a rejected name must not select anything.
 			InspectorMessage::Effect {
 				id,
 				edit: EffectEdit::ToggleExpanded,
@@ -339,6 +333,29 @@ impl InspectorUi {
 	pub fn set_preset_dir(&mut self, dir: impl Into<PathBuf>) {
 		self.preset_dir = Some(dir.into());
 		self.reload_presets();
+	}
+
+	/// Follows the selected layer: per-layer drafts (the preset picker's selection, the hex
+	/// field draft) are dropped when another layer (or nothing) gets selected.
+	pub fn on_selection_changed(&mut self, selected: Option<InstanceId>) {
+		if self.draft_layer == selected {
+			return;
+		}
+		self.draft_layer = selected;
+		self.selected_user_preset = None;
+		self.hex_draft = None;
+	}
+
+	/// A user preset save / delete the shell confirmed: reloads the library and selects the
+	/// saved preset (or drops the deleted one from the selection).
+	pub fn finish_preset_change(&mut self, saved: Option<&str>, deleted: Option<&str>) {
+		if deleted.is_some() && self.selected_user_preset.as_deref() == deleted {
+			self.selected_user_preset = None;
+		}
+		self.reload_presets();
+		if let Some(name) = saved {
+			self.selected_user_preset = Some(name.to_string());
+		}
 	}
 
 	/// Drops the cached user presets and closes the save bar (after a save or delete).
@@ -572,6 +589,50 @@ mod tests {
 	}
 
 	#[test]
+	fn saving_selects_the_preset_only_once_confirmed() {
+		let dir = preset_dir("confirm");
+		let mut ui = InspectorUi::default();
+		ui.set_preset_dir(dir.clone());
+
+		// A request (even a rejected one, like a built-in name) selects nothing.
+		let out = apply(
+			&mut ui,
+			TextEdit::SaveUserPreset(nade_typography::CLEAN_SUBTITLE_PRESET.to_string()),
+			None,
+		);
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::SaveUserPreset(_)))));
+		assert_eq!(ui.selected_user_preset, None);
+
+		presets::save_user_preset(&dir, "Mine", &nade_typography::TextDocument::new("x")).unwrap();
+		ui.finish_preset_change(Some("Mine"), None);
+		assert_eq!(ui.selected_user_preset.as_deref(), Some("Mine"));
+		assert!(ui.is_user_preset("Mine"));
+
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn selection_changes_drop_per_layer_drafts() {
+		let mut ui = InspectorUi::default();
+		ui.on_selection_changed(layer(1));
+		ui.selected_user_preset = Some("Look".to_string());
+		ui.hex_draft = Some("ff00".to_string());
+
+		// Same layer: kept.
+		ui.on_selection_changed(layer(1));
+		assert_eq!(ui.selected_user_preset.as_deref(), Some("Look"));
+		assert_eq!(ui.hex_draft.as_deref(), Some("ff00"));
+
+		ui.on_selection_changed(layer(2));
+		assert_eq!(ui.selected_user_preset, None);
+		assert_eq!(ui.hex_draft, None);
+
+		ui.selected_user_preset = Some("Look".to_string());
+		ui.on_selection_changed(None);
+		assert_eq!(ui.selected_user_preset, None);
+	}
+
+	#[test]
 	fn applying_presets_selects_only_user_ones() {
 		let dir = preset_dir("apply");
 		let mut document = nade_typography::TextDocument::new("Title");
@@ -593,12 +654,15 @@ mod tests {
 		apply(&mut ui, TextEdit::ApplyPreset(Box::new(user)), None);
 		assert_eq!(ui.selected_user_preset.as_deref(), Some("Look"));
 
-		// Deleting the selected user preset clears the selection.
+		// A delete request alone keeps the selection; the confirmed delete clears it.
 		let out = apply(&mut ui, TextEdit::DeleteUserPreset("Look".to_string()), None);
 		assert!(matches!(
 			out,
 			Some(InspectorMessage::Text(TextEdit::DeleteUserPreset(_)))
 		));
+		assert_eq!(ui.selected_user_preset.as_deref(), Some("Look"));
+		presets::delete_user_preset(&dir, "Look").unwrap();
+		ui.finish_preset_change(None, Some("Look"));
 		assert_eq!(ui.selected_user_preset, None);
 
 		std::fs::remove_dir_all(&dir).unwrap();

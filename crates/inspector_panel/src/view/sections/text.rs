@@ -8,19 +8,18 @@ use iced::{Alignment, Element, Font, Length, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
-	TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR_INVERTED, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
-	BlockAlign, BoxMode, CharacterStyle, FontTag, LineBreakMode, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
-	OverflowMode, TextAlign, TextDocument, TextOrientation, TextPropertyChannel, TextStylePreset, TextTransform,
-	VariableAxisInfo, WritingMode,
+	BlockAlign, BoxMode, CharacterStyle, LineBreakMode, LineHeightMode, OverflowMode, TextAlign, TextDocument,
+	TextOrientation, TextPropertyChannel, TextStylePreset, TextTransform, VariableAxisInfo, WritingMode,
 };
 use std::fmt;
 use std::ops::Range;
 
 use crate::draggable_number::{KeyState, number_field};
-use crate::fonts::WeightChoice;
+use crate::fonts::{WeightChoice, axis_value};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
 use crate::view::sections::key_cluster::{RowKeys, key_cluster};
@@ -219,20 +218,22 @@ fn preset_rows<'a>(ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
 /// Inline save bar: a name field and the confirm button (disabled while the name is empty).
 fn save_bar<'a>(ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
 	let name = ui.preset_name_draft.trim().to_string();
+	let save = (!name.is_empty()).then(|| msg(TextEdit::SaveUserPreset(name)));
 	let input = text_input("Preset name…", &ui.preset_name_draft)
 		.on_input(|draft| msg(TextEdit::SetPresetNameDraft(draft)))
+		.on_submit_maybe(save.clone())
 		.size(FONT_UI)
 		.line_height(control_line_height())
 		.padding([SPACE_1, 8.0])
 		.width(Length::Fill)
 		.style(widgets::text_input);
 	let confirm = widgets::tip(
-		button(button_body_center(icon(Icon::Check, 12.0, TEXT_SECONDARY_COLOR)))
+		button(button_body_center(icon(Icon::Check, 12.0, TEXT_PRIMARY_COLOR_INVERTED)))
 			.padding(0)
 			.width(CONTROL_CONTENT_HEIGHT)
 			.height(ROW_HEIGHT)
 			.style(widgets::button_accent)
-			.on_press_maybe((!name.is_empty()).then(|| msg(TextEdit::SaveUserPreset(name)))),
+			.on_press_maybe(save),
 		"Save preset",
 		tooltip::Position::Left,
 	);
@@ -302,7 +303,7 @@ fn content_row<'a>(document: &'a TextDocument, time: f32, ui: &'a InspectorUi) -
 // ---------------------------------------------------------------------------
 
 /// Whether `channel` is animated and has a key on the playhead.
-fn property_key_state(document: &TextDocument, channel: TextPropertyChannel, time: f32) -> KeyState {
+pub(crate) fn property_key_state(document: &TextDocument, channel: TextPropertyChannel, time: f32) -> KeyState {
 	if !document.animation.is_animated(channel) {
 		return KeyState::Static;
 	}
@@ -311,6 +312,64 @@ fn property_key_state(document: &TextDocument, channel: TextPropertyChannel, tim
 	} else {
 		KeyState::Animated
 	}
+}
+
+/// Key state of a row keying several channels (a color): on a key when any channel is,
+/// animated when any channel is.
+pub(crate) fn group_key_state(document: &TextDocument, group: TextPropertyKeyGroup, time: f32) -> KeyState {
+	group
+		.channels()
+		.into_iter()
+		.map(|channel| property_key_state(document, channel, time))
+		.fold(KeyState::Static, |state, channel| match (state, channel) {
+			(KeyState::OnKey, _) | (_, KeyState::OnKey) => KeyState::OnKey,
+			(KeyState::Animated, _) | (_, KeyState::Animated) => KeyState::Animated,
+			_ => KeyState::Static,
+		})
+}
+
+/// Value and key state a character metric row shows: the channel evaluated at `time` for the
+/// layer's default style (`keyframed`), or the selected text's own `span_value` (static: span
+/// styles are never keyed).
+fn style_readout(
+	document: &TextDocument,
+	channel: TextPropertyChannel,
+	span_value: f32,
+	time: f32,
+	keyframed: bool,
+) -> (f32, KeyState) {
+	if !keyframed {
+		return (span_value, KeyState::Static);
+	}
+	(
+		document.property_at(channel, time).unwrap_or(span_value),
+		property_key_state(document, channel, time),
+	)
+}
+
+/// Value and key state of a variable axis row. Only an animated axis reads its curve; an unset
+/// static axis shows its real coordinate ([`axis_value`]: the weight for `wght`, else the font
+/// default), never the `0.0` an unset channel evaluates to.
+fn axis_readout(
+	document: &TextDocument,
+	axis: &VariableAxisInfo,
+	style: &CharacterStyle,
+	time: f32,
+	keyframed: bool,
+) -> (f32, KeyState) {
+	let fallback = axis_value(axis, style);
+	let channel = TextPropertyChannel::Variation(axis.tag);
+	if !keyframed {
+		return (fallback, KeyState::Static);
+	}
+	if !document.animation.is_animated(channel) {
+		return (fallback, KeyState::Static);
+	}
+	let value = document.property_at(channel, time).unwrap_or(fallback);
+	(
+		value.clamp(axis.min_value, axis.max_value),
+		property_key_state(document, channel, time),
+	)
 }
 
 /// `[‹][◆][›]` of a layer property row (every channel of `group`).
@@ -505,20 +564,23 @@ fn metric_rows<'a>(
 	time: f32,
 	keyframed: bool,
 ) -> Vec<Element<'a, InspectorMessage>> {
-	// アニメーションしている値は現在時刻の評価値を見せる
-	let font_size = document
-		.property_at(TextPropertyChannel::FontSize, time)
-		.unwrap_or(style.font_size);
-	let tracking = document
-		.property_at(TextPropertyChannel::Tracking, time)
-		.unwrap_or(style.tracking);
+	// アニメーションしている値は現在時刻の評価値を見せる（選択範囲の編集中はその範囲の値）
+	let (font_size, size_keys) = style_readout(
+		document,
+		TextPropertyChannel::FontSize,
+		style.font_size,
+		time,
+		keyframed,
+	);
+	let (tracking, track_keys) =
+		style_readout(document, TextPropertyChannel::Tracking, style.tracking, time, keyframed);
 
 	let size = number_field(font_size, |value| msg(TextEdit::SetFontSize(value)))
 		.default_value(nade_typography::DEFAULT_FONT_SIZE)
 		.suffix(" px")
 		.step(0.5)
 		.precision(0)
-		.key_state(property_key_state(document, TextPropertyChannel::FontSize, time))
+		.key_state(size_keys)
 		.into();
 	// Tracking in 1/1000 em.
 	let track = number_field(tracking, |value| msg(TextEdit::SetTracking(value)))
@@ -526,7 +588,7 @@ fn metric_rows<'a>(
 		.default_value(0.0)
 		.step(1.0)
 		.precision(0)
-		.key_state(property_key_state(document, TextPropertyChannel::Tracking, time))
+		.key_state(track_keys)
 		.into();
 
 	let mode = document.paragraph.line_height;
@@ -1009,9 +1071,7 @@ fn axis_row<'a>(
 	keyframed: bool,
 ) -> Element<'a, InspectorMessage> {
 	let tag = axis.tag;
-	let value = document
-		.property_at(TextPropertyChannel::Variation(tag), time)
-		.unwrap_or_else(|| axis_value(axis, style));
+	let (value, key_state) = axis_readout(document, axis, style, time, keyframed);
 	let wide = axis.max_value - axis.min_value > 50.0;
 	let (step, precision) = if wide { (1.0, 0) } else { (0.1, 1) };
 
@@ -1027,7 +1087,7 @@ fn axis_row<'a>(
 		.step(step)
 		.precision(precision)
 		.width(AXIS_FIELD_WIDTH)
-		.key_state(property_key_state(document, TextPropertyChannel::Variation(tag), time));
+		.key_state(key_state);
 	let reset = icon_button(
 		Icon::Reset,
 		"Reset Axis",
@@ -1053,19 +1113,6 @@ fn axis_row<'a>(
 			.align_y(Alignment::Center)
 			.into(),
 	)
-}
-
-/// Current coordinate of `axis`: the explicit variation, `wght` from the weight, else the
-/// font default.
-fn axis_value(axis: &VariableAxisInfo, style: &CharacterStyle) -> f32 {
-	let value = style.font.variation(axis.tag).unwrap_or_else(|| {
-		if axis.tag == FontTag::WEIGHT {
-			f32::from(style.font.weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT))
-		} else {
-			axis.default_value
-		}
-	});
-	value.clamp(axis.min_value, axis.max_value)
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,6 +1174,7 @@ pub(crate) fn icon_button<'a>(glyph: Icon, tip: &'a str, on_press: InspectorMess
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use nade_typography::FontTag;
 
 	fn axis(tag: FontTag) -> VariableAxisInfo {
 		VariableAxisInfo {
@@ -1163,6 +1211,59 @@ mod tests {
 
 		style.font.set_variation(FontTag::WIDTH, 2000.0);
 		assert_eq!(axis_value(&axis(FontTag::WIDTH), &style), 900.0);
+	}
+
+	#[test]
+	fn unset_static_axes_show_their_real_coordinate() {
+		let mut document = TextDocument::default();
+		document.default_style.font.weight = 700;
+		let style = document.default_style.clone();
+		let weight = axis(FontTag::WEIGHT);
+		let width = axis(FontTag::WIDTH);
+		assert_eq!(
+			axis_readout(&document, &weight, &style, 0.0, true),
+			(700.0, KeyState::Static)
+		);
+		assert_eq!(
+			axis_readout(&document, &width, &style, 0.0, true),
+			(400.0, KeyState::Static)
+		);
+
+		// Only an animated axis reads its curve.
+		let channel = TextPropertyChannel::Variation(FontTag::WIDTH);
+		document.animation.curve_mut(channel).unwrap().add_key(1.0, 600.0);
+		assert_eq!(
+			axis_readout(&document, &width, &style, 1.0, true),
+			(600.0, KeyState::OnKey)
+		);
+		assert_eq!(
+			axis_readout(&document, &width, &style, 2.0, true),
+			(600.0, KeyState::Animated)
+		);
+	}
+
+	#[test]
+	fn span_selection_shows_the_span_style_as_static() {
+		let mut document = TextDocument::new("Hello");
+		document.toggle_property_key(TextPropertyChannel::FontSize, 0.0);
+		document.toggle_property_key(TextPropertyChannel::Tracking, 0.0);
+		let mut span = document.default_style.clone();
+		span.font_size = 96.0;
+		span.tracking = 250.0;
+		span.font.set_variation(FontTag::WIDTH, 750.0);
+
+		let size = style_readout(&document, TextPropertyChannel::FontSize, span.font_size, 0.0, false);
+		assert_eq!(size, (96.0, KeyState::Static));
+		let track = style_readout(&document, TextPropertyChannel::Tracking, span.tracking, 0.0, false);
+		assert_eq!(track, (250.0, KeyState::Static));
+		assert_eq!(
+			axis_readout(&document, &axis(FontTag::WIDTH), &span, 0.0, false),
+			(750.0, KeyState::Static)
+		);
+
+		// Without a selection the layer default (and its keys) show.
+		let size = style_readout(&document, TextPropertyChannel::FontSize, span.font_size, 0.0, true);
+		assert_eq!(size, (document.default_style.font_size, KeyState::OnKey));
 	}
 
 	#[test]

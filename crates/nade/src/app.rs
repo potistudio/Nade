@@ -30,8 +30,8 @@ use nade_typography::{
 	BoxMode, OverflowMode, SubtitleCue, clean_subtitle_preset, cues_to_clips, cues_to_source_text_document,
 };
 
-use crate::history::History;
-use crate::inline_text::{InlineTextEdit, KeyInput, KeyOutcome, layout_document};
+use crate::history::{CoalesceKey, CoalesceKind, History};
+use crate::inline_text::{InlineTextEdit, KeyInput, KeyOutcome, coalesce_kind, layout_document};
 use crate::message::{
 	AppPanelMessage, EditCommand, MenuMessage, Message, PreviewMessage, ShellMessage, TransportMessage, ViewerRequest,
 };
@@ -117,9 +117,47 @@ fn on_window_event(event: iced::Event, status: iced::event::Status, _id: iced::w
 			modifiers,
 			text: text.map(|text| text.to_string()),
 		})),
-		iced::Event::InputMethod(event) => Some(Message::InputMethod(event)),
+		// 他の入力欄（インスペクターなど）が受け取った IME はキャンバスに流さない
+		iced::Event::InputMethod(event) if status == iced::event::Status::Ignored => Some(Message::InputMethod(event)),
 		_ => None,
 	}
+}
+
+/// What typing into an Inspector text widget does to inline canvas editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTextFocus {
+	/// The field replaces the canvas session (content editor, layer name, preset name).
+	EndsInlineEdit,
+	/// The field acts on the inline selection (span fill hex, font filter for the span's family):
+	/// the session and its selection stay, only the canvas IME request pauses.
+	SuspendsIme,
+}
+
+/// Inspector messages that come from typing into one of its text widgets.
+fn inspector_text_focus(msg: &InspectorMessage) -> Option<InspectorTextFocus> {
+	use nade_inspector_panel::TextEdit;
+	match msg {
+		// スクロールだけではエディタを使い始めたことにならない
+		InspectorMessage::Text(TextEdit::EditorAction(iced::widget::text_editor::Action::Scroll { .. })) => None,
+		InspectorMessage::Text(TextEdit::EditorAction(_) | TextEdit::SetPresetNameDraft(_))
+		| InspectorMessage::Rename(_) => Some(InspectorTextFocus::EndsInlineEdit),
+		InspectorMessage::Text(TextEdit::SetFontSearch(_)) | InspectorMessage::HexEdited(_) => {
+			Some(InspectorTextFocus::SuspendsIme)
+		}
+		_ => None,
+	}
+}
+
+/// Whether text layer `layer` can stay in inline editing at `time`: not while playing, only
+/// inside the layer's time span, and never once its Source Text is keyframed (the keys own the
+/// text; it is edited in Properties then).
+fn inline_text_editable(layer: &Instance, time: f32, is_playing: bool) -> bool {
+	!is_playing
+		&& layer.is_active_at(time)
+		&& layer
+			.content()
+			.as_text_document()
+			.is_some_and(|document| document.source_text.keys.is_empty())
 }
 
 /// After Effects / Premiere 風のショートカット
@@ -338,6 +376,8 @@ pub(super) struct NadeApp {
 	clipboard: Vec<Instance>,
 	/// ビューア上でインライン編集中のテキストレイヤー
 	inline_text_edit: Option<InlineTextEdit>,
+	/// この update の変更を直前の履歴ステップにまとめる入力（連続した入力・カーニング・名前の編集）
+	pending_coalesce: Option<CoalesceKey>,
 	/// マウスボタン押下中（ドラッグ中は履歴を確定しない）
 	pointer_down: bool,
 	/// アセットブラウザからタイムラインへのドラッグ
@@ -406,6 +446,7 @@ impl NadeApp {
 			history: History::with_snapshot(project_for_history),
 			clipboard: Vec::new(),
 			inline_text_edit: None,
+			pending_coalesce: None,
 			pointer_down: false,
 			asset_drag: None,
 			export: None,
@@ -652,14 +693,21 @@ impl NadeApp {
 		self.sync_audio();
 		// 選択変更・取り消し・他パネルでの編集を本文エディタへ反映（入力中のカーソルは保つ）
 		self.sync_inspector_text_editor();
+		// レイヤーごとの下書き（プリセットの選択・HEX 入力）は選択が変わったら捨てる
+		self.inspector_ui.on_selection_changed(self.selected_instance());
 		// システムメニューバーは起動完了後（最初の更新）に設置し、以降は有効状態だけ追従
 		#[cfg(target_os = "macos")]
 		if sync_menu || !shell::native_menu::is_installed() {
 			shell::native_menu::sync(|kind| self.menu_entries(kind));
 		}
 		// ドラッグ中の連続した変更は、ボタンを離した時点で 1 ステップにまとめる
+		let coalesce = self.pending_coalesce.take();
 		if records_history && !self.pointer_down {
-			self.history.checkpoint(&self.project);
+			// 連続した文字入力・カーニング・名前の編集は 1 ステップにまとめる
+			match coalesce {
+				Some(key) => self.history.checkpoint_coalesced(&self.project, key, self.now),
+				None => self.history.checkpoint(&self.project),
+			};
 		}
 		crate::platform::sync_scroll_phase(&mut self.timeline.state);
 		task
@@ -696,8 +744,12 @@ impl NadeApp {
 				} else if self.asset_drag.is_some_and(|drag| drag.active) {
 					self.cancel_asset_drag();
 					Task::none()
-				} else if let Some(edit) = &self.inline_text_edit {
-					// 変換中の Esc は IME が取り消しに使う
+				} else if self.menu.is_some() {
+					// 開いているメニューを先に閉じる（インライン編集はそのまま）
+					self.menu = None;
+					Task::none()
+				} else if unhandled && let Some(edit) = &self.inline_text_edit {
+					// 変換中の Esc は IME が取り消しに使う。数値欄などが使った Esc では編集を終えない
 					if edit.preedit.is_empty() {
 						self.end_inline_text_edit();
 					}
@@ -1065,6 +1117,10 @@ impl NadeApp {
 
 		match transport {
 			TransportMessage::TogglePlay => {
+				// 再生を始めたらインライン編集は終える（再生中のテキストは編集できない）
+				if !self.current_model.preview.is_playing {
+					self.end_inline_text_edit();
+				}
 				// ワークエリアの外や終端で再生したらワークエリアの先頭から
 				let [start, end] = self.work_area();
 				let last = nade_core::timecode::frame_at(end, fps).saturating_sub(1);
@@ -1458,7 +1514,11 @@ impl NadeApp {
 			MenuMessage::Close => self.menu = None,
 			MenuMessage::Run(message) => {
 				self.menu = None;
-				return self.update_inner(*message);
+				// インライン編集中はカット・コピー・ペーストがテキストに効き、レイヤー操作は無効
+				return match self.inline_menu_action(*message) {
+					Some(action) => self.update_inner(action),
+					None => Task::none(),
+				};
 			}
 			#[cfg(target_os = "macos")]
 			MenuMessage::Native(id) => {
@@ -1487,7 +1547,8 @@ impl NadeApp {
 		let selected = layer.is_some();
 		let nested = layer.is_some_and(|layer| layer.content().as_composition().is_some());
 		let parented = layer.is_some_and(|layer| layer.parent.is_some());
-		let can_paste = has_comp && !self.clipboard.is_empty();
+		// インライン編集中の貼り付けはシステムのクリップボードからテキストを入れる
+		let can_paste = has_comp && (!self.clipboard.is_empty() || self.inline_text_edit.is_some());
 		let work_area = composition.is_some_and(|comp| comp.has_work_area());
 		let remove_parent = Message::PanelSystem(PanelSystemMessage::AppMessage(AppPanelMessage::Inspector(
 			nade_inspector_panel::InspectorMessage::SetParent(None),
@@ -1506,7 +1567,7 @@ impl NadeApp {
 					Entry::item("Save As…", "⇧⌘S", shell(ShellMessage::SaveProjectAs)),
 					Entry::Separator,
 				];
-				entries.extend(menu::import_entries(shell));
+				entries.extend(menu::import_entries(has_comp, shell));
 				entries.push(Entry::when(has_comp, "Export…", "⌘M", shell(ShellMessage::Export)));
 				entries
 			}
@@ -1791,6 +1852,10 @@ impl NadeApp {
 
 	/// Undo / Redo 後に UI 側の派生状態を作り直す
 	fn after_history_change(&mut self) {
+		// 取り消し・やり直しで本文が入れ替わったので、変換中の文字は捨てる
+		if let Some(edit) = &mut self.inline_text_edit {
+			edit.clear_preedit();
+		}
 		// 開いていたコンポが消えたら（新規作成やプリコンポーズの取り消し）残っているコンポを開く
 		let composition = match self.active_composition {
 			Some(id) if self.project.composition(&id).is_some() => id,
@@ -2069,6 +2134,7 @@ impl NadeApp {
 	}
 
 	fn select_object(&mut self, id: ObjectId) {
+		self.history.break_coalescing();
 		self.project_pane.selected_id.replace(id);
 		self.apply_selection_consequences(id);
 	}
@@ -2707,13 +2773,35 @@ impl NadeApp {
 	}
 
 	fn apply_inspector_message(&mut self, msg: InspectorMessage) {
-		let selected = match self.project_pane.selected_id {
-			Some(ObjectId::Instance { instance, .. }) => Some(instance),
-			_ => None,
-		};
+		let selected = self.selected_instance();
+		// インスペクターの入力欄を使い始めたら、キャンバスは IME を求めない
+		match inspector_text_focus(&msg) {
+			Some(InspectorTextFocus::EndsInlineEdit) => self.end_inline_text_edit(),
+			Some(InspectorTextFocus::SuspendsIme) => {
+				if let Some(edit) = &mut self.inline_text_edit {
+					edit.ime_suspended = true;
+				}
+			}
+			None => {}
+		}
 		let Some(msg) = self.inspector_ui.apply(msg, self.now, selected) else {
 			return;
 		};
+		// 本文・名前の連続した入力は 1 つの取り消しステップにまとめる
+		let coalesce = match &msg {
+			InspectorMessage::Text(nade_inspector_panel::TextEdit::SetText(_)) => Some(CoalesceKind::Typing),
+			InspectorMessage::Rename(_) => Some(CoalesceKind::Rename),
+			_ => None,
+		};
+		if let (Some(kind), Some(ObjectId::Instance { composition, instance })) =
+			(coalesce, self.project_pane.selected_id)
+		{
+			self.pending_coalesce = Some(CoalesceKey {
+				composition,
+				instance,
+				kind,
+			});
+		}
 
 		match msg {
 			InspectorMessage::SetChannel { .. }
@@ -2740,6 +2828,14 @@ impl NadeApp {
 			// パネル UI のメッセージは上で状態が処理済み。
 			InspectorMessage::ToggleSection(_) | InspectorMessage::ToggleScaleLink | InspectorMessage::HexEdited(_) => {
 			}
+		}
+	}
+
+	/// The selected layer, if a layer (not a composition) is selected.
+	fn selected_instance(&self) -> Option<InstanceId> {
+		match self.project_pane.selected_id {
+			Some(ObjectId::Instance { instance, .. }) => Some(instance),
+			_ => None,
 		}
 	}
 
@@ -2813,7 +2909,11 @@ impl NadeApp {
 			self.inspector_ui.expand_animator(instance, animator);
 		}
 		if outcome.presets_changed {
-			self.inspector_ui.reload_presets();
+			// 保存・削除が確定してから選択を更新する
+			self.inspector_ui.finish_preset_change(
+				outcome.saved_user_preset.as_deref(),
+				outcome.deleted_user_preset.as_deref(),
+			);
 		}
 		if let Some((icon, text)) = outcome.toast {
 			self.show_toast(icon, text);
@@ -2929,9 +3029,11 @@ impl NadeApp {
 	}
 
 	fn end_inline_text_edit(&mut self) {
-		if let Some(edit) = self.inline_text_edit.take()
-			&& !edit.preedit.is_empty()
-		{
+		let Some(edit) = self.inline_text_edit.take() else {
+			return;
+		};
+		self.history.break_coalescing();
+		if !edit.preedit.is_empty() {
 			// 変換中の文字はプレビューから消す
 			self.request_preview_refresh();
 		}
@@ -2940,12 +3042,16 @@ impl NadeApp {
 	/// Press / drag on the edited text: caret to the hit position (`extend`: keep the anchor).
 	fn place_inline_caret(&mut self, local_pos: [f32; 2], extend: bool) {
 		let time = self.current_model.preview.time;
-		self.with_inline_text(|edit, document| {
+		let placed = self.with_inline_text(|edit, document| {
+			edit.ime_suspended = false;
 			if edit.preedit.is_empty() {
 				let offset = layout_document(document, time).hit_test(local_pos);
 				edit.place_caret(offset, extend);
 			}
 		});
+		if placed.is_some() {
+			self.history.break_coalescing();
+		}
 	}
 
 	/// Area box handle drag while editing: new box size, layer moved by `offset` (parent
@@ -2975,7 +3081,8 @@ impl NadeApp {
 	}
 
 	/// Ends inline editing once its layer is gone (deleted, undone), no longer selected, its
-	/// composition closed or a non-text tool picked; otherwise keeps the caret on the text.
+	/// composition closed, a non-text tool picked, its Source Text keyed, the playhead outside
+	/// the layer or playback started; otherwise keeps the caret on the text.
 	fn sync_inline_text_edit(&mut self) {
 		let Some(edit) = &self.inline_text_edit else {
 			return;
@@ -2988,10 +3095,14 @@ impl NadeApp {
 		let valid = selected
 			&& self.active_composition == Some(edit.composition)
 			&& matches!(self.tool, Tool::Select | Tool::Text);
+		let preview = &self.current_model.preview;
 		let text = valid
-			.then(|| self.inline_text_document())
-			.flatten()
-			.map(|document| document.text.clone());
+			.then(|| {
+				let layer = self.project.composition(&edit.composition)?.get(edit.instance)?;
+				inline_text_editable(layer, preview.time, preview.is_playing)
+					.then(|| layer.content().as_text_document().map(|document| document.text.clone()))?
+			})
+			.flatten();
 		match (text, &mut self.inline_text_edit) {
 			(Some(text), Some(edit)) => edit.clamp_to(&text),
 			_ => self.end_inline_text_edit(),
@@ -3002,17 +3113,33 @@ impl NadeApp {
 	fn handle_key_press(&mut self, input: KeyInput) -> Task<Message> {
 		let time = self.current_model.preview.time;
 		let outcome = self.with_inline_text(|edit, document| {
-			edit.handle_key(document, |document| layout_document(document, time), &input)
+			// 未処理のキーが届いた = 他の入力欄ではなくキャンバスのテキストを打っている
+			edit.ime_suspended = false;
+			let caret = (edit.cursor, edit.anchor);
+			let outcome = edit.handle_key(document, |document| layout_document(document, time), &input);
+			(outcome, caret != (edit.cursor, edit.anchor))
 		});
-		match outcome {
+		let moved = outcome.as_ref().is_some_and(|(_, moved)| *moved);
+		match outcome.map(|(outcome, _)| outcome) {
 			None | Some(KeyOutcome::Shortcut) => match shortcut(&input.key, input.modifiers) {
 				Some(message) => self.update_inner(message),
 				None => Task::none(),
 			},
 			Some(KeyOutcome::Handled { changed }) => {
 				if changed {
+					match coalesce_kind(&input) {
+						Some(kind) => self.coalesce_inline_edit(kind),
+						None => self.history.break_coalescing(),
+					}
 					self.request_preview_refresh();
+				} else if moved {
+					// キャレットを動かしたら、次の入力は別の取り消しステップ
+					self.history.break_coalescing();
 				}
+				Task::none()
+			}
+			Some(KeyOutcome::Finish) => {
+				self.end_inline_text_edit();
 				Task::none()
 			}
 			Some(KeyOutcome::Copy { text, cut }) => {
@@ -3027,13 +3154,33 @@ impl NadeApp {
 
 	/// IME composition / commit for the edited text.
 	fn handle_input_method(&mut self, event: &iced::advanced::input_method::Event) {
-		let refresh = self.with_inline_text(|edit, document| {
+		let outcome = self.with_inline_text(|edit, document| {
+			// IME を使った入力は、キャンバスでの編集に戻ったということ
+			edit.ime_suspended = false;
 			let composing = edit.preedit.clone();
 			let changed = edit.handle_input_method(document, event);
-			changed || edit.preedit != composing
+			(changed, changed || edit.preedit != composing)
 		});
-		if refresh == Some(true) {
+		let Some((changed, refresh)) = outcome else {
+			return;
+		};
+		if changed {
+			self.coalesce_inline_edit(CoalesceKind::Typing);
+		}
+		if refresh {
 			self.request_preview_refresh();
+		}
+	}
+
+	/// Merges this update's inline text change into the previous undo step while typing /
+	/// kerning continues (see [`History::checkpoint_coalesced`]).
+	fn coalesce_inline_edit(&mut self, kind: CoalesceKind) {
+		if let Some(edit) = &self.inline_text_edit {
+			self.pending_coalesce = Some(CoalesceKey {
+				composition: edit.composition,
+				instance: edit.instance,
+				kind,
+			});
 		}
 	}
 
@@ -3944,7 +4091,7 @@ mod tests {
 	}
 
 	/// Uncaptured keys reach `update` as raw input (it decides between inline text editing and
-	/// shortcuts); keys a widget captured never do. IME events always come through.
+	/// shortcuts); keys a widget captured never do. IME events follow the same rule.
 	#[test]
 	fn key_presses_are_routed_through_update() {
 		let window = iced::window::Id::unique();
@@ -3971,6 +4118,106 @@ mod tests {
 			),
 			Some(Message::InputMethod(_))
 		));
+	}
+
+	/// IME events a focused widget (an Inspector text field) captured never reach the canvas
+	/// text, so a commit is never inserted twice.
+	#[test]
+	fn captured_input_method_events_are_ignored() {
+		use iced::advanced::input_method::Event as Ime;
+		let window = iced::window::Id::unique();
+		for event in [
+			Ime::Opened,
+			Ime::Preedit("か".into(), Some(0..3)),
+			Ime::Commit("あ".into()),
+			Ime::Closed,
+		] {
+			assert!(
+				on_window_event(
+					iced::Event::InputMethod(event.clone()),
+					iced::event::Status::Captured,
+					window
+				)
+				.is_none(),
+				"{event:?}"
+			);
+			assert!(matches!(
+				on_window_event(iced::Event::InputMethod(event), iced::event::Status::Ignored, window),
+				Some(Message::InputMethod(_))
+			));
+		}
+	}
+
+	/// Inline editing ends once the Source Text is keyed, the playhead leaves the layer or
+	/// playback starts.
+	#[test]
+	fn inline_text_editing_needs_a_static_visible_paused_layer() {
+		use super::inline_text_editable;
+		use nade_core::{InstanceId, NodeId};
+		use nade_domain::InstanceContent;
+
+		let mut layer = Instance::new(InstanceId::new(0), NodeId::new(0), "Title", 1.0, 4.0);
+		layer.set_content(InstanceContent::text("Hi"));
+		assert!(inline_text_editable(&layer, 1.0, false));
+		assert!(inline_text_editable(&layer, 4.9, false));
+
+		// Playback.
+		assert!(!inline_text_editable(&layer, 2.0, true));
+		// Outside the layer's time span.
+		assert!(!inline_text_editable(&layer, 0.5, false));
+		assert!(!inline_text_editable(&layer, 5.0, false));
+		// Keyed Source Text.
+		layer
+			.content_mut()
+			.text_document_mut()
+			.expect("text layer")
+			.source_text
+			.add_key(2.0, "Bye", Vec::new());
+		assert!(!inline_text_editable(&layer, 2.0, false));
+		// Not a text layer.
+		let solid = Instance::new(InstanceId::new(1), NodeId::new(0), "Solid", 0.0, 4.0);
+		assert!(!inline_text_editable(&solid, 1.0, false));
+	}
+
+	/// Typing into Inspector fields stops the canvas from asking for the IME: fields that
+	/// replace the canvas session end it, fields that act on its selection only pause the IME.
+	#[test]
+	fn inspector_text_fields_release_the_canvas_ime() {
+		use super::{InspectorTextFocus, inspector_text_focus};
+		use nade_inspector_panel::{InspectorMessage, TextEdit};
+
+		let ends = Some(InspectorTextFocus::EndsInlineEdit);
+		let suspends = Some(InspectorTextFocus::SuspendsIme);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::Text(TextEdit::EditorAction(
+				iced::widget::text_editor::Action::SelectAll
+			))),
+			ends
+		);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::Text(TextEdit::SetPresetNameDraft("A".into()))),
+			ends
+		);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::Text(TextEdit::EditorAction(
+				iced::widget::text_editor::Action::Scroll { lines: 1 }
+			))),
+			None,
+			"scrolling over the editor does not focus it"
+		);
+		assert_eq!(inspector_text_focus(&InspectorMessage::Rename("A".into())), ends);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::Text(TextEdit::SetFontSearch("rub".into()))),
+			suspends
+		);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::HexEdited("ff".into())),
+			suspends
+		);
+		assert_eq!(
+			inspector_text_focus(&InspectorMessage::Text(TextEdit::SetFontSize(12.0))),
+			None
+		);
 	}
 
 	fn press(key: &str, modifiers: Modifiers) -> Option<Message> {

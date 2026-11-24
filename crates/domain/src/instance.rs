@@ -240,15 +240,42 @@ enum InstanceContentWire {
 
 /// Text payload of a `.nade` file.
 ///
-/// `Legacy` is tried first and denies unknown fields, so it only matches the exact flat object
-/// written before format 3 (`TextDocument` has no `font_path` / `spacing`, and its own fields
-/// such as `default_style` or `paragraph` make the legacy match fail). Anything else is a
-/// `TextDocument`.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
+/// The JSON object is inspected before choosing a shape: an object carrying the legacy-only keys
+/// (`font_path` / `spacing`) and none of the format 3 keys (`default_style` / `paragraph`) is
+/// decoded strictly as [`LegacyText`], so a malformed legacy object is an explicit error rather
+/// than a silently defaulted document. Anything else is decoded as a [`TextDocument`], keeping its
+/// field-level error messages.
 enum TextWire {
 	Legacy(LegacyText),
 	Modern(Box<TextDocument>),
+}
+
+impl TextWire {
+	const LEGACY_KEYS: [&'static str; 2] = ["font_path", "spacing"];
+	const MODERN_KEYS: [&'static str; 2] = ["default_style", "paragraph"];
+
+	fn is_legacy(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+		Self::LEGACY_KEYS.iter().any(|key| object.contains_key(*key))
+			&& !Self::MODERN_KEYS.iter().any(|key| object.contains_key(*key))
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for TextWire {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		use serde::de::Error;
+
+		let value = serde_json::Value::deserialize(deserializer)?;
+		let legacy = value.as_object().is_some_and(Self::is_legacy);
+		if legacy {
+			serde_json::from_value(value)
+				.map(Self::Legacy)
+				.map_err(|error| D::Error::custom(format_args!("invalid legacy text layer: {error}")))
+		} else {
+			serde_json::from_value(value)
+				.map(Self::Modern)
+				.map_err(|error| D::Error::custom(format_args!("invalid text document: {error}")))
+		}
+	}
 }
 
 /// Text layer fields before format 3.
@@ -893,6 +920,36 @@ mod tests {
 		assert_eq!(serde_json::from_str::<InstanceContent>(&json).unwrap(), solid);
 		let empty: InstanceContent = serde_json::from_str(r#""Empty""#).unwrap();
 		assert_eq!(empty, InstanceContent::Empty);
+	}
+
+	#[test]
+	fn malformed_legacy_text_is_an_error() {
+		let json = r#"{"Text":{"text":"Old","font_path":"a.ttf","font_size":40.0,"spacing":2.0,"fill_color":[1.0,1.0,1.0,1.0],"bogus":1}}"#;
+		let error = serde_json::from_str::<InstanceContent>(json).unwrap_err().to_string();
+		assert!(error.contains("legacy") && error.contains("bogus"), "{error}");
+
+		let missing = r#"{"Text":{"text":"Old","font_path":"a.ttf","spacing":2.0}}"#;
+		let error = serde_json::from_str::<InstanceContent>(missing)
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("legacy") && error.contains("font_size"), "{error}");
+	}
+
+	#[test]
+	fn corrupt_modern_text_reports_the_field_error() {
+		let json = r#"{"Text":{"text":"Hi","default_style":{"font_size":"big"}}}"#;
+		let error = serde_json::from_str::<InstanceContent>(json).unwrap_err().to_string();
+		assert!(error.contains("invalid text document"), "{error}");
+		assert!(error.contains("invalid type"), "{error}");
+		assert!(!error.contains("did not match any variant"), "{error}");
+	}
+
+	#[test]
+	fn legacy_keys_next_to_modern_keys_decode_as_a_document() {
+		// `spacing` alone is not enough to treat a format 3 document as legacy.
+		let json = r#"{"Text":{"text":"Hi","paragraph":{},"spacing":3.0}}"#;
+		let content: InstanceContent = serde_json::from_str(json).unwrap();
+		assert_eq!(content.as_text_document().unwrap().text, "Hi");
 	}
 
 	#[test]

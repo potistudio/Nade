@@ -321,7 +321,7 @@ mod tests {
 	#[test]
 	fn file_menu_imports_resolve() {
 		let entries = |kind: MenuKind| match kind {
-			MenuKind::File => crate::shell::menu::import_entries(Message::Shell),
+			MenuKind::File => crate::shell::menu::import_entries(true, Message::Shell),
 			_ => Vec::new(),
 		};
 		assert!(matches!(
@@ -337,5 +337,17 @@ mod tests {
 			Some(Message::Shell(ShellMessage::ImportSubtitlesAsClips))
 		));
 		assert!(action("0:3", entries).is_none());
+
+		// Without a composition the subtitle items resolve to nothing.
+		let closed = |kind: MenuKind| match kind {
+			MenuKind::File => crate::shell::menu::import_entries(false, Message::Shell),
+			_ => Vec::new(),
+		};
+		assert!(matches!(
+			action("0:0", closed),
+			Some(Message::Shell(ShellMessage::ImportMedia))
+		));
+		assert!(action("0:1", closed).is_none());
+		assert!(action("0:2", closed).is_none());
 	}
 }

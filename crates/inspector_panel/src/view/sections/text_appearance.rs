@@ -22,8 +22,10 @@ use crate::state::InspectorUi;
 use crate::view::ROW_HEIGHT;
 use crate::view::labelled;
 use crate::view::sections::effect_block::small_button;
-use crate::view::sections::fill::{SWATCH_WIDTH, alpha_field, color_rows, color_swatch, color_wells, wells_row};
-use crate::view::sections::text::{fill_segment, property_key_cluster, segment, toggle_button};
+use crate::view::sections::fill::{
+	SWATCH_WIDTH, alpha_field, color_rows, color_swatch, color_wells, keyed_alpha_field, wells_row,
+};
+use crate::view::sections::text::{fill_segment, group_key_state, property_key_cluster, segment, toggle_button};
 use crate::{FillKind, InspectorMessage, TextEdit, TextPropertyKeyGroup};
 
 /// Width of a gradient stop offset field.
@@ -69,7 +71,7 @@ pub(crate) fn appearance_groups<'a>(
 			.strokes
 			.iter()
 			.enumerate()
-			.map(|(index, stroke)| stroke_card(stroke, index, appearance.strokes.len())),
+			.map(|(index, stroke)| stroke_card(document, stroke, index, appearance.strokes.len(), time, keyed)),
 	);
 
 	vec![
@@ -343,10 +345,20 @@ fn stroke_header<'a>() -> Element<'a, InspectorMessage> {
 	labelled("Strokes", add)
 }
 
-fn stroke_card<'a>(stroke: &'a TextStroke, index: usize, count: usize) -> Element<'a, InspectorMessage> {
+/// One stroke of the stack: header (switch, name, order, remove), the keyframeable width and
+/// color rows (evaluated at `time`; key clusters when `keyed`), the color wells on their own
+/// aligned row, and the shape / offset rows.
+fn stroke_card<'a>(
+	document: &TextDocument,
+	stroke: &'a TextStroke,
+	index: usize,
+	count: usize,
+	time: f32,
+	keyed: bool,
+) -> Element<'a, InspectorMessage> {
 	let id = stroke.id;
 	let enabled = stroke.enabled;
-	let color = stroke.color;
+	let (width_value, color) = stroke_values(document, stroke, time);
 
 	let switch = widgets::tip(
 		button(button_body_center(icon(
@@ -369,20 +381,20 @@ fn stroke_card<'a>(stroke: &'a TextStroke, index: usize, count: usize) -> Elemen
 		TEXT_MUTED_COLOR
 	});
 
-	let width = number_field(stroke.width, move |value| {
+	let width = number_field(width_value, move |value| {
 		msg(TextEdit::SetStrokeWidth { id, width: value })
 	})
 	.default_value(TextStroke::default().width)
 	.suffix(" px")
 	.step(0.25)
 	.precision(1)
-	.width(STROKE_WIDTH_FIELD_WIDTH);
+	.width(STROKE_WIDTH_FIELD_WIDTH)
+	.key_state(group_key_state(document, TextPropertyKeyGroup::StrokeWidth(id), time));
 
 	let header = row![
 		switch,
 		label,
 		Space::new().width(Length::Fill),
-		width,
 		move_button(id, true, index > 0),
 		move_button(id, false, index + 1 < count),
 		small_button(
@@ -394,19 +406,44 @@ fn stroke_card<'a>(stroke: &'a TextStroke, index: usize, count: usize) -> Elemen
 	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 
-	let color_row = row![
-		color_swatch(color),
-		alpha_field(color[3], move |value| msg(TextEdit::SetStrokeColor {
-			id,
-			color: [color[0], color[1], color[2], value],
-		})),
-		color_wells(color, move |rgb| msg(TextEdit::SetStrokeColor {
+	let width_row = key_row(
+		document,
+		TextPropertyKeyGroup::StrokeWidth(id),
+		time,
+		keyed,
+		"Width",
+		row![width, Space::new().width(Length::Fill)]
+			.align_y(Alignment::Center)
+			.into(),
+	);
+	let color_row = key_row(
+		document,
+		TextPropertyKeyGroup::StrokeColor(id),
+		time,
+		keyed,
+		"Color",
+		row![
+			color_swatch(color),
+			keyed_alpha_field(
+				color[3],
+				group_key_state(document, TextPropertyKeyGroup::StrokeColor(id), time),
+				move |value| msg(TextEdit::SetStrokeColor {
+					id,
+					color: [color[0], color[1], color[2], value],
+				}),
+			),
+			Space::new().width(Length::Fill),
+		]
+		.spacing(SPACE_2)
+		.align_y(Alignment::Center)
+		.into(),
+	);
+	let wells = wells_row(color, move |rgb| {
+		msg(TextEdit::SetStrokeColor {
 			id,
 			color: [rgb[0], rgb[1], rgb[2], color[3]],
-		})),
-	]
-	.spacing(SPACE_2)
-	.align_y(Alignment::Center);
+		})
+	});
 
 	let position = row![
 		segment(
@@ -483,7 +520,9 @@ fn stroke_card<'a>(stroke: &'a TextStroke, index: usize, count: usize) -> Elemen
 	}
 
 	let mut content = column![header].spacing(SPACE_1 + 1.0);
+	content = content.push(width_row);
 	content = content.push(color_row);
+	content = content.push(wells);
 	content = content.push(shape_row);
 	content = content.push(detail);
 	container(content)
@@ -491,6 +530,36 @@ fn stroke_card<'a>(stroke: &'a TextStroke, index: usize, count: usize) -> Elemen
 		.width(Length::Fill)
 		.style(widgets::well)
 		.into()
+}
+
+/// Width and RGBA of `stroke` at `time` (keys over the static values).
+fn stroke_values(document: &TextDocument, stroke: &TextStroke, time: f32) -> (f32, [f32; 4]) {
+	let width = document
+		.property_at(TextPropertyChannel::StrokeWidth(stroke.id), time)
+		.unwrap_or(stroke.width);
+	let mut color = stroke.color;
+	for (component, channel) in TextPropertyChannel::stroke_color(stroke.id).into_iter().enumerate() {
+		if let Some(value) = document.property_at(channel, time) {
+			color[component] = value;
+		}
+	}
+	(width, color)
+}
+
+/// A labelled row with `group`'s key cluster in front when `keyed` (an empty gap otherwise).
+fn key_row<'a>(
+	document: &TextDocument,
+	group: TextPropertyKeyGroup,
+	time: f32,
+	keyed: bool,
+	label: &'a str,
+	content: Element<'a, InspectorMessage>,
+) -> Element<'a, InspectorMessage> {
+	if keyed {
+		crate::view::keyed(property_key_cluster(document, group, time), label, content)
+	} else {
+		labelled(label, content)
+	}
 }
 
 /// Reorder arrow of a stroke card.
