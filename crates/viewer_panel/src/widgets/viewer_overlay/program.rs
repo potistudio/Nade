@@ -47,11 +47,27 @@ impl Program<PreviewMessage> for ViewerOverlay {
 				(hit != self.selected).then(|| canvas::Action::publish(PreviewMessage::SelectLayer(hit)))
 			}
 			Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-				let message = self.drag_to(state, &viewport, local?)?;
-				Some(canvas::Action::publish(message).and_capture())
+				let message = self.drag_to(state, &viewport, local?);
+				if let Some(message) = message {
+					return Some(canvas::Action::publish(message).and_capture());
+				}
+				// ラバーバンドのようにメッセージを出さないドラッグは再描画だけ要求する
+				state
+					.drag
+					.as_ref()
+					.map(|_| canvas::Action::request_redraw().and_capture())
 			}
 			Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left | mouse::Button::Middle)) => {
-				state.drag.take().map(|_| canvas::Action::capture())
+				let drag = state.drag.take()?;
+				let action = match drag {
+					Drag::CreateTextArea { start, current } => {
+						// リリース位置の方が最後の CursorMoved より新しい
+						let current = local.map_or(current, |point| viewport.screen_to_comp(point));
+						canvas::Action::publish(Self::create_text_message(start, current))
+					}
+					_ => canvas::Action::request_redraw(),
+				};
+				Some(action.and_capture())
 			}
 			Event::Mouse(mouse::Event::WheelScrolled { delta }) if inside => {
 				let point = local?;
@@ -105,6 +121,8 @@ impl Program<PreviewMessage> for ViewerOverlay {
 			self.draw_gizmo(&mut frame, &viewport, layer);
 		}
 
+		self.draw_text_drag(&mut frame, state, &viewport);
+
 		vec![frame.into_geometry()]
 	}
 
@@ -115,6 +133,7 @@ impl Program<PreviewMessage> for ViewerOverlay {
 			Some(Drag::Rotate { .. }) => return mouse::Interaction::Grabbing,
 			Some(Drag::Scale { handle, .. }) => return Self::handle_cursor(handle),
 			Some(Drag::Anchor { .. }) => return mouse::Interaction::Crosshair,
+			Some(Drag::CreateTextArea { .. }) => return mouse::Interaction::Crosshair,
 			None => {}
 		}
 		let Some(point) = cursor.position_in(bounds) else {

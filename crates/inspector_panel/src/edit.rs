@@ -6,7 +6,8 @@ use crate::message::{EffectEdit, InspectorMessage, PropertyGroup, TextEdit};
 use nade_constants::icons::Icon;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
-	FontCatalog, FontTag, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, TextDocument, VariableAxisInfo,
+	BoxMode, FontCatalog, FontTag, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextDocument,
+	VariableAxisInfo,
 };
 
 /// Smallest default font size (px).
@@ -15,6 +16,19 @@ const MIN_FONT_SIZE: f32 = 1.0;
 const MIN_AUTO_LINE_HEIGHT: f32 = 0.1;
 /// Smallest fixed line height (px).
 const MIN_FIXED_LINE_HEIGHT: f32 = 1.0;
+/// Smallest area box side (px).
+const MIN_AREA_SIZE: f32 = 1.0;
+/// Largest area box side (px).
+const MAX_AREA_SIZE: f32 = 100_000.0;
+/// Limits of the glyph scale factors (1.0 = 100 %).
+const MIN_GLYPH_SCALE: f32 = 0.1;
+const MAX_GLYPH_SCALE: f32 = 10.0;
+/// Largest synthetic emboldening (px).
+const MAX_FAUX_BOLD: f32 = 20.0;
+/// Largest synthetic slant (degrees, either way).
+const MAX_FAUX_ITALIC: f32 = 45.0;
+/// Longest run of ASCII digits set tate-chu-yoko automatically.
+const MAX_AUTO_TCY_DIGITS: u8 = 4;
 
 /// Shell context for applying an inspector edit to a layer.
 #[derive(Debug, Clone)]
@@ -248,6 +262,86 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 		}
 		TextEdit::SetWritingMode(mode) => document.paragraph.writing_mode = mode,
 		TextEdit::SetTextAlign(align) => document.paragraph.alignment = align,
+		TextEdit::SetBoxMode(mode) => {
+			document.paragraph.box_mode = match mode {
+				BoxMode::Point => BoxMode::Point,
+				BoxMode::Area {
+					width,
+					height,
+					overflow,
+				} => {
+					let [width, height] = clamp_area_size(width, height);
+					BoxMode::Area {
+						width,
+						height,
+						overflow,
+					}
+				}
+			};
+		}
+		TextEdit::SetAreaSize { width, height } => {
+			if !width.is_finite() || !height.is_finite() {
+				return;
+			}
+			let [width, height] = clamp_area_size(width, height);
+			// ポイントテキストからの切り替えでは既存の設定を引き継ぐ
+			let overflow = match document.paragraph.box_mode {
+				BoxMode::Area { overflow, .. } => overflow,
+				BoxMode::Point => OverflowMode::Visible,
+			};
+			document.paragraph.box_mode = BoxMode::Area {
+				width,
+				height,
+				overflow,
+			};
+		}
+		TextEdit::SetOverflowMode(overflow) => {
+			if let BoxMode::Area { width, height, .. } = document.paragraph.box_mode {
+				document.paragraph.box_mode = BoxMode::Area {
+					width,
+					height,
+					overflow,
+				};
+			}
+		}
+		TextEdit::SetBlockAlign(align) => document.paragraph.block_alignment = align,
+		TextEdit::SetLineBreakMode(mode) => document.paragraph.line_break = mode,
+		TextEdit::SetParagraphSpacing(spacing) => {
+			if spacing.is_finite() {
+				document.paragraph.paragraph_spacing = spacing;
+			}
+		}
+		TextEdit::SetHorizontalScale(scale) => {
+			if scale.is_finite() {
+				style.horizontal_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
+			}
+		}
+		TextEdit::SetVerticalScale(scale) => {
+			if scale.is_finite() {
+				style.vertical_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
+			}
+		}
+		TextEdit::SetBaselineShift(shift) => {
+			if shift.is_finite() {
+				style.baseline_shift = shift;
+			}
+		}
+		TextEdit::SetFauxBold(px) => {
+			if px.is_finite() {
+				style.faux_bold = px.clamp(0.0, MAX_FAUX_BOLD);
+			}
+		}
+		TextEdit::SetFauxItalic(degrees) => {
+			if degrees.is_finite() {
+				style.faux_italic = degrees.clamp(-MAX_FAUX_ITALIC, MAX_FAUX_ITALIC);
+			}
+		}
+		TextEdit::SetTextTransform(transform) => style.text_transform = transform,
+		TextEdit::SetTextOrientation(orientation) => style.text_orientation = orientation,
+		TextEdit::SetAutoTateChuYokoDigits(digits) => {
+			document.paragraph.auto_tate_chu_yoko_digits = digits.min(MAX_AUTO_TCY_DIGITS);
+		}
+		TextEdit::ToggleTateChuYoko => style.tate_chu_yoko = !style.tate_chu_yoko,
 		TextEdit::ToggleFeature(kind) => kind.toggle(&mut style.features),
 		TextEdit::SetVariationAxis { tag, value } => {
 			if !value.is_finite() {
@@ -272,6 +366,18 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 
 fn clamp_to_axis(value: f32, axis: &VariableAxisInfo) -> f32 {
 	value.clamp(axis.min_value, axis.max_value)
+}
+
+/// Area box sides clamped into the usable range.
+fn clamp_area_size(width: f32, height: f32) -> [f32; 2] {
+	let clean = |value: f32| {
+		if value.is_finite() {
+			value.clamp(MIN_AREA_SIZE, MAX_AREA_SIZE)
+		} else {
+			MIN_AREA_SIZE
+		}
+	};
+	[clean(width), clean(height)]
 }
 
 /// Applies an effect edit (enable / reset / value / keys / ordering).
@@ -348,7 +454,9 @@ mod tests {
 	use super::*;
 	use crate::OpenTypeFeatureKind;
 	use nade_core::{InstanceId, NodeId};
-	use nade_typography::{TextAlign, WritingMode};
+	use nade_typography::{
+		BlockAlign, BoxMode, LineBreakMode, OverflowMode, TextAlign, TextOrientation, TextTransform, WritingMode,
+	};
 
 	fn layer() -> Instance {
 		Instance::new(InstanceId::new(0), NodeId::new(0), "Layer", 0.0, 5.0)
@@ -655,5 +763,192 @@ mod tests {
 		assert_eq!(parse_hex_color("0f0"), Some([0.0, 1.0, 0.0]));
 		assert_eq!(parse_hex_color("#12345"), None);
 		assert_eq!(parse_hex_color("#GG0000"), None);
+	}
+
+	/// Box mode switches between point and area text; area sides are clamped.
+	#[test]
+	fn box_mode_and_area_size() {
+		let mut obj = text_layer();
+		assert_eq!(document(&obj).paragraph.box_mode, BoxMode::Point);
+
+		edit(
+			&mut obj,
+			TextEdit::SetAreaSize {
+				width: 320.0,
+				height: 180.0,
+			},
+		);
+		assert_eq!(
+			document(&obj).paragraph.box_mode,
+			BoxMode::Area {
+				width: 320.0,
+				height: 180.0,
+				overflow: OverflowMode::Visible,
+			}
+		);
+
+		// Negative and huge sides are clamped, non-finite input is ignored.
+		edit(
+			&mut obj,
+			TextEdit::SetAreaSize {
+				width: -5.0,
+				height: 1e9,
+			},
+		);
+		assert_eq!(
+			document(&obj).paragraph.box_mode,
+			BoxMode::Area {
+				width: 1.0,
+				height: 100_000.0,
+				overflow: OverflowMode::Visible,
+			}
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetAreaSize {
+				width: f32::NAN,
+				height: 100.0,
+			},
+		);
+		assert_eq!(
+			document(&obj).paragraph.box_mode,
+			BoxMode::Area {
+				width: 1.0,
+				height: 100_000.0,
+				overflow: OverflowMode::Visible,
+			}
+		);
+
+		edit(
+			&mut obj,
+			TextEdit::SetBoxMode(BoxMode::Area {
+				width: 0.0,
+				height: 240.0,
+				overflow: OverflowMode::Clip,
+			}),
+		);
+		assert_eq!(
+			document(&obj).paragraph.box_mode,
+			BoxMode::Area {
+				width: 1.0,
+				height: 240.0,
+				overflow: OverflowMode::Clip,
+			}
+		);
+
+		edit(&mut obj, TextEdit::SetBoxMode(BoxMode::Point));
+		assert_eq!(document(&obj).paragraph.box_mode, BoxMode::Point);
+	}
+
+	/// Overflow only means something for an area box.
+	#[test]
+	fn overflow_applies_to_area_boxes() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetOverflowMode(OverflowMode::ShrinkToFit));
+		assert_eq!(document(&obj).paragraph.box_mode, BoxMode::Point);
+
+		edit(
+			&mut obj,
+			TextEdit::SetAreaSize {
+				width: 200.0,
+				height: 100.0,
+			},
+		);
+		edit(&mut obj, TextEdit::SetOverflowMode(OverflowMode::Clip));
+		assert_eq!(
+			document(&obj).paragraph.box_mode,
+			BoxMode::Area {
+				width: 200.0,
+				height: 100.0,
+				overflow: OverflowMode::Clip,
+			}
+		);
+	}
+
+	/// Anchor, wrap mode and paragraph gap land on the paragraph settings.
+	#[test]
+	fn paragraph_layout_edits_apply() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetBlockAlign(BlockAlign::FirstBaseline));
+		edit(&mut obj, TextEdit::SetLineBreakMode(LineBreakMode::Anywhere));
+		edit(&mut obj, TextEdit::SetParagraphSpacing(12.5));
+		edit(&mut obj, TextEdit::SetParagraphSpacing(f32::INFINITY));
+
+		let paragraph = &document(&obj).paragraph;
+		assert_eq!(paragraph.block_alignment, BlockAlign::FirstBaseline);
+		assert_eq!(paragraph.line_break, LineBreakMode::Anywhere);
+		assert_eq!(paragraph.paragraph_spacing, 12.5);
+	}
+
+	/// Glyph scales clamp to 10…1000 % and the baseline shift is kept in px.
+	#[test]
+	fn glyph_scales_and_baseline_shift() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetHorizontalScale(2.5));
+		edit(&mut obj, TextEdit::SetVerticalScale(100.0));
+		assert_eq!(document(&obj).default_style.horizontal_scale, 2.5);
+		assert_eq!(document(&obj).default_style.vertical_scale, 10.0);
+
+		edit(&mut obj, TextEdit::SetHorizontalScale(0.0));
+		edit(&mut obj, TextEdit::SetVerticalScale(f32::NAN));
+		assert_eq!(document(&obj).default_style.horizontal_scale, 0.1);
+		assert_eq!(document(&obj).default_style.vertical_scale, 10.0);
+
+		edit(&mut obj, TextEdit::SetBaselineShift(-8.0));
+		edit(&mut obj, TextEdit::SetBaselineShift(f32::NAN));
+		assert_eq!(document(&obj).default_style.baseline_shift, -8.0);
+	}
+
+	/// Synthetic bold / slant clamp to their usable ranges.
+	#[test]
+	fn faux_styles_are_clamped() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetFauxBold(50.0));
+		edit(&mut obj, TextEdit::SetFauxItalic(-90.0));
+		assert_eq!(document(&obj).default_style.faux_bold, 20.0);
+		assert_eq!(document(&obj).default_style.faux_italic, -45.0);
+
+		edit(&mut obj, TextEdit::SetFauxBold(-1.0));
+		edit(&mut obj, TextEdit::SetFauxItalic(90.0));
+		assert_eq!(document(&obj).default_style.faux_bold, 0.0);
+		assert_eq!(document(&obj).default_style.faux_italic, 45.0);
+	}
+
+	/// Case conversion lands on the default style.
+	#[test]
+	fn text_transform_applies() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetTextTransform(TextTransform::SmallCaps));
+		assert_eq!(document(&obj).default_style.text_transform, TextTransform::SmallCaps);
+
+		edit(&mut obj, TextEdit::SetTextTransform(TextTransform::Uppercase));
+		assert_eq!(document(&obj).default_style.text_transform, TextTransform::Uppercase);
+	}
+
+	/// Vertical typography: glyph orientation, automatic TCY runs and the manual TCY switch.
+	#[test]
+	fn vertical_typography_edits() {
+		let mut obj = text_layer();
+
+		edit(&mut obj, TextEdit::SetTextOrientation(TextOrientation::Upright));
+		edit(&mut obj, TextEdit::SetAutoTateChuYokoDigits(9));
+		edit(&mut obj, TextEdit::ToggleTateChuYoko);
+
+		assert_eq!(document(&obj).default_style.text_orientation, TextOrientation::Upright);
+		assert_eq!(document(&obj).paragraph.auto_tate_chu_yoko_digits, 4);
+		assert!(document(&obj).default_style.tate_chu_yoko);
+
+		edit(&mut obj, TextEdit::SetTextOrientation(TextOrientation::Sideways));
+		edit(&mut obj, TextEdit::SetAutoTateChuYokoDigits(2));
+		edit(&mut obj, TextEdit::ToggleTateChuYoko);
+
+		assert_eq!(document(&obj).default_style.text_orientation, TextOrientation::Sideways);
+		assert_eq!(document(&obj).paragraph.auto_tate_chu_yoko_digits, 2);
+		assert!(!document(&obj).default_style.tate_chu_yoko);
 	}
 }

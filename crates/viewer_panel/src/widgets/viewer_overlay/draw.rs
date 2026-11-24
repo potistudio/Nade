@@ -2,11 +2,17 @@
 
 use crate::tool::Tool;
 use crate::widgets::viewer_overlay::layer_box::LayerBox;
-use crate::widgets::viewer_overlay::{HANDLE_SIZE, HANDLES, ViewerOverlay};
+use crate::widgets::viewer_overlay::{Drag, HANDLE_SIZE, HANDLES, OverlayState, ViewerOverlay};
 use crate::widgets::viewport::Viewport;
 use iced::widget::canvas::{Frame, LineDash, Path, Stroke};
 use iced::{Color, Point, Rectangle, Size};
 use nade_constants::style::{ACCENT_BRIGHT_COLOR, ACCENT_COLOR};
+
+/// Dash pattern of the area text box guide.
+const AREA_BOX_DASH: LineDash<'static> = LineDash {
+	segments: &[4.0, 3.0],
+	offset: 0,
+};
 
 impl ViewerOverlay {
 	pub(super) fn draw_guides(&self, frame: &mut Frame, rect: Rectangle) {
@@ -94,6 +100,16 @@ impl ViewerOverlay {
 
 	pub(super) fn draw_gizmo(&self, frame: &mut Frame, viewport: &Viewport, layer: &LayerBox) {
 		if let Some(outline) = Self::layer_outline(viewport, layer) {
+			if layer.is_area_text {
+				// エリアテキストは破線のボックスでポイントテキストと区別する
+				frame.stroke(
+					&outline,
+					Stroke {
+						line_dash: AREA_BOX_DASH,
+						..Stroke::default().with_color(ACCENT_BRIGHT_COLOR).with_width(1.0)
+					},
+				);
+			}
 			frame.stroke(&outline, Stroke::default().with_color(ACCENT_COLOR).with_width(1.25));
 			for handle in HANDLES {
 				let point = viewport.comp_to_screen(layer.matrix.apply(layer.handle_local(handle)));
@@ -154,5 +170,36 @@ impl ViewerOverlay {
 				},
 			);
 		}
+	}
+
+	/// Live rubber band of a text-tool drag (the box an area text would get).
+	pub(super) fn draw_text_drag(&self, frame: &mut Frame, state: &OverlayState, viewport: &Viewport) {
+		let Some(Drag::CreateTextArea { start, current }) = state.drag else {
+			return;
+		};
+		let min = [start[0].min(current[0]), start[1].min(current[1])];
+		let max = [start[0].max(current[0]), start[1].max(current[1])];
+		let from = viewport.comp_to_screen(min);
+		let to = viewport.comp_to_screen(max);
+		let size = Size::new(to.x - from.x, to.y - from.y);
+		// 押しただけの状態では何も描かない
+		if size.width < 0.5 && size.height < 0.5 {
+			return;
+		}
+		let rect = Rectangle::new(from, Size::new(size.width.max(1.0), size.height.max(1.0)));
+		frame.fill(
+			&Path::rectangle(rect.position(), rect.size()),
+			Color {
+				a: 0.10,
+				..ACCENT_BRIGHT_COLOR
+			},
+		);
+		frame.stroke(
+			&Path::rectangle(rect.position(), rect.size()),
+			Stroke {
+				line_dash: AREA_BOX_DASH,
+				..Stroke::default().with_color(ACCENT_BRIGHT_COLOR).with_width(1.0)
+			},
+		);
 	}
 }

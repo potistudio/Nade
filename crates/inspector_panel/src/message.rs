@@ -3,7 +3,10 @@
 use iced::widget::text_editor;
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, TransformProperty};
-use nade_typography::{FontTag, LineHeightMode, OpenTypeFeatures, TextAlign, WritingMode};
+use nade_typography::{
+	BlockAlign, BoxMode, FontTag, LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, TextAlign,
+	TextOrientation, TextTransform, WritingMode,
+};
 
 /// A row in the Transform section. Vector rows edit several channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +183,36 @@ pub enum TextEdit {
 	SetLineHeightMode(LineHeightMode),
 	SetWritingMode(WritingMode),
 	SetTextAlign(TextAlign),
+	/// Point text or an area box (sizes in px).
+	SetBoxMode(BoxMode),
+	/// Area box size in px.
+	SetAreaSize {
+		width: f32,
+		height: f32,
+	},
+	SetOverflowMode(OverflowMode),
+	/// Block (across lines) alignment inside the box / around the anchor.
+	SetBlockAlign(BlockAlign),
+	SetLineBreakMode(LineBreakMode),
+	/// Extra spacing between paragraphs in px.
+	SetParagraphSpacing(f32),
+	/// Horizontal glyph scale (1.0 = 100 %).
+	SetHorizontalScale(f32),
+	/// Vertical glyph scale (1.0 = 100 %).
+	SetVerticalScale(f32),
+	/// Baseline shift in px (positive moves glyphs up).
+	SetBaselineShift(f32),
+	/// Synthetic emboldening in px.
+	SetFauxBold(f32),
+	/// Synthetic slant in degrees.
+	SetFauxItalic(f32),
+	SetTextTransform(TextTransform),
+	/// Glyph orientation in vertical text.
+	SetTextOrientation(TextOrientation),
+	/// Longest run of ASCII digits set tate-chu-yoko automatically.
+	SetAutoTateChuYokoDigits(u8),
+	/// Manual 縦中横 for the whole layer.
+	ToggleTateChuYoko,
 	ToggleFeature(OpenTypeFeatureKind),
 	/// Variable font axis coordinate (user space).
 	SetVariationAxis {

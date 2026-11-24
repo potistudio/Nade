@@ -12,9 +12,10 @@ use nade_constants::style::{
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
-	CharacterStyle, FontTag, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, TextAlign, TextDocument,
-	VariableAxisInfo, WritingMode,
+	BlockAlign, BoxMode, CharacterStyle, FontTag, LineBreakMode, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
+	OverflowMode, TextAlign, TextDocument, TextOrientation, TextTransform, VariableAxisInfo, WritingMode,
 };
+use std::fmt;
 
 use crate::draggable_number::number_field;
 use crate::fonts::WeightChoice;
@@ -31,6 +32,18 @@ const AXIS_LABEL_CHARS: usize = 8;
 const AXIS_FIELD_WIDTH: f32 = 52.0;
 /// Width of square icon buttons.
 const ICON_BUTTON_WIDTH: f32 = 24.0;
+/// Point text that turns into an area box is about this many em wide …
+const AREA_WIDTH_EM: f32 = 10.0;
+/// … and this many lines tall.
+const AREA_HEIGHT_LINES: f32 = 2.0;
+/// Automatic tate-chu-yoko run lengths: `0` disables it, `2` is the usual choice.
+const TCY_AUTO_CHOICES: [(u8, &str, &str); 5] = [
+	(0, "0", "No automatic tate-chu-yoko"),
+	(1, "1", "Set single ASCII digits upright"),
+	(2, "2", "Set runs of up to 2 ASCII digits upright"),
+	(3, "3", "Set runs of up to 3 ASCII digits upright"),
+	(4, "4", "Set runs of up to 4 ASCII digits upright"),
+];
 
 fn msg(edit: TextEdit) -> InspectorMessage {
 	InspectorMessage::Text(edit)
@@ -50,6 +63,7 @@ pub(crate) fn text_rows<'a>(document: &'a TextDocument, ui: &'a InspectorUi) -> 
 		font_rows(style, ui),
 		metric_rows(document),
 		layout_rows(document),
+		character_rows(document),
 		vec![feature_row(style, vertical)],
 	];
 	let axes = variable_axis_rows(style, ui);
@@ -94,7 +108,10 @@ fn editor_binding(key_press: text_editor::KeyPress) -> Option<text_editor::Bindi
 	let is_app_shortcut = key_press.modifiers.command()
 		&& matches!(key_press.key, keyboard::Key::Character(_))
 		&& !matches!(
-			key_press.key.to_latin(key_press.physical_key),
+			key_press
+				.key
+				.to_latin(key_press.physical_key)
+				.map(|latin| latin.to_ascii_lowercase()),
 			Some('a' | 'c' | 'x' | 'v')
 		);
 	if is_app_shortcut {
@@ -252,7 +269,9 @@ fn metric_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>
 // ---------------------------------------------------------------------------
 
 fn layout_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
-	let mode = document.paragraph.writing_mode;
+	let paragraph = &document.paragraph;
+	let mode = paragraph.writing_mode;
+	let vertical = mode.is_vertical();
 	let direction = row![
 		fill_segment(
 			"H",
@@ -269,21 +288,194 @@ fn layout_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>
 	]
 	.spacing(SPACE_1);
 
-	let align = document.paragraph.alignment;
+	let align = paragraph.alignment;
 	let align_row = row(
 		[TextAlign::Start, TextAlign::Center, TextAlign::End, TextAlign::Justify]
 			.into_iter()
 			.map(|choice| {
-				let (label, tip) = align_label(choice, mode.is_vertical());
+				let (label, tip) = align_label(choice, vertical);
 				fill_segment(label, align == choice, msg(TextEdit::SetTextAlign(choice)), tip)
 			}),
 	)
 	.spacing(SPACE_1);
 
-	vec![
+	let is_area = matches!(paragraph.box_mode, BoxMode::Area { .. });
+	let box_row = row![
+		fill_segment(
+			"Point",
+			!is_area,
+			msg(TextEdit::SetBoxMode(BoxMode::Point)),
+			"Point text: grows freely, breaks only at newlines",
+		),
+		fill_segment(
+			"Area",
+			is_area,
+			msg(TextEdit::SetBoxMode(default_area(document))),
+			"Area text: wraps inside a box",
+		),
+	]
+	.spacing(SPACE_1);
+
+	let mut rows = vec![
 		labelled("Direction", direction.into()),
 		labelled("Align", align_row.into()),
+		labelled("Box", box_row.into()),
+	];
+
+	if let BoxMode::Area {
+		width,
+		height,
+		overflow,
+	} = paragraph.box_mode
+	{
+		let size = row![
+			number_field(width, move |value| {
+				msg(TextEdit::SetAreaSize { width: value, height })
+			})
+			.prefix("W", TEXT_MUTED_COLOR)
+			.default_value(default_area_size(document)[0])
+			.suffix(" px")
+			.step(1.0)
+			.precision(0),
+			number_field(height, move |value| {
+				msg(TextEdit::SetAreaSize { width, height: value })
+			})
+			.prefix("H", TEXT_MUTED_COLOR)
+			.default_value(default_area_size(document)[1])
+			.suffix(" px")
+			.step(1.0)
+			.precision(0),
+		]
+		.spacing(SPACE_2);
+		rows.push(labelled("Size", size.into()));
+
+		let overflow_row = row![
+			fill_segment(
+				"Visible",
+				overflow == OverflowMode::Visible,
+				msg(TextEdit::SetOverflowMode(OverflowMode::Visible)),
+				"Draw past the box",
+			),
+			fill_segment(
+				"Clip",
+				overflow == OverflowMode::Clip,
+				msg(TextEdit::SetOverflowMode(OverflowMode::Clip)),
+				"Hide anything outside the box",
+			),
+			fill_segment(
+				"Shrink",
+				overflow == OverflowMode::ShrinkToFit,
+				msg(TextEdit::SetOverflowMode(OverflowMode::ShrinkToFit)),
+				"Shrink the text until it fits",
+			),
+		]
+		.spacing(SPACE_1);
+		rows.push(labelled("Overflow", overflow_row.into()));
+
+		let wrap = row![
+			fill_segment(
+				"Normal",
+				paragraph.line_break == LineBreakMode::Normal,
+				msg(TextEdit::SetLineBreakMode(LineBreakMode::Normal)),
+				"UAX #14 opportunities with Japanese kinsoku rules",
+			),
+			fill_segment(
+				"Anywhere",
+				paragraph.line_break == LineBreakMode::Anywhere,
+				msg(TextEdit::SetLineBreakMode(LineBreakMode::Anywhere)),
+				"Break between any two characters",
+			),
+		]
+		.spacing(SPACE_1);
+		rows.push(labelled("Wrap", wrap.into()));
+	}
+
+	let block = paragraph.block_alignment;
+	let anchor = row([
+		BlockAlign::Start,
+		BlockAlign::Center,
+		BlockAlign::End,
+		BlockAlign::FirstBaseline,
 	]
+	.into_iter()
+	.map(|choice| {
+		let (label, tip) = block_label(choice, vertical);
+		fill_segment(label, block == choice, msg(TextEdit::SetBlockAlign(choice)), tip)
+	}))
+	.spacing(SPACE_1);
+	rows.push(labelled("Anchor", anchor.into()));
+
+	let paragraph_spacing = number_field(paragraph.paragraph_spacing, |value| {
+		msg(TextEdit::SetParagraphSpacing(value))
+	})
+	.default_value(0.0)
+	.suffix(" px")
+	.step(0.5)
+	.precision(1);
+	rows.push(labelled("Para Gap", paragraph_spacing.into()));
+
+	if vertical {
+		rows.extend(vertical_rows(document));
+	}
+	rows
+}
+
+/// Rows that only apply to vertical writing: glyph orientation and tate-chu-yoko.
+fn vertical_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
+	let orientation = document.default_style.text_orientation;
+	let orient = row![
+		fill_segment(
+			"Mixed",
+			orientation == TextOrientation::Mixed,
+			msg(TextEdit::SetTextOrientation(TextOrientation::Mixed)),
+			"CJK upright, Latin sideways (UAX #50)",
+		),
+		fill_segment(
+			"Upright",
+			orientation == TextOrientation::Upright,
+			msg(TextEdit::SetTextOrientation(TextOrientation::Upright)),
+			"Every glyph upright",
+		),
+		fill_segment(
+			"Side",
+			orientation == TextOrientation::Sideways,
+			msg(TextEdit::SetTextOrientation(TextOrientation::Sideways)),
+			"Every glyph rotated 90° clockwise",
+		),
+	]
+	.spacing(SPACE_1);
+
+	let digits = document.paragraph.auto_tate_chu_yoko_digits;
+	let mut tcy = row![].spacing(SPACE_1).align_y(Alignment::Center);
+	for (value, label, tip) in TCY_AUTO_CHOICES {
+		tcy = tcy.push(fill_segment(
+			label,
+			digits == value,
+			msg(TextEdit::SetAutoTateChuYokoDigits(value)),
+			tip,
+		));
+	}
+	tcy = tcy.push(toggle_button(
+		"TCY",
+		document.default_style.tate_chu_yoko,
+		msg(TextEdit::ToggleTateChuYoko),
+		"Set the whole layer horizontally (縦中横)",
+		Length::Shrink,
+	));
+
+	vec![labelled("Orient", orient.into()), labelled("TCY", tcy.into())]
+}
+
+/// Short label and tooltip of a block alignment, named for the writing direction.
+fn block_label(align: BlockAlign, vertical: bool) -> (&'static str, &'static str) {
+	match (align, vertical) {
+		(BlockAlign::Start, false) => ("Top", "Anchor at the top of the block"),
+		(BlockAlign::Center, _) => ("Center", "Center the block on the anchor"),
+		(BlockAlign::End, false) => ("Bottom", "Anchor at the bottom of the block"),
+		(BlockAlign::Start, true) => ("Right", "Anchor at the right of the block"),
+		(BlockAlign::End, true) => ("Left", "Anchor at the left of the block"),
+		(BlockAlign::FirstBaseline, _) => ("Base", "First baseline sits on the anchor"),
+	}
 }
 
 /// Short label and tooltip of an alignment, named for the writing direction.
@@ -297,6 +489,128 @@ fn align_label(align: TextAlign, vertical: bool) -> (&'static str, &'static str)
 		(TextAlign::End, true) => ("Bottom", "Align Bottom"),
 		(TextAlign::Justify, _) => ("Justify", "Justify (last line aligned to start)"),
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Character transforms
+// ---------------------------------------------------------------------------
+
+fn character_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
+	let style = &document.default_style;
+	let scale = row![
+		number_field(style.horizontal_scale, |value| {
+			msg(TextEdit::SetHorizontalScale(value))
+		})
+		.prefix("W", TEXT_MUTED_COLOR)
+		.default_value(1.0)
+		.suffix("%")
+		.step(0.01)
+		.precision(0)
+		.scale(100.0),
+		number_field(style.vertical_scale, |value| { msg(TextEdit::SetVerticalScale(value)) })
+			.prefix("H", TEXT_MUTED_COLOR)
+			.default_value(1.0)
+			.suffix("%")
+			.step(0.01)
+			.precision(0)
+			.scale(100.0),
+	]
+	.spacing(SPACE_2);
+
+	let baseline = number_field(style.baseline_shift, |value| msg(TextEdit::SetBaselineShift(value)))
+		.default_value(0.0)
+		.suffix(" px")
+		.step(0.5)
+		.precision(1);
+
+	let bold_active = style.faux_bold > 0.0;
+	let faux_bold = if bold_active {
+		0.0
+	} else {
+		(style.font_size * 0.04).max(0.5)
+	};
+	let bold_label = ui_label("B", FONT_UI + 1.0).font(Font {
+		weight: font::Weight::Bold,
+		..Font::DEFAULT
+	});
+	let bold = widgets::tip(
+		button(button_body_center(bold_label))
+			.padding(0)
+			.width(ICON_BUTTON_WIDTH + 4.0)
+			.height(ROW_HEIGHT)
+			.style(widgets::button_toggle(bold_active))
+			.on_press(msg(TextEdit::SetFauxBold(faux_bold))),
+		"Faux Bold",
+		tooltip::Position::Top,
+	);
+	let slant = number_field(style.faux_italic, |value| msg(TextEdit::SetFauxItalic(value)))
+		.prefix("I", TEXT_MUTED_COLOR)
+		.default_value(0.0)
+		.suffix("°")
+		.step(0.5)
+		.precision(1);
+	let faux = row![bold, slant].spacing(SPACE_2).align_y(Alignment::Center);
+
+	let transform = style.text_transform;
+	let case = pick_list(
+		[
+			TextTransform::None,
+			TextTransform::Uppercase,
+			TextTransform::Lowercase,
+			TextTransform::SmallCaps,
+		]
+		.map(TransformChoice),
+		Some(TransformChoice(transform)),
+		|choice| msg(TextEdit::SetTextTransform(choice.0)),
+	)
+	.text_size(FONT_UI)
+	.text_line_height(control_line_height())
+	.padding([SPACE_1, 8.0])
+	.width(Length::Fill)
+	.style(widgets::pick_list)
+	.menu_style(widgets::menu);
+
+	vec![
+		labelled("Scale", scale.into()),
+		labelled("Baseline", baseline.into()),
+		labelled("Faux", faux.into()),
+		labelled("Case", case.into()),
+	]
+}
+
+/// A [`TextTransform`] in the picker, labelled with the effect it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransformChoice(TextTransform);
+
+impl fmt::Display for TransformChoice {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self.0 {
+			TextTransform::None => "As typed",
+			TextTransform::Uppercase => "UPPERCASE",
+			TextTransform::Lowercase => "lowercase",
+			TextTransform::SmallCaps => "Small Caps",
+		})
+	}
+}
+
+/// Area box a point text turns into: about ten em wide and two lines tall.
+fn default_area(document: &TextDocument) -> BoxMode {
+	let [width, height] = default_area_size(document);
+	BoxMode::Area {
+		width,
+		height,
+		overflow: OverflowMode::Visible,
+	}
+}
+
+fn default_area_size(document: &TextDocument) -> [f32; 2] {
+	let style = &document.default_style;
+	let font_size = style.font_size.max(1.0);
+	let line_height = document.paragraph.line_height.resolve(font_size).max(1.0);
+	[
+		(font_size * AREA_WIDTH_EM).round().max(1.0),
+		(line_height * AREA_HEIGHT_LINES).round().max(1.0),
+	]
 }
 
 // ---------------------------------------------------------------------------
@@ -491,5 +805,31 @@ mod tests {
 	fn alignment_labels_follow_the_writing_mode() {
 		assert_eq!(align_label(TextAlign::Start, false).0, "Left");
 		assert_eq!(align_label(TextAlign::End, true).0, "Bottom");
+		assert_eq!(block_label(BlockAlign::Start, true).0, "Right");
+		assert_eq!(block_label(BlockAlign::FirstBaseline, false).0, "Base");
+	}
+
+	#[test]
+	fn default_area_follows_the_font_metrics() {
+		let mut document = TextDocument::default();
+		document.default_style.font_size = 50.0;
+		document.paragraph.line_height = LineHeightMode::Fixed(60.0);
+
+		assert_eq!(default_area_size(&document), [500.0, 120.0]);
+		assert_eq!(
+			default_area(&document),
+			BoxMode::Area {
+				width: 500.0,
+				height: 120.0,
+				overflow: OverflowMode::Visible,
+			}
+		);
+	}
+
+	#[test]
+	fn transform_choices_name_their_effect() {
+		assert_eq!(TransformChoice(TextTransform::None).to_string(), "As typed");
+		assert_eq!(TransformChoice(TextTransform::Uppercase).to_string(), "UPPERCASE");
+		assert_eq!(TransformChoice(TextTransform::SmallCaps).to_string(), "Small Caps");
 	}
 }

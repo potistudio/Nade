@@ -22,6 +22,10 @@ const HIT_SLOP: f32 = 4.0;
 const HANDLE_SIZE: f32 = 6.0;
 /// Grab radius of a scale handle (screen px).
 const HANDLE_HIT: f32 = 6.0;
+/// Both sides a text-tool drag must reach for the box to become an area text (comp px).
+const TEXT_AREA_MIN_SIDE: f32 = 16.0;
+/// Drag distance that counts as a box even when one side is short (comp px).
+const TEXT_AREA_DIAGONAL: f32 = 20.0;
 /// Scale handles in units of the half size: corners, then edge midpoints.
 const HANDLES: [[f32; 2]; 8] = [
 	[-1.0, -1.0],
@@ -71,6 +75,11 @@ enum Drag {
 	Anchor {
 		last: [f32; 2],
 	},
+	/// Text tool press / drag: the rubber-band area box, in comp space.
+	CreateTextArea {
+		start: [f32; 2],
+		current: [f32; 2],
+	},
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +115,7 @@ mod tests {
 			bounds_offset: [0.0, 0.0],
 			anchor: [0.0, 0.0],
 			scale: [1.0, 1.0],
+			is_area_text: false,
 		}
 	}
 

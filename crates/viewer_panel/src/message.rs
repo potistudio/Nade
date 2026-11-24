@@ -50,6 +50,12 @@ pub enum PreviewMessage {
 	CreateText {
 		position: [f32; 2],
 	},
+	/// 文字ツールのドラッグでエリアテキストを作成（中心座標とボックス寸法）
+	CreateAreaText {
+		position: [f32; 2],
+		width: f32,
+		height: f32,
+	},
 }
 
 /// 再生コントロール（ビューアのトランスポートとショートカット共通）
@@ -89,4 +95,10 @@ pub enum ViewerRequest {
 	RotateLayer { degrees: f32 },
 	/// Place a text layer with the text tool.
 	CreateText { position: [f32; 2] },
+	/// Place an area text layer from a dragged box.
+	CreateAreaText {
+		position: [f32; 2],
+		width: f32,
+		height: f32,
+	},
 }

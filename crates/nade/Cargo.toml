@@ -48,6 +48,7 @@ nade_domain.workspace = true
 nade_panel_system = { path = "../panel_system" }
 nade_timeline_panel = { path = "../timeline_panel" }
 nade_inspector_panel = { path = "../inspector_panel" }
+nade_typography.workspace = true
 nade_viewer_panel.workspace = true
 rayon = "1.12.0"
 crossbeam-channel = "0.5.17"

@@ -86,6 +86,15 @@ impl ViewerState {
 			PreviewMessage::MoveAnchor { anchor, position } => Some(ViewerRequest::MoveAnchor { anchor, position }),
 			PreviewMessage::RotateLayer { degrees } => Some(ViewerRequest::RotateLayer { degrees }),
 			PreviewMessage::CreateText { position } => Some(ViewerRequest::CreateText { position }),
+			PreviewMessage::CreateAreaText {
+				position,
+				width,
+				height,
+			} => Some(ViewerRequest::CreateAreaText {
+				position,
+				width,
+				height,
+			}),
 		}
 	}
 }
@@ -215,5 +224,34 @@ mod tests {
 			state.apply(&mut preview, PreviewMessage::CreateText { position: [0.0, 0.0] }),
 			Some(ViewerRequest::CreateText { position: [0.0, 0.0] })
 		));
+	}
+
+	/// A dragged area box becomes an area-text request with its size intact.
+	#[test]
+	fn create_area_text_returns_a_request() {
+		let mut state = ViewerState::default();
+		let mut preview = preview();
+
+		let request = state.apply(
+			&mut preview,
+			PreviewMessage::CreateAreaText {
+				position: [12.0, -8.0],
+				width: 220.0,
+				height: 140.0,
+			},
+		);
+
+		match request {
+			Some(ViewerRequest::CreateAreaText {
+				position,
+				width,
+				height,
+			}) => {
+				assert_eq!(position, [12.0, -8.0]);
+				assert_eq!(width, 220.0);
+				assert_eq!(height, 140.0);
+			}
+			other => panic!("expected CreateAreaText, got {other:?}"),
+		}
 	}
 }

@@ -19,6 +19,8 @@ pub struct LayerBox {
 	pub anchor: [f32; 2],
 	/// Current scale (1.0 = 100%).
 	pub scale: [f32; 2],
+	/// The layer is an area text box (its content wraps inside a fixed box).
+	pub is_area_text: bool,
 }
 
 impl LayerBox {

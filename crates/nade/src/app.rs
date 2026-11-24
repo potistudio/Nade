@@ -25,6 +25,7 @@ use nade_domain::{
 	AssetType, Instance, InstanceContent, MediaKind, MediaSource, Project, TransformAnimation, TransformProperty,
 };
 use nade_renderer::Scene;
+use nade_typography::{BoxMode, OverflowMode};
 
 use crate::history::History;
 use crate::message::{
@@ -2054,6 +2055,11 @@ impl NadeApp {
 
 	/// テキストレイヤーを追加（位置指定はコンポ中心基準）
 	fn add_text_layer_at(&mut self, position: Option<[f32; 2]>) {
+		self.add_text_layer(position, None);
+	}
+
+	/// テキストレイヤーを追加する。`area` はエリアテキストのボックス寸法（コンポ px）。
+	fn add_text_layer(&mut self, position: Option<[f32; 2]>, area: Option<[f32; 2]>) {
 		let Some(composition_id) = self.active_composition else {
 			log::debug!("Add object ignored: no composition open");
 			return;
@@ -2067,6 +2073,15 @@ impl NadeApp {
 			};
 			let instance = comp.add_instance_named(node_id, name.clone());
 			instance.set_content(InstanceContent::text_default());
+			if let Some([width, height]) = area
+				&& let Some(document) = instance.content_mut().text_document_mut()
+			{
+				document.paragraph.box_mode = BoxMode::Area {
+					width: width.max(1.0),
+					height: height.max(1.0),
+					overflow: OverflowMode::Visible,
+				};
+			}
 			if let Some([x, y]) = position {
 				instance.transform_mut().position = [x, y, 0.0];
 			}
@@ -2427,6 +2442,15 @@ impl NadeApp {
 				self.tool = Tool::Select;
 				self.tool_pill.go_mut(Tool::Select.index() as f32, self.now);
 			}
+			Some(ViewerRequest::CreateAreaText {
+				position,
+				width,
+				height,
+			}) => {
+				self.add_text_layer(Some(position), Some([width, height]));
+				self.tool = Tool::Select;
+				self.tool_pill.go_mut(Tool::Select.index() as f32, self.now);
+			}
 			None => {}
 		}
 	}
@@ -2552,6 +2576,10 @@ impl NadeApp {
 				let transform = instance.transform_at(time);
 				let parent = comp.parent_matrix(instance.id(), time);
 				let centered = |size: [f32; 2]| (size, [0.0, 0.0]);
+				let is_area_text = instance
+					.content()
+					.as_text_document()
+					.is_some_and(|document| matches!(document.paragraph.box_mode, BoxMode::Area { .. }));
 				let (size, bounds_offset) = match instance.content() {
 					InstanceContent::Text(document) => {
 						let bounds = nade_renderer::measure_text_document(&document.evaluate(time));
@@ -2578,6 +2606,7 @@ impl NadeApp {
 					bounds_offset,
 					anchor: [transform.anchor[0], transform.anchor[1]],
 					scale: [transform.scale[0], transform.scale[1]],
+					is_area_text,
 				}
 			})
 			.collect()
