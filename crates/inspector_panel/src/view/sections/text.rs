@@ -14,7 +14,7 @@ use crate::view::sections::fill::fill_rows;
 pub(crate) fn text_rows<'a>(
 	text: &'a str,
 	font_size: f32,
-	spacing: f32,
+	tracking: f32,
 	fill: [f32; 4],
 	ui: &'a InspectorUi,
 ) -> Element<'a, InspectorMessage> {
@@ -30,11 +30,12 @@ pub(crate) fn text_rows<'a>(
 			.suffix(" px")
 			.step(0.5)
 			.precision(0),
-		number_field(spacing, InspectorMessage::SetTracking)
+		// Tracking in 1/1000 em.
+		number_field(tracking, InspectorMessage::SetTracking)
 			.prefix("⇔", TEXT_MUTED_COLOR)
 			.default_value(0.0)
-			.step(0.1)
-			.precision(1),
+			.step(1.0)
+			.precision(0),
 	]
 	.spacing(SPACE_2);
 

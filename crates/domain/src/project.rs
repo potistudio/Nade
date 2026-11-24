@@ -364,7 +364,8 @@ impl Project {
 /// Version of the `.nade` file layout.
 ///
 /// 2: media asset names no longer include the file extension.
-const PROJECT_FORMAT: u32 = 2;
+/// 3: text layers store a full `TextDocument` (the flat format 2 text still loads).
+const PROJECT_FORMAT: u32 = 3;
 
 /// Upgrades assets read from an older file layout.
 fn migrate_assets(format: u32, mut assets: Vec<Asset>) -> Vec<Asset> {
@@ -533,6 +534,112 @@ mod tests {
 		assert_eq!(opened.asset(clip).unwrap().name, "clip");
 		assert_eq!(opened.asset(hero).unwrap().name, "Hero.mov");
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn text_documents_round_trip_through_project_files() {
+		let dir = std::env::temp_dir().join(format!("nade-text-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("Text.nade");
+
+		let mut document = nade_typography::TextDocument::new("Hello\n世界");
+		document.paragraph.writing_mode = nade_typography::WritingMode::VerticalRl;
+		document.paragraph.block_alignment = nade_typography::BlockAlign::FirstBaseline;
+		document.default_style.font.weight = 700;
+		document.default_style.tracking = 80.0;
+		document.appearance.add_stroke(nade_typography::TextStroke::default());
+		document.animation.tracking.add_key(0.5, 0.0);
+		document.source_text.add_key(1.5, "Bye", Vec::new());
+		document.add_animator(nade_typography::TextAnimator::new(0, "Fade"));
+
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let node = project.create_node();
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_named(node, "Title");
+		layer.set_content(crate::InstanceContent::from_text_document(document.clone()));
+		let layer = layer.id();
+		project.save_as(&path).unwrap();
+
+		let opened = Project::open(&path).unwrap();
+		assert_eq!(opened.snapshot(), project.snapshot());
+		let content = opened.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(content.as_text_document(), Some(&document));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Format 2 stored text layers as a flat `{ text, font_path, font_size, spacing, fill_color }`.
+	#[test]
+	fn opening_format_2_migrates_flat_text_layers() {
+		let dir = std::env::temp_dir().join(format!("nade-legacy-text-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("Old Text.nade");
+
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let node = project.create_node();
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_named(node, "Title");
+		layer.set_content(crate::InstanceContent::text("placeholder"));
+		let layer = layer.id();
+		project.save_as(&path).unwrap();
+
+		// Rewrite the saved layer the way format 2 wrote it.
+		let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+		file["format"] = 2.into();
+		let mut patched = 0;
+		patch_text_contents(&mut file, &mut patched);
+		assert_eq!(patched, 1, "the saved file holds one text layer");
+		std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+		let opened = Project::open(&path).unwrap();
+		let content = opened.composition(&comp).unwrap().get(layer).unwrap().content();
+		let document = content.as_text_document().expect("text layer");
+		assert_eq!(document.text, "Legacy");
+		assert_eq!(document.default_style.font.family, "Rubik");
+		assert_eq!(document.default_style.font.custom_path, None);
+		assert_eq!(document.default_style.font_size, 32.0);
+		assert!((document.default_style.tracking_px() - 4.0).abs() < 1e-4);
+		assert!((document.default_style.tracking - 125.0).abs() < 1e-3);
+		assert_eq!(
+			document.appearance.fill,
+			nade_typography::FillStyle::Solid([1.0, 0.5, 0.0, 1.0])
+		);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Replaces every `{"Text": {...}}` object with the format 2 flat text.
+	fn patch_text_contents(value: &mut serde_json::Value, patched: &mut usize) {
+		match value {
+			serde_json::Value::Object(map) => {
+				if let Some(text) = map.get_mut("Text")
+					&& text.get("default_style").is_some()
+				{
+					*text = serde_json::json!({
+						"text": "Legacy",
+						"font_path": "assets/fonts/Rubik/Rubik_regular.ttf",
+						"font_size": 32.0,
+						"spacing": 4.0,
+						"fill_color": [1.0, 0.5, 0.0, 1.0],
+					});
+					*patched += 1;
+					return;
+				}
+				for child in map.values_mut() {
+					patch_text_contents(child, patched);
+				}
+			}
+			serde_json::Value::Array(items) => {
+				for child in items {
+					patch_text_contents(child, patched);
+				}
+			}
+			_ => {}
+		}
 	}
 
 	#[test]

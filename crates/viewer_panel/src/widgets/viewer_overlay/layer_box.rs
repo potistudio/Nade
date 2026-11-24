@@ -12,6 +12,9 @@ pub struct LayerBox {
 	pub parent: Affine,
 	/// Unscaled content size (layer px). Zero for layers without content.
 	pub size: [f32; 2],
+	/// Center of the content box in layer space (layer px). `[0, 0]` for content centered on
+	/// the layer origin (solids, footage); text boxes follow their alignment and writing mode.
+	pub bounds_offset: [f32; 2],
 	/// Anchor point relative to the layer center (layer px).
 	pub anchor: [f32; 2],
 	/// Current scale (1.0 = 100%).
@@ -28,14 +31,14 @@ impl LayerBox {
 	}
 
 	pub(super) fn corners(&self) -> [[f32; 2]; 4] {
-		let [hw, hh] = self.half();
-		[[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(|corner| self.matrix.apply(corner))
+		[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|corner| self.matrix.apply(self.handle_local(corner)))
 	}
 
-	/// Handle position in layer space.
+	/// Handle position in layer space (`handle` is `-1..=1` across the box on each axis).
 	pub(super) fn handle_local(&self, handle: [f32; 2]) -> [f32; 2] {
 		let [hw, hh] = self.half();
-		[handle[0] * hw, handle[1] * hh]
+		let [cx, cy] = self.bounds_offset;
+		[cx + handle[0] * hw, cy + handle[1] * hh]
 	}
 
 	/// Anchor point in comp space (the layer's position on screen).
@@ -54,6 +57,7 @@ impl LayerBox {
 		let local = inverse.apply(comp);
 		let [sx, sy] = self.matrix.axis_scales();
 		let [hw, hh] = self.half();
-		local[0].abs() <= hw + slop / sx.max(1e-6) && local[1].abs() <= hh + slop / sy.max(1e-6)
+		let [cx, cy] = self.bounds_offset;
+		(local[0] - cx).abs() <= hw + slop / sx.max(1e-6) && (local[1] - cy).abs() <= hh + slop / sy.max(1e-6)
 	}
 }

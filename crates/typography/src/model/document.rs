@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::animation::{EvaluatedAnimator, SourceTextTrack, TextAnimation, TextAnimator, sort_key_times};
 use super::appearance::{FillStyle, TextAppearance};
 use super::font::FontSpec;
-use super::paragraph::ParagraphStyle;
+use super::paragraph::{ParagraphStyle, TextAlign};
 use super::rich_text::{KerningOverride, StyleSpan, normalize_kerning, normalize_spans, style_at};
 use super::style::{CharacterStyle, DEFAULT_FONT_SIZE};
 
@@ -52,7 +52,8 @@ impl TextDocument {
 	}
 
 	/// Converts the fields of a legacy `TextObject`. `spacing_px` (extra advance in px) becomes
-	/// tracking in 1/1000 em at `font_size`.
+	/// tracking in 1/1000 em at `font_size`. Lines are centered on the layer origin like the
+	/// legacy renderer drew them.
 	pub fn from_legacy(
 		text: impl Into<String>,
 		font_path: &str,
@@ -72,6 +73,10 @@ impl TextDocument {
 				font_size,
 				tracking: spacing_px / font_size * 1000.0,
 				..CharacterStyle::default()
+			},
+			paragraph: ParagraphStyle {
+				alignment: TextAlign::Center,
+				..ParagraphStyle::default()
 			},
 			appearance: TextAppearance {
 				fill: FillStyle::Solid(fill_color),
@@ -280,6 +285,7 @@ mod tests {
 		assert!((document.default_style.tracking - 50.0).abs() < 1e-4);
 		assert!((document.default_style.tracking_px() - 2.0).abs() < 1e-4);
 		assert_eq!(document.appearance.fill, FillStyle::Solid([0.5, 0.25, 1.0, 1.0]));
+		assert_eq!(document.paragraph.alignment, TextAlign::Center);
 
 		let degenerate = TextDocument::from_legacy("x", "", 0.0, 4.8, [1.0; 4]);
 		assert_eq!(degenerate.default_style.font_size, DEFAULT_FONT_SIZE);

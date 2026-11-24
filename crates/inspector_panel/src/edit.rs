@@ -3,7 +3,6 @@
 
 use crate::message::{EffectEdit, InspectorMessage, PropertyGroup};
 use nade_constants::icons::Icon;
-use nade_core::{InstanceId, NodeId};
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 
 /// Shell context for applying an inspector edit to a layer.
@@ -117,9 +116,9 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 				*slot = size.max(1.0);
 			}
 		}
-		InspectorMessage::SetTracking(spacing) => {
-			if let Some(slot) = obj.content_mut().spacing_mut() {
-				*slot = spacing;
+		InspectorMessage::SetTracking(tracking) => {
+			if let Some(slot) = obj.content_mut().tracking_mut() {
+				*slot = tracking;
 			}
 		}
 		InspectorMessage::SetFillChannel { index, value } => {
@@ -258,6 +257,7 @@ fn parse_hex_color(input: &str) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use nade_core::{InstanceId, NodeId};
 
 	fn layer() -> Instance {
 		Instance::new(InstanceId::new(0), NodeId::new(0), "Layer", 0.0, 5.0)
@@ -393,9 +393,11 @@ mod tests {
 
 		apply_layer_edit(&mut obj, InspectorMessage::HexSubmitted, &ctx);
 
-		let InstanceContent::Text { fill_color, .. } = obj.content() else {
-			panic!("expected text content");
-		};
+		let fill_color = obj
+			.content()
+			.as_text_document()
+			.and_then(|document| document.appearance.fill.solid_color())
+			.expect("solid text fill");
 		assert_eq!(&fill_color[..3], &[1.0, 0.0, 0.0]);
 	}
 

@@ -113,6 +113,7 @@ pub enum InspectorMessage {
 	Rename(String),
 	SetText(String),
 	SetFontSize(f32),
+	/// Default tracking in 1/1000 em.
 	SetTracking(f32),
 	SetFillChannel {
 		index: usize,

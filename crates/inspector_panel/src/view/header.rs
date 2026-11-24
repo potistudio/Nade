@@ -26,7 +26,7 @@ pub(crate) fn layer_header<'a>(layer: &LayerTarget<'a>) -> Element<'a, Inspector
 	let kind = instance.content().kind_label();
 	let glyph = match instance.content() {
 		InstanceContent::Empty => Icon::LayerNull,
-		InstanceContent::Text { .. } => Icon::LayerText,
+		InstanceContent::Text(_) => Icon::LayerText,
 		InstanceContent::Solid { .. } => Icon::LayerSolid,
 		InstanceContent::Media(source) => match source.kind {
 			MediaKind::Image => Icon::Image,

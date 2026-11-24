@@ -1,7 +1,8 @@
 //! Render-ready description of one composition frame.
 
-use nade_core::{Affine, BlendMode, CompositionId, MediaInfo, SceneObjectId, TextObject};
+use nade_core::{Affine, BlendMode, CompositionId, MediaInfo};
 use nade_domain::{Composition, EvaluatedEffect, Instance, InstanceContent, MediaKind, Project};
+use nade_typography::EvaluatedText;
 use std::path::PathBuf;
 
 /// Where nested compositions are looked up.
@@ -40,8 +41,8 @@ const MAX_NESTING: usize = 16;
 /// What a layer draws.
 #[derive(Debug, Clone)]
 pub enum LayerKind {
-	/// Text block (carries its own transform).
-	Text(TextObject),
+	/// Text layer evaluated at the frame time (layer px, laid out around the layer origin).
+	Text(Box<EvaluatedText>),
 	/// Solid rectangle of `size` composition pixels.
 	Solid { size: [f32; 2], color: [f32; 4] },
 	/// Still image file.
@@ -194,28 +195,9 @@ fn scene_layer(instance: &Instance, time: f32, factor: f32, matrix: Affine, kind
 }
 
 fn layer_kind(composition: CompositionId, instance: &Instance, time: f32) -> Option<LayerKind> {
-	let transform = instance.transform_at(time);
-
 	let kind = match instance.content() {
 		InstanceContent::Empty => return None,
-		InstanceContent::Text {
-			text,
-			font_path,
-			font_size,
-			spacing,
-			fill_color,
-		} => LayerKind::Text(TextObject {
-			id: SceneObjectId(instance.id().value() as u64),
-			name: instance.name().to_string(),
-			transform,
-			start_time: instance.start_time(),
-			duration: instance.duration(),
-			text: text.clone(),
-			font_path: font_path.clone(),
-			font_size: *font_size,
-			spacing: *spacing,
-			fill_color: *fill_color,
-		}),
+		InstanceContent::Text(document) => LayerKind::Text(Box::new(document.evaluate(time))),
 		InstanceContent::Solid { width, height, color } => LayerKind::Solid {
 			size: [*width, *height],
 			color: *color,

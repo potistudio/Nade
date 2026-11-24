@@ -54,7 +54,10 @@ pub(crate) fn layer_view<'a>(
 		column(transform_rows).spacing(SPACE_1 + 1.0).into(),
 	));
 
-	if let Some((text, _font, font_size, spacing, fill)) = instance.content().as_text() {
+	if let Some(document) = instance.content().as_text_document() {
+		// Gradient fills show their first color until the typography inspector lands.
+		let fill = document.appearance.fill.sample(0.0);
+		let style = &document.default_style;
 		sections = sections.push(section(
 			Section::Text,
 			Icon::ToolText,
@@ -62,7 +65,7 @@ pub(crate) fn layer_view<'a>(
 			None,
 			ui,
 			now,
-			text_rows(text, font_size, spacing, fill, ui),
+			text_rows(&document.text, style.font_size, style.tracking, fill, ui),
 		));
 	}
 

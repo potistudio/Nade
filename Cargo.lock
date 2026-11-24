@@ -3171,6 +3171,7 @@ name = "nade_domain"
 version = "0.0.1"
 dependencies = [
  "nade_core",
+ "nade_typography",
  "serde",
  "serde_json",
 ]
@@ -3272,8 +3273,8 @@ dependencies = [
  "nade_effects",
  "nade_encoder",
  "nade_media",
+ "nade_typography",
  "rayon",
- "swash",
 ]
 
 [[package]]

@@ -2549,27 +2549,31 @@ impl NadeApp {
 			.map(|instance| {
 				let transform = instance.transform_at(time);
 				let parent = comp.parent_matrix(instance.id(), time);
-				let size = match instance.content() {
-					InstanceContent::Text {
-						text,
-						font_path,
-						font_size,
-						spacing,
-						..
-					} => nade_renderer::measure_text(font_path, text, *font_size, *spacing).unwrap_or([0.0, 0.0]),
-					InstanceContent::Solid { width, height, .. } => [*width, *height],
-					InstanceContent::Media(source) => source.size(),
-					InstanceContent::Composition(id) => self
-						.project
-						.composition(id)
-						.map_or([0.0, 0.0], |nested| [nested.width() as f32, nested.height() as f32]),
-					InstanceContent::Empty => [0.0, 0.0],
+				let centered = |size: [f32; 2]| (size, [0.0, 0.0]);
+				let (size, bounds_offset) = match instance.content() {
+					InstanceContent::Text(document) => {
+						let bounds = nade_renderer::measure_text_document(&document.evaluate(time));
+						if bounds.is_empty() {
+							centered([0.0, 0.0])
+						} else {
+							([bounds.width(), bounds.height()], bounds.center())
+						}
+					}
+					InstanceContent::Solid { width, height, .. } => centered([*width, *height]),
+					InstanceContent::Media(source) => centered(source.size()),
+					InstanceContent::Composition(id) => centered(
+						self.project
+							.composition(id)
+							.map_or([0.0, 0.0], |nested| [nested.width() as f32, nested.height() as f32]),
+					),
+					InstanceContent::Empty => centered([0.0, 0.0]),
 				};
 				LayerBox {
 					id: instance.id(),
 					matrix: parent.then_apply(transform.local_matrix()),
 					parent,
 					size,
+					bounds_offset,
 					anchor: [transform.anchor[0], transform.anchor[1]],
 					scale: [transform.scale[0], transform.scale[1]],
 				}

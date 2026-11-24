@@ -1,4 +1,5 @@
 use nade_core::{AnimationCurve, AssetId, BlendMode, CompositionId, MediaInfo, NodeId, Transform, id::InstanceId};
+use nade_typography::{FillStyle, TextDocument};
 use std::path::PathBuf;
 
 use crate::effect::{EffectKind, EvaluatedEffect, LayerEffect};
@@ -193,18 +194,13 @@ impl MediaSource {
 
 /// インスタンスが持つ描画コンテンツ
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "InstanceContentWire")]
 pub enum InstanceContent {
 	/// 中身のないプレースホルダ
 	#[default]
 	Empty,
-	/// テキストオブジェクト
-	Text {
-		text: String,
-		font_path: String,
-		font_size: f32,
-		spacing: f32,
-		fill_color: [f32; 4],
-	},
+	/// テキストレイヤー（リッチテキスト・段落・アピアランス・アニメーション）
+	Text(Box<TextDocument>),
 	/// 単色の平面（ソリッド）
 	Solid { width: f32, height: f32, color: [f32; 4] },
 	/// 画像・動画・音声フッテージ
@@ -213,66 +209,115 @@ pub enum InstanceContent {
 	Composition(CompositionId),
 }
 
+/// On-disk shape of [`InstanceContent`]: identical to the serialized form except that `Text`
+/// also accepts the flat legacy layout.
+#[derive(serde::Deserialize)]
+enum InstanceContentWire {
+	Empty,
+	Text(TextWire),
+	Solid { width: f32, height: f32, color: [f32; 4] },
+	Media(MediaSource),
+	Composition(CompositionId),
+}
+
+/// Text payload of a `.nade` file.
+///
+/// `Legacy` is tried first and denies unknown fields, so it only matches the exact flat object
+/// written before format 3 (`TextDocument` has no `font_path` / `spacing`, and its own fields
+/// such as `default_style` or `paragraph` make the legacy match fail). Anything else is a
+/// `TextDocument`.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TextWire {
+	Legacy(LegacyText),
+	Modern(Box<TextDocument>),
+}
+
+/// Text layer fields before format 3.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyText {
+	text: String,
+	font_path: String,
+	font_size: f32,
+	spacing: f32,
+	fill_color: [f32; 4],
+}
+
+impl From<InstanceContentWire> for InstanceContent {
+	fn from(wire: InstanceContentWire) -> Self {
+		match wire {
+			InstanceContentWire::Empty => Self::Empty,
+			InstanceContentWire::Text(TextWire::Modern(document)) => Self::Text(document),
+			InstanceContentWire::Text(TextWire::Legacy(legacy)) => Self::from_text_document(TextDocument::from_legacy(
+				legacy.text,
+				&legacy.font_path,
+				legacy.font_size,
+				legacy.spacing,
+				legacy.fill_color,
+			)),
+			InstanceContentWire::Solid { width, height, color } => Self::Solid { width, height, color },
+			InstanceContentWire::Media(source) => Self::Media(source),
+			InstanceContentWire::Composition(id) => Self::Composition(id),
+		}
+	}
+}
+
 impl InstanceContent {
 	/// デフォルトのテキストコンテンツ
 	pub fn text_default() -> Self {
-		Self::Text {
-			text: "Text".to_string(),
-			font_path: "assets/fonts/Rubik/Rubik_regular.ttf".to_string(),
-			font_size: 48.0,
-			spacing: 0.0,
-			fill_color: [1.0, 1.0, 1.0, 1.0],
-		}
+		Self::from_text_document(TextDocument::default())
 	}
 
 	/// 指定文字列のテキストコンテンツ
 	pub fn text(text: impl Into<String>) -> Self {
-		Self::Text {
-			text: text.into(),
-			font_path: "assets/fonts/Rubik/Rubik_regular.ttf".to_string(),
-			font_size: 48.0,
-			spacing: 0.0,
-			fill_color: [1.0, 1.0, 1.0, 1.0],
-		}
+		Self::from_text_document(TextDocument::new(text))
 	}
 
-	pub fn as_text(&self) -> Option<(&str, &str, f32, f32, [f32; 4])> {
+	pub fn from_text_document(document: TextDocument) -> Self {
+		Self::Text(Box::new(document))
+	}
+
+	pub fn as_text_document(&self) -> Option<&TextDocument> {
 		match self {
-			Self::Text {
-				text,
-				font_path,
-				font_size,
-				spacing,
-				fill_color,
-			} => Some((text.as_str(), font_path.as_str(), *font_size, *spacing, *fill_color)),
+			Self::Text(document) => Some(document),
 			_ => None,
 		}
 	}
 
+	pub fn text_document_mut(&mut self) -> Option<&mut TextDocument> {
+		match self {
+			Self::Text(document) => Some(document),
+			_ => None,
+		}
+	}
+
+	/// Static text content (shown when the source text track has no keys).
 	pub fn text_mut(&mut self) -> Option<&mut String> {
-		match self {
-			Self::Text { text, .. } => Some(text),
-			_ => None,
-		}
+		self.text_document_mut().map(|document| &mut document.text)
 	}
 
+	/// Default font size (px) of a text layer.
 	pub fn font_size_mut(&mut self) -> Option<&mut f32> {
-		match self {
-			Self::Text { font_size, .. } => Some(font_size),
-			_ => None,
-		}
+		self.text_document_mut()
+			.map(|document| &mut document.default_style.font_size)
 	}
 
-	pub fn spacing_mut(&mut self) -> Option<&mut f32> {
-		match self {
-			Self::Text { spacing, .. } => Some(spacing),
-			_ => None,
-		}
+	/// Default tracking (1/1000 em) of a text layer.
+	pub fn tracking_mut(&mut self) -> Option<&mut f32> {
+		self.text_document_mut()
+			.map(|document| &mut document.default_style.tracking)
 	}
 
+	/// Solid color of a solid layer, or of a text layer whose fill is solid (gradient fills have
+	/// no single color).
 	pub fn fill_color_mut(&mut self) -> Option<&mut [f32; 4]> {
 		match self {
-			Self::Text { fill_color, .. } | Self::Solid { color: fill_color, .. } => Some(fill_color),
+			Self::Text(document) => match &mut document.appearance.fill {
+				FillStyle::Solid(color) => Some(color),
+				_ => None,
+			},
+			Self::Solid { color, .. } => Some(color),
 			_ => None,
 		}
 	}
@@ -322,7 +367,7 @@ impl InstanceContent {
 	pub fn kind_label(&self) -> &'static str {
 		match self {
 			Self::Empty => "Null Object",
-			Self::Text { .. } => "Text Layer",
+			Self::Text(_) => "Text Layer",
 			Self::Solid { .. } => "Solid Layer",
 			Self::Media(source) => match source.kind {
 				MediaKind::Image => "Image Layer",
@@ -480,6 +525,9 @@ impl Instance {
 		for effect in &mut self.effects {
 			effect.shift(delta);
 		}
+		if let Some(document) = self.content.text_document_mut() {
+			document.shift_times(delta);
+		}
 	}
 
 	/// Append `kind` to the effect stack. Returns the new effect's id.
@@ -528,21 +576,42 @@ impl Instance {
 			.collect()
 	}
 
-	/// Times of every transform and effect key (unsorted, may repeat).
+	/// Times of every transform, effect and text key (unsorted, may repeat).
 	pub fn key_times(&self) -> impl Iterator<Item = f32> + '_ {
+		let text_times = self
+			.content
+			.as_text_document()
+			.map(TextDocument::key_times)
+			.unwrap_or_default();
 		self.animation
 			.key_times()
 			.chain(self.effects.iter().flat_map(LayerEffect::key_times))
+			.chain(text_times)
 	}
 
-	/// Easy Ease transform and effect keys on `time` (all when `None`).
+	/// Easy Ease transform, effect and text keys on `time` (all when `None`).
+	///
+	/// Text documents report changes per key time, so every text key time that changed counts
+	/// once.
 	pub fn easy_ease(&mut self, time: Option<f32>) -> usize {
+		let text = match self.content.text_document_mut() {
+			Some(document) => match time {
+				Some(time) => usize::from(document.easy_ease(time)),
+				None => document
+					.key_times()
+					.into_iter()
+					.map(|time| usize::from(document.easy_ease(time)))
+					.sum(),
+			},
+			None => 0,
+		};
 		self.animation.easy_ease(time)
 			+ self
 				.effects
 				.iter_mut()
 				.map(|effect| effect.easy_ease(time))
 				.sum::<usize>()
+			+ text
 	}
 
 	/// Footage length when the layer plays timed media.
@@ -667,9 +736,98 @@ mod tests {
 	#[test]
 	fn text_default_has_visible_string() {
 		let content = InstanceContent::text_default();
-		let (text, _, size, _, _) = content.as_text().expect("text content");
-		assert_eq!(text, "Text");
-		assert!((size - 48.0).abs() < f32::EPSILON);
+		let document = content.as_text_document().expect("text content");
+		assert_eq!(document.text, "Text");
+		assert!((document.default_style.font_size - 48.0).abs() < f32::EPSILON);
+		assert_eq!(content.kind_label(), "Text Layer");
+	}
+
+	#[test]
+	fn text_accessors_edit_the_document() {
+		let mut content = InstanceContent::text("Hi");
+		*content.text_mut().unwrap() = "Hello".into();
+		*content.font_size_mut().unwrap() = 20.0;
+		*content.tracking_mut().unwrap() = 50.0;
+		content.fill_color_mut().unwrap()[0] = 0.25;
+		let document = content.as_text_document().unwrap();
+		assert_eq!(document.text, "Hello");
+		assert_eq!(document.default_style.font_size, 20.0);
+		assert_eq!(document.default_style.tracking, 50.0);
+		assert_eq!(document.appearance.fill, FillStyle::Solid([0.25, 1.0, 1.0, 1.0]));
+
+		// Gradients have no single color to edit.
+		content.text_document_mut().unwrap().appearance.fill = FillStyle::LinearGradient {
+			angle_deg: 0.0,
+			stops: Vec::new(),
+			scope: nade_typography::GradientScope::Block,
+		};
+		assert!(content.fill_color_mut().is_none());
+		assert!(InstanceContent::Empty.text_mut().is_none());
+	}
+
+	#[test]
+	fn new_text_documents_round_trip_through_json() {
+		let mut document = TextDocument::new("縦書き Text");
+		document.paragraph.writing_mode = nade_typography::WritingMode::VerticalRl;
+		document.default_style.tracking = 25.0;
+		document.animation.font_size.add_key(1.0, 72.0);
+		document.source_text.add_key(2.0, "Bye", Vec::new());
+		let content = InstanceContent::from_text_document(document);
+		let json = serde_json::to_string(&content).unwrap();
+		assert!(json.contains("default_style"), "{json}");
+		assert_eq!(serde_json::from_str::<InstanceContent>(&json).unwrap(), content);
+
+		// A modern document that happens to hold only `text` is still not legacy.
+		let sparse: InstanceContent = serde_json::from_str(r#"{"Text":{"text":"Hi"}}"#).unwrap();
+		assert_eq!(sparse, InstanceContent::text("Hi"));
+	}
+
+	#[test]
+	fn legacy_text_json_migrates_to_a_document() {
+		let json = r#"{"Text":{"text":"Old","font_path":"assets/fonts/Rubik/Rubik_regular.ttf","font_size":40.0,"spacing":2.0,"fill_color":[0.5,0.25,1.0,1.0]}}"#;
+		let content: InstanceContent = serde_json::from_str(json).unwrap();
+		let document = content.as_text_document().expect("text content");
+		assert_eq!(document.text, "Old");
+		assert_eq!(document.default_style.font.family, "Rubik");
+		assert_eq!(document.default_style.font_size, 40.0);
+		assert!((document.default_style.tracking_px() - 2.0).abs() < 1e-4);
+		assert_eq!(document.appearance.fill, FillStyle::Solid([0.5, 0.25, 1.0, 1.0]));
+		assert_eq!(document.paragraph.alignment, nade_typography::TextAlign::Center);
+
+		// Other variants keep their serialized form.
+		let solid = InstanceContent::solid(10.0, 20.0, [1.0; 4]);
+		let json = serde_json::to_string(&solid).unwrap();
+		assert_eq!(serde_json::from_str::<InstanceContent>(&json).unwrap(), solid);
+		let empty: InstanceContent = serde_json::from_str(r#""Empty""#).unwrap();
+		assert_eq!(empty, InstanceContent::Empty);
+	}
+
+	#[test]
+	fn layer_time_operations_include_text_keys() {
+		let mut instance = Instance::new(InstanceId::new(0), NodeId::new(0), "Title", 1.0, 4.0);
+		let mut document = TextDocument::new("Hi");
+		document.animation.font_size.add_key(2.0, 24.0);
+		document.animation.font_size.add_key(3.0, 48.0);
+		document.source_text.add_key(2.5, "Bye", Vec::new());
+		instance.set_content(InstanceContent::from_text_document(document));
+
+		let mut times: Vec<f32> = instance.key_times().collect();
+		times.sort_by(f32::total_cmp);
+		assert_eq!(times, vec![2.0, 2.5, 3.0]);
+
+		instance.move_to(2.0);
+		let mut times: Vec<f32> = instance.key_times().collect();
+		times.sort_by(f32::total_cmp);
+		assert_eq!(times, vec![3.0, 3.5, 4.0]);
+		let document = instance.content().as_text_document().unwrap();
+		assert_eq!(document.source_text.keys[0].time, 3.5);
+
+		assert_eq!(instance.easy_ease(Some(3.0)), 1);
+		let document = instance.content().as_text_document().unwrap();
+		let key = document.animation.font_size.key_at(3.0).unwrap();
+		assert_eq!(key.interpolation, nade_core::Interpolation::Bezier);
+		// Source text keys hold, so only the two font size keys ease.
+		assert_eq!(instance.easy_ease(None), 2);
 	}
 
 	#[test]

@@ -5,40 +5,22 @@
 mod compositor;
 mod export;
 mod scene;
+mod text;
 
 pub use compositor::{Compositor, render_scene};
 pub use export::{export_composition, export_settings, frame_count};
 pub use scene::{CompositionLibrary, LayerKind, Scene, SceneLayer};
+pub(crate) use text::draw_text;
+pub use text::{measure_text, measure_text_document};
 
 use anyhow::Result;
 use image::{ImageBuffer, Rgba};
-use nade_core::{FrameBuffer, RectangleObject, RenderContext, RgbColor, SceneObjectData, TextObject};
+use nade_core::{FrameBuffer, RectangleObject, RenderContext, RgbColor, SceneObjectData};
 use nade_domain::Composition;
 use nade_effects::Effect;
 use nade_effects::WaveEffect;
 use nade_encoder::Encoder;
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use swash::{
-	FontRef, GlyphId,
-	scale::{Render, ScaleContext, Source, image::Image as GlyphMask},
-	zeno::{Format, Transform as ZenoTransform},
-};
-
-/// フォントファイルをプロセス内でキャッシュ（毎フレームのディスク読みを避ける）
-fn font_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
-	static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
-	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-	let mut guard = cache.lock().ok()?;
-	if let Some(bytes) = guard.get(path) {
-		return Some(Arc::clone(bytes));
-	}
-	let bytes = Arc::new(std::fs::read(path).ok()?);
-	guard.insert(path.to_string(), Arc::clone(&bytes));
-	Some(bytes)
-}
-
 /// 指定されたフレーム番号に対応する画像を生成
 ///
 /// rayon を使用して行単位で並列処理を行います。
@@ -174,7 +156,14 @@ pub fn render_objects<'a>(
 				opacity: text.transform.opacity,
 				blend: nade_core::BlendMode::Normal,
 			};
-			draw_text(&mut img, text, &paint);
+			let document = nade_typography::TextDocument::from_legacy(
+				text.text.as_str(),
+				&text.font_path,
+				text.font_size,
+				text.spacing,
+				text.fill_color,
+			);
+			draw_text(&mut img, &document.evaluate(time), &paint);
 		}
 	}
 	img
@@ -279,208 +268,6 @@ fn draw_rectangle(
 	}
 }
 
-/// テキストを描画（トランスフォーム適用）
-/// Unscaled layout box `[width, height]` of a text block, matching the
-/// rasterizer's layout (centered at the layer position). Used by the UI for
-/// selection gizmos and hit-testing.
-pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -> Option<[f32; 2]> {
-	if text.is_empty() || font_size <= 0.0 {
-		return None;
-	}
-	let font_data = font_bytes(font_path)?;
-	let font = FontRef::from_index(font_data.as_ref(), 0)?;
-	let metrics = font.metrics(&[]).scale(font_size);
-	let glyph_metrics = font.glyph_metrics(&[]).scale(font_size);
-	let charmap = font.charmap();
-	let line_height = metrics.ascent + metrics.descent + metrics.leading;
-
-	let mut max_width = 0.0_f32;
-	let mut line_width = 0.0_f32;
-	let mut lines = 1_u32;
-	for ch in text.chars() {
-		if ch == '\n' {
-			max_width = max_width.max(line_width);
-			line_width = 0.0;
-			lines += 1;
-			continue;
-		}
-		line_width += glyph_metrics.advance_width(charmap.map(ch)) + spacing;
-	}
-	max_width = max_width.max(line_width);
-
-	Some([max_width, line_height * lines as f32 - metrics.leading])
-}
-
-/// Rasterize a text block; `paint.matrix` maps the block (centered on its
-/// origin) to canvas pixels.
-pub(crate) fn draw_text(img: &mut ImageBuffer<Rgba<u8>, Vec<u8>>, text: &TextObject, paint: &compositor::Paint) {
-	let (canvas_width, canvas_height) = img.dimensions();
-	if text.text.is_empty() || text.font_size <= 0.0 {
-		return;
-	}
-
-	let Some(font_data) = font_bytes(&text.font_path) else {
-		log::warn!("Failed to load font: {}", text.font_path);
-		return;
-	};
-	let Some(font) = FontRef::from_index(font_data.as_ref(), 0) else {
-		log::warn!("Invalid font file: {}", text.font_path);
-		return;
-	};
-
-	let matrix = paint.matrix;
-	if matrix.determinant().abs() < 1e-12 {
-		return;
-	}
-	// scale>1 のままグリフ画素を拡大して round すると隙間（縞模様）が空く。
-	// 大きい軸のスケールをフォントサイズに焼き込み、残差の線形変換は |post|<=1 にする。
-	let bake = matrix.max_scale().max(1e-6);
-	let render_size = (text.font_size * bake).max(1.0);
-	// 焼き込み済みのレイアウト座標 → キャンバス
-	let post = matrix.then_apply(nade_core::Affine::scale(1.0 / bake, 1.0 / bake));
-
-	let fill_a = (text.fill_color[3] * paint.opacity).clamp(0.0, 1.0);
-	if fill_a <= 0.0 {
-		return;
-	}
-	let fill = [
-		text.fill_color[0].clamp(0.0, 1.0) * fill_a,
-		text.fill_color[1].clamp(0.0, 1.0) * fill_a,
-		text.fill_color[2].clamp(0.0, 1.0) * fill_a,
-		fill_a,
-	];
-
-	let metrics = font.metrics(&[]).scale(render_size);
-	let glyph_metrics = font.glyph_metrics(&[]).scale(render_size);
-	let charmap = font.charmap();
-	let line_height = metrics.ascent + metrics.descent + metrics.leading;
-
-	struct LaidOutGlyph {
-		id: GlyphId,
-		x: f32,
-		baseline_y: f32,
-	}
-
-	let mut glyphs = Vec::new();
-	let mut pen_x = 0.0_f32;
-	let mut line_y = 0.0_f32;
-	let mut line_width = 0.0_f32;
-	let mut max_line_width = 0.0_f32;
-	let mut line_count = 1_u32;
-
-	for ch in text.text.chars() {
-		if ch == '\n' {
-			max_line_width = max_line_width.max(line_width);
-			pen_x = 0.0;
-			line_width = 0.0;
-			line_y += line_height;
-			line_count += 1;
-			continue;
-		}
-
-		let glyph_id = charmap.map(ch);
-		glyphs.push(LaidOutGlyph {
-			id: glyph_id,
-			x: pen_x,
-			baseline_y: line_y,
-		});
-		let advance = glyph_metrics.advance_width(glyph_id) + text.spacing * bake;
-		pen_x += advance;
-		line_width = pen_x;
-	}
-	max_line_width = max_line_width.max(line_width);
-
-	if glyphs.is_empty() {
-		return;
-	}
-
-	let total_height = line_height * line_count as f32 - metrics.leading;
-	let origin_x = -max_line_width / 2.0;
-	let origin_y = -total_height / 2.0 + metrics.ascent;
-
-	// 残差スケールと回転はグリフのアウトラインに焼き込む。ラスタライズ後の画素を
-	// 変形すると、縮小時は同じ画素へ何度も書き込むだけの無駄な計算になり（非等倍
-	// スケールでは軸比に比例して悪化する）、拡大時は round で隙間が空く。
-	// zeno は out.x = p.x*xx + p.y*yx, out.y = p.x*xy + p.y*yy で、y は上向き。
-	// 画面の y は下向きなので、y を反転した基底で線形部分を渡す。
-	let outline_transform = ZenoTransform {
-		xx: post.a,
-		xy: -post.b,
-		yx: -post.c,
-		yy: post.d,
-		x: 0.0,
-		y: 0.0,
-	};
-	let needs_transform = (post.a - 1.0).abs() > f32::EPSILON
-		|| post.b.abs() > f32::EPSILON
-		|| post.c.abs() > f32::EPSILON
-		|| (post.d - 1.0).abs() > f32::EPSILON;
-
-	let mut context = ScaleContext::new();
-	let mut scaler = context.builder(font).size(render_size).hint(true).build();
-
-	let sources = [Source::Outline];
-	let mut render = Render::new(&sources);
-	render.format(Format::Alpha);
-	if needs_transform {
-		render.transform(Some(outline_transform));
-	}
-
-	let stride = canvas_width as usize * 4;
-	let pixels: &mut [u8] = img;
-	// グリフ間でマスクバッファを使い回す。`render_into` は resize で伸ばした分しか
-	// ゼロ埋めしないため、前のグリフの残りが混ざらないよう毎回空にする。
-	let mut mask = GlyphMask::new();
-
-	for glyph in glyphs {
-		mask.data.clear();
-		if !render.render_into(&mut scaler, glyph.id, &mut mask) {
-			continue;
-		}
-
-		let placement = mask.placement;
-		if placement.width == 0 || placement.height == 0 {
-			continue;
-		}
-
-		// グリフ原点（ベースライン）をキャンバス座標へ。マスクは既に最終的な
-		// 画面サイズなので、あとは整数オフセットでブリットするだけ。
-		let pen_x = origin_x + glyph.x;
-		let pen_y = origin_y + glyph.baseline_y;
-		let [screen_x, screen_y] = post.apply([pen_x, pen_y]);
-		let dest_x = screen_x.round() as i32 + placement.left;
-		let dest_y = screen_y.round() as i32 - placement.top;
-
-		let gx_start = (-dest_x).clamp(0, placement.width as i32) as u32;
-		let gy_start = (-dest_y).clamp(0, placement.height as i32) as u32;
-		let gx_end = placement
-			.width
-			.min((canvas_width as i32 - dest_x).clamp(0, placement.width as i32) as u32);
-		let gy_end = placement
-			.height
-			.min((canvas_height as i32 - dest_y).clamp(0, placement.height as i32) as u32);
-
-		for gy in gy_start..gy_end {
-			let mask_row = (gy * placement.width) as usize;
-			let dest_row = (dest_y + gy as i32) as usize * stride;
-			for gx in gx_start..gx_end {
-				let alpha = mask.data[mask_row + gx as usize];
-				if alpha == 0 {
-					continue;
-				}
-
-				let coverage = f32::from(alpha) / 255.0;
-				let offset = dest_row + (dest_x + gx as i32) as usize * 4;
-				compositor::composite(
-					&mut pixels[offset..offset + 4],
-					fill.map(|channel| channel * coverage),
-					paint.blend,
-				);
-			}
-		}
-	}
-}
-
 /// レンダラー構造体
 ///
 /// エンコーダーと連携してフレームをレンダリング・エンコードします。
@@ -541,7 +328,8 @@ mod tests {
 		assert!(single[0] > 48.0 && single[1] > 30.0);
 		assert!((double[0] - single[0]).abs() < 0.01);
 		assert!(double[1] > single[1] * 1.8);
-		assert!((spaced[0] - single[0] - 50.0).abs() < 0.01);
+		// Tracking follows every character except the last one of a line.
+		assert!((spaced[0] - single[0] - 40.0).abs() < 0.01, "{spaced:?} vs {single:?}");
 		assert!(measure_text(&rubik_path(), "", 48.0, 0.0).is_none());
 	}
 

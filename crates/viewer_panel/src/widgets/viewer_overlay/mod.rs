@@ -103,6 +103,7 @@ mod tests {
 			matrix: transform.local_matrix(),
 			parent: Affine::IDENTITY,
 			size: [80.0, 20.0],
+			bounds_offset: [0.0, 0.0],
 			anchor: [0.0, 0.0],
 			scale: [1.0, 1.0],
 		}
@@ -113,6 +114,29 @@ mod tests {
 		assert!(layer(0.0).contains([135.0, 50.0], 0.0));
 		assert!(!layer(90.0).contains([135.0, 50.0], 0.0));
 		assert!(layer(90.0).contains([100.0, 85.0], 0.0));
+	}
+
+	#[test]
+	fn offset_bounds_move_hit_testing_and_handles() {
+		// Left-aligned text: the box starts at the layer origin and runs right.
+		let text = LayerBox {
+			bounds_offset: [40.0, 0.0],
+			..layer(0.0)
+		};
+		assert!(text.contains([175.0, 50.0], 0.0));
+		assert!(!text.contains([95.0, 50.0], 0.0));
+		assert_eq!(text.handle_local([-1.0, -1.0]), [0.0, -10.0]);
+		assert_eq!(text.handle_local([1.0, 0.0]), [80.0, 0.0]);
+		assert_eq!(text.corners()[0], [100.0, 40.0]);
+		assert_eq!(text.corners()[2], [180.0, 60.0]);
+
+		// Rotation pivots on the layer origin, not on the box center.
+		let rotated = LayerBox {
+			bounds_offset: [40.0, 0.0],
+			..layer(90.0)
+		};
+		assert!(rotated.contains([100.0, 125.0], 0.0));
+		assert!(!rotated.contains([100.0, 45.0], 0.5));
 	}
 
 	#[test]

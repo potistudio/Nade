@@ -18,6 +18,6 @@ nade_encoder.workspace = true
 env_logger.workspace = true
 log.workspace = true
 nade_media.workspace = true
+nade_typography.workspace = true
 image = "0.25.10"
 rayon = "1.12.0"
-swash = "0.2.10"
