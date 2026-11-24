@@ -103,6 +103,7 @@ use nade_typography::model::appearance::{
 };
 use nade_typography::model::document::EvaluatedText;
 use nade_typography::model::paragraph::BoxMode;
+use nade_typography::paint::{ClusterSelection, TextCoverage};
 
 /// Underline center below the baseline, in em.
 const UNDERLINE_OFFSET_EM: f32 = 0.12;
@@ -216,6 +217,24 @@ pub fn render_text_layer_cached(
 	canvas: [u32; 2],
 	masks: Option<&GlyphMaskCache>,
 ) -> Option<TextLayer> {
+	render_text_coverage(layout, evaluated, &TextCoverage::all(), matrix, canvas, masks)
+}
+
+/// [`render_text_layer_cached`] restricted to `coverage`: only the glyphs, strokes and
+/// decorations of its clusters, and the background boxes only when it includes them. Fills
+/// and gradients are still laid over the whole text (a gradient runs on across nodes), and
+/// animators are evaluated over every cluster, so the nodes of a [`TextPaintList`] add up to
+/// the whole layer where they do not overlap.
+///
+/// [`TextPaintList`]: nade_typography::TextPaintList
+pub fn render_text_coverage(
+	layout: &TextLayout,
+	evaluated: &EvaluatedText,
+	coverage: &TextCoverage,
+	matrix: &Affine,
+	canvas: [u32; 2],
+	masks: Option<&GlyphMaskCache>,
+) -> Option<TextLayer> {
 	let inverse = matrix.inverse()?;
 	let map = ScreenMap::new(inverse);
 	let canvas_rect = [
@@ -243,6 +262,9 @@ pub fn render_text_layer_cached(
 		.glyphs
 		.iter()
 		.map(|glyph| {
+			if !coverage.clusters.contains(glyph.cluster_index) {
+				return None;
+			}
 			let animated = animated(glyph);
 			if glyph_opacity(animated) <= 0.0 {
 				// Fully transparent (e.g. not yet typed): neither fill nor strokes.
@@ -289,8 +311,12 @@ pub fn render_text_layer_cached(
 			}
 		})
 		.collect();
-	let boxes = background_boxes(layout, evaluated);
-	let decorations = decoration_segments(layout, &base, animation);
+	let boxes = if coverage.background {
+		background_boxes(layout, evaluated)
+	} else {
+		Vec::new()
+	};
+	let decorations = decoration_segments(layout, &base, animation, &coverage.clusters);
 
 	// Tight canvas regions: glyph ink + stroke reach (both where the animators put them), and
 	// that plus decorations (both clipped to the clip rect) plus the background boxes for the
@@ -1246,7 +1272,8 @@ fn background_boxes(layout: &TextLayout, evaluated: &EvaluatedText) -> Vec<Rect>
 /// and block offset are those of its baseline / center axis span through the animated matrix,
 /// and it is weighted by the cluster's opacity (whitespace by the smaller opacity of its
 /// neighbors too, so a gap is only decorated between visible characters). Clusters merge only
-/// with equal opacity and block offset; fully transparent clusters are not decorated.
+/// with equal opacity and block offset; fully transparent clusters are not decorated. Only the
+/// `selection` is decorated (the rest of the line belongs to other paint nodes).
 ///
 /// [`TextDecoration::thickness`]: nade_typography::model::style::TextDecoration::thickness
 /// [`TextDecoration::color`]: nade_typography::model::style::TextDecoration::color
@@ -1254,6 +1281,7 @@ fn decoration_segments(
 	layout: &TextLayout,
 	base: &Shader,
 	animation: Option<&[GlyphEvalTransform]>,
+	selection: &ClusterSelection,
 ) -> Vec<DecorationSegment> {
 	#[derive(Clone, Copy, PartialEq)]
 	enum Kind {
@@ -1368,7 +1396,8 @@ fn decoration_segments(
 					Kind::Strikethrough => decoration.strikethrough,
 				};
 				let opacity = opacities.get(offset).copied().unwrap_or(1.0);
-				let item = (enabled && opacity > 0.0).then(|| {
+				let selected = selection.contains(first_index + offset);
+				let item = (enabled && opacity > 0.0 && selected).then(|| {
 					let thickness = if decoration.thickness.is_finite() && decoration.thickness > 0.0 {
 						decoration.thickness
 					} else {
@@ -2326,5 +2355,53 @@ mod tests {
 				preset.name
 			);
 		}
+	}
+
+	#[test]
+	fn split_coverage_adds_up_to_the_whole_layer() {
+		let mut text = document("AB CD", 48.0, TextAppearance::default());
+		text.default_style.tracking = 400.0;
+		text.default_style.decoration.underline = true;
+		text.appearance.add_stroke(stroke(BLUE, 2.0));
+		text.appearance.background.enabled = true;
+		text.appearance.background.color = [0.0, 0.0, 0.0, 0.5];
+		let whole = render(&text, 512);
+		let evaluated = text.evaluate(0.0);
+		let canvas = [512, 512];
+		let count = whole.layout.clusters.len();
+		let front = TextCoverage {
+			clusters: ClusterSelection::Only((0..2).collect()),
+			background: true,
+		};
+		let back = TextCoverage {
+			clusters: ClusterSelection::Only((2..count).collect()),
+			background: false,
+		};
+		let parts = [front, back].map(|coverage| {
+			render_text_coverage(&whole.layout, &evaluated, &coverage, &whole.matrix, canvas, None).expect("part")
+		});
+		// "AB" and " CD" never touch, so painting one over the other is the whole layer, except
+		// where the underline segments abut (one merged segment vs. two anti-aliased ends).
+		let mut differing = 0;
+		let [left, top, right, bottom] = whole.layer.rect();
+		for y in top..bottom {
+			for x in left..right {
+				let [front, back] = [parts[0].pixel(x, y), parts[1].pixel(x, y)];
+				let sum: [f32; 4] = std::array::from_fn(|channel| back[channel] + front[channel] * (1.0 - back[3]));
+				let expected = whole.at(x, y);
+				if (0..4).any(|channel| (sum[channel] - expected[channel]).abs() > 1e-3) {
+					differing += 1;
+				}
+			}
+		}
+		assert!(differing <= 8, "{differing} pixels differ");
+		// The back part has no background box and only its own glyphs.
+		let alpha: f32 = parts[1].pixels.iter().map(|pixel| pixel[3]).sum();
+		assert!(alpha < whole.total_alpha());
+		let first = &whole.layout.glyphs[0];
+		let ink = nade_typography::layout::glyph_ink_bounds(first).unwrap();
+		let [x, y] = whole.canvas(ink.center());
+		assert_eq!(parts[1].pixel(x, y)[3], 0.0, "A belongs to the front part only");
+		assert!(parts[0].pixel(x, y)[3] > 0.0);
 	}
 }

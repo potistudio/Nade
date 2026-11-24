@@ -16,5 +16,5 @@ pub mod rasterizer;
 pub use cache::{DEFAULT_GLYPH_MASK_BYTES, DEFAULT_GLYPH_MASK_ENTRIES, GlyphMaskCache, MAX_CACHED_MASK_BYTES};
 pub use rasterizer::{
 	GlyphMask, MaskStyle, TextLayer, composite_mask, glyph_outline, rasterize_glyph_mask, rasterize_text_to_rgba,
-	render_text_layer, render_text_layer_cached,
+	render_text_coverage, render_text_layer, render_text_layer_cached,
 };

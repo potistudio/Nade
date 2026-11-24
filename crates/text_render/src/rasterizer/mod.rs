@@ -40,7 +40,7 @@ mod layer;
 mod shader;
 mod shape;
 
-pub use layer::{TextLayer, render_text_layer, render_text_layer_cached};
+pub use layer::{TextLayer, render_text_coverage, render_text_layer, render_text_layer_cached};
 
 /// Alpha coverage (`0..=255`) of one glyph, positioned on the canvas.
 ///
