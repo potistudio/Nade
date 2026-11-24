@@ -3160,11 +3160,15 @@ impl NadeApp {
 	fn handle_key_press(&mut self, input: KeyInput) -> Task<Message> {
 		let time = self.current_model.preview.time;
 		let outcome = self.with_inline_text(|edit, document| {
-			// 未処理のキーが届いた = 他の入力欄ではなくキャンバスのテキストを打っている
-			edit.ime_suspended = false;
-			let caret = (edit.cursor, edit.anchor);
+			// アフィニティだけの移動 (1 文字の RTL 境界など) もキャレット移動として数える
+			let caret = (edit.caret(), edit.anchor);
 			let outcome = edit.handle_key(document, |document| layout_document(document, time), &input);
-			(outcome, caret != (edit.cursor, edit.anchor))
+			if outcome != KeyOutcome::Shortcut {
+				// エディタが処理したキー = 他の入力欄ではなくキャンバスのテキストを打っている
+				// (ショートカットは focus_viewer と同じく IME の中断を解かない)
+				edit.ime_suspended = false;
+			}
+			(outcome, caret != (edit.caret(), edit.anchor))
 		});
 		let moved = outcome.as_ref().is_some_and(|(_, moved)| *moved);
 		if outcome
