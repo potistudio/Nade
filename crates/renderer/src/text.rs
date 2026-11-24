@@ -1,8 +1,8 @@
-//! Text layers: `nade_typography` layout + glyph masks composited onto the canvas.
+//! Text layers: `nade_typography` layout + layered offscreen rendering, composited onto the canvas.
 
 use image::RgbaImage;
 use nade_typography::{
-	EvaluatedText, FontCatalog, GlyphMask, Rect, TextDocument, WHITE, for_each_text_mask, layout_text,
+	EvaluatedText, FontCatalog, Rect, TextDocument, TextLayer, WHITE, layout_text, render_text_layer,
 };
 use rayon::prelude::*;
 
@@ -26,13 +26,14 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 
 /// Draws a text layer; `paint.matrix` maps layer px to canvas px.
 ///
-/// Every glyph mask is first composited (source-over, premultiplied) into a scratch buffer
-/// covering just the text, which is then blended onto the canvas once with `paint.opacity` and
-/// `paint.blend`. Overlapping glyphs and stroke / fill layers therefore never darken each other
-/// when the layer is semi-transparent or uses a blend mode.
+/// [`render_text_layer`] paints the background box, strokes, fill and decorations into one
+/// tight premultiplied offscreen covering just the visible part of the text, which is then
+/// blended onto the canvas once with `paint.opacity` and `paint.blend`. Overlapping glyphs,
+/// strokes and boxes therefore never darken each other when the layer is semi-transparent or
+/// uses a blend mode.
 pub(crate) fn draw_text(image: &mut RgbaImage, evaluated: &EvaluatedText, paint: &Paint) {
 	let opacity = paint.opacity.clamp(0.0, 1.0);
-	if opacity <= 0.0 || evaluated.text.is_empty() {
+	if opacity <= 0.0 {
 		return;
 	}
 	let determinant = paint.matrix.determinant();
@@ -40,132 +41,34 @@ pub(crate) fn draw_text(image: &mut RgbaImage, evaluated: &EvaluatedText, paint:
 		return;
 	}
 	let layout = layout_text(evaluated, FontCatalog::global());
-	if layout.glyphs.is_empty() {
-		return;
-	}
-
-	let (canvas_width, canvas_height) = image.dimensions();
-	let canvas = [0, 0, canvas_width as i32, canvas_height as i32];
-	let mut masks: Vec<(GlyphMask, [f32; 4])> = Vec::new();
-	let mut region: Option<[i32; 4]> = None;
-	for_each_text_mask(&layout, evaluated, &paint.matrix, |mask, color| {
-		let Some(clipped) = intersect(mask_rect(mask), canvas) else {
-			return;
-		};
-		region = Some(region.map_or(clipped, |region| union(region, clipped)));
-		masks.push((mask.clone(), color));
-	});
-	let Some([x0, y0, x1, y1]) = region else {
+	let Some(layer) = render_text_layer(&layout, evaluated, &paint.matrix, [image.width(), image.height()]) else {
 		return;
 	};
+	blend_onto(image, &layer, opacity, paint.blend);
+}
 
-	let mut scratch = Scratch::new(x0, y0, x1, y1);
-	for (mask, color) in &masks {
-		scratch.composite(mask, *color);
+/// Blends the offscreen onto the canvas with the layer opacity and blend mode.
+fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: nade_core::BlendMode) {
+	if layer.left < 0 || layer.top < 0 || layer.width == 0 {
+		return;
 	}
-	scratch.blend_onto(image, opacity, paint.blend);
-}
-
-/// `[left, top, right, bottom)` canvas pixels of a mask.
-fn mask_rect(mask: &GlyphMask) -> [i32; 4] {
-	[
-		mask.left,
-		mask.top,
-		mask.left + mask.width as i32,
-		mask.top + mask.height as i32,
-	]
-}
-
-fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
-	let rect = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
-	(rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
-}
-
-fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-	[a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-}
-
-/// Premultiplied RGBA (0..1) offscreen covering canvas pixels `[x0, x1) × [y0, y1)`.
-struct Scratch {
-	x0: i32,
-	y0: i32,
-	width: usize,
-	height: usize,
-	pixels: Vec<[f32; 4]>,
-}
-
-impl Scratch {
-	fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
-		let width = (x1 - x0) as usize;
-		let height = (y1 - y0) as usize;
-		Self {
-			x0,
-			y0,
-			width,
-			height,
-			pixels: vec![[0.0; 4]; width * height],
-		}
-	}
-
-	/// Source-over of straight `color` through `mask`.
-	fn composite(&mut self, mask: &GlyphMask, color: [f32; 4]) {
-		let alpha = color[3].clamp(0.0, 1.0);
-		if alpha <= 0.0 {
-			return;
-		}
-		let premultiplied = [
-			color[0].clamp(0.0, 1.0) * alpha,
-			color[1].clamp(0.0, 1.0) * alpha,
-			color[2].clamp(0.0, 1.0) * alpha,
-			alpha,
-		];
-		let bounds = [
-			self.x0,
-			self.y0,
-			self.x0 + self.width as i32,
-			self.y0 + self.height as i32,
-		];
-		let Some([x_start, y_start, x_end, y_end]) = intersect(mask_rect(mask), bounds) else {
-			return;
-		};
-		for y in y_start..y_end {
-			let mask_row = (y - mask.top) as usize * mask.width as usize;
-			let row = (y - self.y0) as usize * self.width;
-			for x in x_start..x_end {
-				let coverage = mask.data[mask_row + (x - mask.left) as usize];
-				if coverage == 0 {
+	let stride = image.width() as usize * 4;
+	let (x0, y0, width) = (layer.left as usize, layer.top as usize, layer.width as usize);
+	let pixels: &mut [u8] = image;
+	pixels
+		.par_chunks_mut(stride)
+		.skip(y0)
+		.take(layer.height as usize)
+		.zip(layer.pixels.par_chunks(width))
+		.for_each(|(row, source)| {
+			for (x, color) in source.iter().enumerate() {
+				if color[3] <= 0.0 {
 					continue;
 				}
-				let coverage = f32::from(coverage) / 255.0;
-				let pixel = &mut self.pixels[row + (x - self.x0) as usize];
-				let keep = 1.0 - premultiplied[3] * coverage;
-				for channel in 0..4 {
-					pixel[channel] = premultiplied[channel] * coverage + pixel[channel] * keep;
-				}
+				let offset = (x0 + x) * 4;
+				compositor::composite(&mut row[offset..offset + 4], color.map(|c| c * opacity), blend);
 			}
-		}
-	}
-
-	/// Blends the offscreen onto the canvas with the layer opacity and blend mode.
-	fn blend_onto(&self, image: &mut RgbaImage, opacity: f32, blend: nade_core::BlendMode) {
-		let stride = image.width() as usize * 4;
-		let (x0, y0, width) = (self.x0 as usize, self.y0 as usize, self.width);
-		let pixels: &mut [u8] = image;
-		pixels
-			.par_chunks_mut(stride)
-			.skip(y0)
-			.take(self.height)
-			.zip(self.pixels.par_chunks(width))
-			.for_each(|(row, source)| {
-				for (x, color) in source.iter().enumerate() {
-					if color[3] <= 0.0 {
-						continue;
-					}
-					let offset = (x0 + x) * 4;
-					compositor::composite(&mut row[offset..offset + 4], color.map(|c| c * opacity), blend);
-				}
-			});
-	}
+		});
 }
 
 #[cfg(test)]
@@ -264,5 +167,85 @@ mod tests {
 		};
 		let image = crate::render_scene(&scene);
 		assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
+	}
+
+	#[test]
+	fn layered_appearance_composites_once_at_half_opacity() {
+		use nade_typography::{TextAppearance, TextBackground, TextStroke};
+		let white = [1.0, 1.0, 1.0, 1.0];
+		let mut document = nade_typography::TextDocument::new("OOO");
+		document.default_style.font_size = 96.0;
+		document.default_style.tracking = -400.0;
+		document.appearance = TextAppearance {
+			strokes: vec![
+				TextStroke {
+					color: white,
+					width: 6.0,
+					..TextStroke::default()
+				},
+				TextStroke {
+					color: white,
+					width: 12.0,
+					..TextStroke::default()
+				},
+			],
+			background: TextBackground {
+				enabled: true,
+				color: white,
+				..TextBackground::default()
+			},
+			..TextAppearance::default()
+		};
+		let image = crate::render_scene(&text_scene(document, 0.5));
+		let peak = image.pixels().map(|pixel| pixel[0]).max().unwrap_or(0);
+		assert!(
+			(126..=129).contains(&peak),
+			"background, strokes and fill overlap: {peak}"
+		);
+		// The background plate fills the whole box evenly.
+		let lit = image.pixels().filter(|pixel| pixel[0] >= 126).count();
+		assert!(lit > 2_000, "{lit}");
+	}
+
+	#[test]
+	fn gradient_fill_varies_across_one_glyph() {
+		use nade_typography::{FillStyle, GradientScope, GradientStop};
+		let mut document = nade_typography::TextDocument::new("W");
+		document.default_style.font_size = 160.0;
+		document.appearance.fill = FillStyle::LinearGradient {
+			angle_deg: 0.0,
+			stops: vec![
+				GradientStop::new(0.0, [1.0, 0.0, 0.0, 1.0]),
+				GradientStop::new(1.0, [0.0, 0.0, 1.0, 1.0]),
+			],
+			scope: GradientScope::Block,
+		};
+		let image = crate::render_scene(&text_scene(document, 1.0));
+		let lit: Vec<(u32, [u8; 4])> = image
+			.enumerate_pixels()
+			.filter(|(_, _, pixel)| u16::from(pixel[0]) + u16::from(pixel[2]) > 200)
+			.map(|(x, _, pixel)| (x, pixel.0))
+			.collect();
+		let left = lit.iter().min_by_key(|(x, _)| *x).unwrap().1;
+		let right = lit.iter().max_by_key(|(x, _)| *x).unwrap().1;
+		assert!(left[0] > left[2] + 100, "left {left:?}");
+		assert!(right[2] > right[0] + 100, "right {right:?}");
+	}
+
+	#[test]
+	fn area_background_renders_without_text() {
+		use nade_typography::{BoxMode, OverflowMode};
+		let mut document = nade_typography::TextDocument::new("");
+		document.paragraph.box_mode = BoxMode::Area {
+			width: 80.0,
+			height: 40.0,
+			overflow: OverflowMode::Visible,
+		};
+		document.appearance.background.enabled = true;
+		document.appearance.background.color = [1.0, 1.0, 1.0, 1.0];
+		document.appearance.background.padding = [0.0; 4];
+		let image = crate::render_scene(&text_scene(document, 1.0));
+		let [min_x, min_y, max_x, max_y] = lit_bounds(&image).expect("plate pixels");
+		assert_eq!((max_x - min_x + 1, max_y - min_y + 1), (80, 40));
 	}
 }

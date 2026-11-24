@@ -39,6 +39,7 @@ use crate::model::font::{FontSpec, FontVariationAxisValue};
 use crate::model::paragraph::{
 	BlockAlign, BoxMode, LineBreakMode, LineHeightMode, OverflowMode, ParagraphStyle, TextAlign, WritingMode,
 };
+use crate::model::style::TextDecoration;
 pub use crate::shaper::GlyphOrientation;
 use crate::shaper::{
 	ShapeContext, ShapedLine, StyleTable, effective_variations, sanitize_size, shape_line, skrifa_location,
@@ -255,6 +256,10 @@ pub struct LaidOutCluster {
 	/// In a tate-chu-yoko unit the first cluster carries the slot, the others only what follows
 	/// the unit (last cluster) or nothing.
 	pub inline_advance: f32,
+	/// Style font size of the cluster (after [`OverflowMode::ShrinkToFit`] scaling), px.
+	pub font_size: f32,
+	/// Underline / strikethrough of the cluster's style.
+	pub decoration: TextDecoration,
 }
 
 impl LaidOutCluster {
@@ -718,6 +723,7 @@ fn build_layout(
 				visual_bounds = Some(visual_bounds.map_or(ink, |visual| visual.union(&ink)));
 			}
 			let byte = pending_cluster.byte_range.start;
+			let style = styles.style_at(byte);
 			clusters.push(LaidOutCluster {
 				byte_range: pending_cluster.byte_range.clone(),
 				grapheme_index: index.grapheme_index(byte),
@@ -730,6 +736,8 @@ fn build_layout(
 				glyph_range: first_glyph..glyphs.len(),
 				inline_pos: pending_cluster.inline_pos,
 				inline_advance: pending_cluster.inline_advance,
+				font_size: sanitize_size(style.font_size),
+				decoration: style.decoration,
 			});
 		}
 		layout_bounds = Some(layout_bounds.map_or(line_bounds, |bounds| bounds.union(&line_bounds)));

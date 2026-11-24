@@ -1,4 +1,5 @@
-//! Glyph outline rasterization with `skrifa` outlines and `zeno` coverage masks.
+//! Glyph outline rasterization with `skrifa` outlines and `zeno` coverage masks, and the layered
+//! offscreen compositor of whole text layers ([`render_text_layer`]).
 //!
 //! Coordinate conventions:
 //! * `skrifa` outlines are +Y up; layer-local and canvas space are +Y down. The outline pen flips
@@ -20,9 +21,15 @@ use zeno::{Command, Fill, Join, Mask, Point, Stroke, Style, Transform};
 use nade_core::Affine;
 
 use crate::layout::{LaidOutGlyph, Rect, TextLayout};
-use crate::model::appearance::{FillStyle, PaintOrder, StrokeJoin, StrokePosition};
+use crate::model::appearance::StrokeJoin;
 use crate::model::document::EvaluatedText;
 use crate::shaper::skrifa_location;
+
+mod layer;
+mod shader;
+mod shape;
+
+pub use layer::{TextLayer, render_text_layer};
 
 /// Alpha coverage (`0..=255`) of one glyph, positioned on the canvas.
 ///
@@ -128,80 +135,287 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 	(!pen.commands.is_empty()).then_some(pen.commands)
 }
 
+/// A glyph outline decoded once and placed on the canvas, ready to be rasterized any number of
+/// times (fill, every stroke) without reading the font again.
+///
+/// The outline is stored at `render_size = font_size · bake` (render px, +Y down) and mapped to
+/// canvas px by `residual` (linear, max column scale 1) plus `origin`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedGlyph {
+	commands: Vec<Command>,
+	residual: Affine,
+	origin: [f32; 2],
+	/// Layer px → render px for stroke widths.
+	to_render: f32,
+	/// Layer px of faux bold outline expansion.
+	faux_bold: f32,
+	/// Upper bound of the residual transform's magnification (Frobenius norm).
+	residual_norm: f32,
+	/// Canvas px control box of the outline (faux bold and strokes excluded).
+	pub(crate) bounds: Rect,
+}
+
+/// Shape rasterized from a [`PreparedGlyph`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum GlyphShape {
+	/// Interior, expanded by faux bold.
+	Fill,
+	/// Centered stroke of `width` layer px around the faux bold expanded outline.
+	Stroke {
+		width: f32,
+		join: StrokeJoin,
+		miter_limit: f32,
+	},
+}
+
+impl PreparedGlyph {
+	/// `None` for empty glyphs (spaces), non-positive font sizes and singular transforms.
+	pub(crate) fn new(glyph: &LaidOutGlyph, matrix: &Affine) -> Option<Self> {
+		if !(glyph.font_size.is_finite() && glyph.font_size > 0.0) {
+			return None;
+		}
+		let glyph_linear = glyph.linear_transform();
+		let linear = Affine {
+			tx: 0.0,
+			ty: 0.0,
+			..*matrix
+		}
+		.then_apply(glyph_linear);
+		let determinant = linear.determinant();
+		if !determinant.is_finite() || determinant.abs() < 1e-12 {
+			return None;
+		}
+		let bake = linear.max_scale();
+		if !(bake.is_finite() && bake > 1e-6) {
+			return None;
+		}
+		let render_size = glyph.font_size * bake;
+		let residual = linear.then_apply(Affine::scale(1.0 / bake, 1.0 / bake));
+		let origin = matrix.apply([glyph.x, glyph.y]);
+		if !(origin[0].is_finite() && origin[1].is_finite()) {
+			return None;
+		}
+		let commands = glyph_outline(glyph, render_size)?;
+		let control = Rect::from_points(commands.iter().flat_map(command_points))?;
+		let placed = Affine {
+			tx: origin[0],
+			ty: origin[1],
+			..residual
+		};
+		let bounds = Rect::from_points(
+			[
+				[control.min_x, control.min_y],
+				[control.max_x, control.min_y],
+				[control.max_x, control.max_y],
+				[control.min_x, control.max_y],
+			]
+			.map(|corner| placed.apply(corner)),
+		)?;
+		// Layer px → render (outline) px for widths: the residual transform scales stroke widths
+		// too (`Stroke::scale`), so divide out the glyph's own scale and multiply in the bake.
+		let glyph_scale = glyph_linear.determinant().abs().sqrt().max(1e-6);
+		Some(Self {
+			commands,
+			residual,
+			origin,
+			to_render: bake / glyph_scale,
+			faux_bold: glyph.faux_bold.max(0.0),
+			residual_norm: (residual.a * residual.a
+				+ residual.b * residual.b
+				+ residual.c * residual.c
+				+ residual.d * residual.d)
+				.sqrt(),
+			bounds,
+		})
+	}
+
+	/// Canvas px the shape can reach beyond [`Self::bounds`] (stroke half width, miter spikes,
+	/// faux bold, anti-aliasing).
+	pub(crate) fn reach(&self, shape: GlyphShape) -> f32 {
+		let (half_width, spike) = match shape {
+			GlyphShape::Fill => (self.faux_bold, 1.0),
+			GlyphShape::Stroke {
+				width,
+				join,
+				miter_limit,
+			} => (
+				0.5 * width.max(0.0) + self.faux_bold,
+				if join == StrokeJoin::Miter {
+					miter_limit.max(1.0)
+				} else {
+					1.0
+				},
+			),
+		};
+		half_width * self.to_render * self.residual_norm * spike + 2.0
+	}
+
+	/// `zeno` stroke / fill styles of `shape` (a faux bold fill is the fill plus a round stroke).
+	fn styles(&self, shape: GlyphShape) -> Option<(Style<'static>, Option<Style<'static>>)> {
+		match shape {
+			GlyphShape::Fill => {
+				let bold = (self.faux_bold > 0.0).then(|| {
+					let mut stroke = Stroke::new(2.0 * self.faux_bold * self.to_render);
+					stroke.join(Join::Round);
+					Style::Stroke(stroke)
+				});
+				Some((Style::Fill(Fill::NonZero), bold))
+			}
+			GlyphShape::Stroke {
+				width,
+				join,
+				miter_limit,
+			} => {
+				let width = width.max(0.0) + 2.0 * self.faux_bold;
+				if !(width.is_finite() && width > 0.0) {
+					return None;
+				}
+				let mut stroke = Stroke::new(width * self.to_render);
+				stroke.join(zeno_join(join)).miter_limit(miter_limit.max(1.0));
+				Some((Style::Stroke(stroke), None))
+			}
+		}
+	}
+
+	fn transform(&self, shift: [f32; 2]) -> Transform {
+		// zeno: out.x = x·xx + y·yx + x0, out.y = x·xy + y·yy + y0. Both spaces are +Y down here.
+		Transform::new(
+			self.residual.a,
+			self.residual.b,
+			self.residual.c,
+			self.residual.d,
+			self.origin[0] + shift[0],
+			self.origin[1] + shift[1],
+		)
+	}
+
+	/// Rasterizes `shape` with its own tight placement.
+	fn render_mask(&self, shape: GlyphShape) -> Option<GlyphMask> {
+		let (style, extra) = self.styles(shape)?;
+		let transform = Some(self.transform([0.0, 0.0]));
+		let render = |style: Style<'_>| -> GlyphMask {
+			let (data, placement) = Mask::new(&self.commands).style(style).transform(transform).render();
+			GlyphMask {
+				width: placement.width,
+				height: placement.height,
+				left: placement.left,
+				top: placement.top,
+				data,
+			}
+		};
+		let mask = render(style);
+		let mask = match extra {
+			Some(extra) => mask.union_max(&render(extra)),
+			None => mask,
+		};
+		(!mask.is_empty()).then_some(mask)
+	}
+
+	/// Rasterizes `shape`, moved by `shift` canvas px, into the canvas pixels `[x0, x1) × [y0, y1)`
+	/// only (`area`), max-merging coverage into `target` (row major over `target_rect`).
+	/// `on_raise(index)` is called for every target pixel whose coverage this glyph raised.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn rasterize_into(
+		&self,
+		shape: GlyphShape,
+		shift: [f32; 2],
+		area: [i32; 4],
+		target_rect: [i32; 4],
+		target: &mut [u8],
+		buffers: &mut RasterBuffers,
+		mut on_raise: impl FnMut(usize),
+	) {
+		let Some((style, extra)) = self.styles(shape) else {
+			return;
+		};
+		let reach = self.reach(shape);
+		let bounds = Rect::new(
+			self.bounds.min_x + shift[0] - reach,
+			self.bounds.min_y + shift[1] - reach,
+			self.bounds.max_x + shift[0] + reach,
+			self.bounds.max_y + shift[1] + reach,
+		);
+		let Some([x0, y0, x1, y1]) = intersect(pixel_rect(&bounds), area) else {
+			return;
+		};
+		let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
+		let target_width = (target_rect[2] - target_rect[0]) as usize;
+		let local = [shift[0] - x0 as f32, shift[1] - y0 as f32];
+		for style in std::iter::once(style).chain(extra) {
+			buffers.mask.clear();
+			buffers.mask.resize(width * height, 0);
+			Mask::with_scratch(&self.commands, &mut buffers.scratch)
+				.style(style)
+				.transform(Some(self.transform(local)))
+				.size(width as u32, height as u32)
+				.render_into(&mut buffers.mask, None);
+			for row in 0..height {
+				let source = &buffers.mask[row * width..(row + 1) * width];
+				let start = (y0 - target_rect[1]) as usize + row;
+				let start = start * target_width + (x0 - target_rect[0]) as usize;
+				for (column, value) in source.iter().enumerate() {
+					let index = start + column;
+					if *value > target[index] {
+						target[index] = *value;
+						on_raise(index);
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Reusable per-glyph mask memory.
+#[derive(Default)]
+pub(crate) struct RasterBuffers {
+	mask: Vec<u8>,
+	scratch: zeno::Scratch,
+}
+
+fn command_points(command: &Command) -> impl Iterator<Item = [f32; 2]> {
+	let points: [Option<Point>; 3] = match *command {
+		Command::MoveTo(point) | Command::LineTo(point) => [Some(point), None, None],
+		Command::QuadTo(control, point) => [Some(control), Some(point), None],
+		Command::CurveTo(first, second, point) => [Some(first), Some(second), Some(point)],
+		Command::Close => [None, None, None],
+	};
+	points.into_iter().flatten().map(|point| [point.x, point.y])
+}
+
+/// Canvas pixels `[left, top, right, bottom)` touched by `rect` (rounded outward).
+pub(crate) fn pixel_rect(rect: &Rect) -> [i32; 4] {
+	let clamp = |value: f32| value.clamp(-1.0e9, 1.0e9) as i32;
+	[
+		clamp(rect.min_x.floor()),
+		clamp(rect.min_y.floor()),
+		clamp(rect.max_x.ceil()),
+		clamp(rect.max_y.ceil()),
+	]
+}
+
+/// Overlap of two pixel rects, `None` when empty.
+pub(crate) fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+	let rect = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+	(rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+}
+
 /// Rasterizes one glyph through `matrix` (layer px → canvas px). `None` for empty glyphs
 /// (spaces), non-positive font sizes and singular transforms.
 pub fn rasterize_glyph_mask(glyph: &LaidOutGlyph, matrix: &Affine, style: MaskStyle) -> Option<GlyphMask> {
-	if !(glyph.font_size.is_finite() && glyph.font_size > 0.0) {
-		return None;
-	}
-	let glyph_linear = glyph.linear_transform();
-	let linear = Affine {
-		tx: 0.0,
-		ty: 0.0,
-		..*matrix
-	}
-	.then_apply(glyph_linear);
-	let determinant = linear.determinant();
-	if !determinant.is_finite() || determinant.abs() < 1e-12 {
-		return None;
-	}
-	let bake = linear.max_scale();
-	if !(bake.is_finite() && bake > 1e-6) {
-		return None;
-	}
-	let render_size = glyph.font_size * bake;
-	let residual = linear.then_apply(Affine::scale(1.0 / bake, 1.0 / bake));
-	let [origin_x, origin_y] = matrix.apply([glyph.x, glyph.y]);
-	if !(origin_x.is_finite() && origin_y.is_finite()) {
-		return None;
-	}
-	// zeno: out.x = x·xx + y·yx + x0, out.y = x·xy + y·yy + y0. Both spaces are +Y down here.
-	let transform = Transform::new(residual.a, residual.b, residual.c, residual.d, origin_x, origin_y);
-	let commands = glyph_outline(glyph, render_size)?;
-
-	// Layer px → render (outline) px for widths: the residual transform scales stroke widths too
-	// (`Stroke::scale`), so divide out the glyph's own scale and multiply in the bake.
-	let glyph_scale = glyph_linear.determinant().abs().sqrt().max(1e-6);
-	let to_render = bake / glyph_scale;
-	let faux_bold = glyph.faux_bold.max(0.0);
-
-	let render = |style: Style<'_>| -> GlyphMask {
-		let (data, placement) = Mask::new(&commands).style(style).transform(Some(transform)).render();
-		GlyphMask {
-			width: placement.width,
-			height: placement.height,
-			left: placement.left,
-			top: placement.top,
-			data,
-		}
-	};
-
-	let mask = match style {
-		MaskStyle::Fill => {
-			let fill = render(Style::Fill(Fill::NonZero));
-			if faux_bold > 0.0 {
-				let mut stroke = Stroke::new(2.0 * faux_bold * to_render);
-				stroke.join(Join::Round);
-				fill.union_max(&render(Style::Stroke(stroke)))
-			} else {
-				fill
-			}
-		}
+	let prepared = PreparedGlyph::new(glyph, matrix)?;
+	let shape = match style {
+		MaskStyle::Fill => GlyphShape::Fill,
 		MaskStyle::Stroke {
 			width,
 			join,
 			miter_limit,
-		} => {
-			let width = width.max(0.0) + 2.0 * faux_bold;
-			if !(width.is_finite() && width > 0.0) {
-				return None;
-			}
-			let mut stroke = Stroke::new(width * to_render);
-			stroke.join(zeno_join(join)).miter_limit(miter_limit.max(1.0));
-			render(Style::Stroke(stroke))
-		}
+		} => GlyphShape::Stroke {
+			width,
+			join,
+			miter_limit,
+		},
 	};
-	(!mask.is_empty()).then_some(mask)
+	prepared.render_mask(shape)
 }
 
 fn zeno_join(join: StrokeJoin) -> Join {
@@ -212,166 +426,8 @@ fn zeno_join(join: StrokeJoin) -> Join {
 	}
 }
 
-/// Emits every coverage mask of `layout` in paint order (bottom first), with its straight
-/// (non-premultiplied) RGBA color.
-///
-/// Strokes come from `evaluated.appearance.strokes` (enabled only; earlier entries on top,
-/// `Outside` strokes are rendered at twice the width so the fill hides the inner half; `offset`
-/// moves the stroke in layer px). Fill colors are `CharacterStyle::fill_color` or the fill style;
-/// gradients are sampled once per glyph (at the glyph center, along the gradient direction
-/// across the layout bounds) until per-pixel gradients land with the appearance compositor.
-///
-/// With [`TextLayout::clip_rect`] set, coverage of pixels whose center lies outside the clip
-/// rect (layer px, mapped through `matrix`) is dropped.
-pub fn for_each_text_mask(
-	layout: &TextLayout,
-	evaluated: &EvaluatedText,
-	matrix: &Affine,
-	mut sink: impl FnMut(&GlyphMask, [f32; 4]),
-) {
-	let clip = match layout.clip_rect {
-		None => None,
-		Some(rect) => match matrix.inverse() {
-			Some(inverse) => Some((rect, inverse)),
-			// Singular transform: the clip box has no area on the canvas.
-			None => return,
-		},
-	};
-	let mut sink = |mask: &GlyphMask, color: [f32; 4]| match &clip {
-		None => sink(mask, color),
-		Some((rect, inverse)) => match clip_mask(mask, rect, inverse) {
-			Some(std::borrow::Cow::Borrowed(mask)) => sink(mask, color),
-			Some(std::borrow::Cow::Owned(mask)) => sink(&mask, color),
-			None => {}
-		},
-	};
-	let appearance = &evaluated.appearance;
-	let draw_strokes = |sink: &mut dyn FnMut(&GlyphMask, [f32; 4])| {
-		for stroke in appearance.strokes.iter().rev().filter(|stroke| stroke.enabled) {
-			let width = match stroke.position {
-				StrokePosition::Outside => stroke.width * 2.0,
-				StrokePosition::Center => stroke.width,
-			};
-			if !width.is_finite() || width <= 0.0 || stroke.color[3] <= 0.0 {
-				continue;
-			}
-			let shifted = matrix.then_apply(Affine::translate(stroke.offset[0], stroke.offset[1]));
-			let style = MaskStyle::Stroke {
-				width,
-				join: stroke.join,
-				miter_limit: stroke.miter_limit,
-			};
-			for glyph in &layout.glyphs {
-				if let Some(mask) = rasterize_glyph_mask(glyph, &shifted, style) {
-					sink(&mask, stroke.color);
-				}
-			}
-		}
-	};
-	let draw_fill = |sink: &mut dyn FnMut(&GlyphMask, [f32; 4])| {
-		for glyph in &layout.glyphs {
-			let color = glyph
-				.fill_color
-				.unwrap_or_else(|| sample_fill(&appearance.fill, glyph, &layout.layout_bounds));
-			if color[3] <= 0.0 {
-				continue;
-			}
-			if let Some(mask) = rasterize_glyph_mask(glyph, matrix, MaskStyle::Fill) {
-				sink(&mask, color);
-			}
-		}
-	};
-	match appearance.paint_order {
-		PaintOrder::FillOverStroke => {
-			draw_strokes(&mut sink);
-			draw_fill(&mut sink);
-		}
-		PaintOrder::StrokeOverFill => {
-			draw_fill(&mut sink);
-			draw_strokes(&mut sink);
-		}
-	}
-}
-
-/// `mask` limited to canvas pixels whose center maps (through `inverse`, canvas → layer px)
-/// inside `clip`. Borrowed when the mask lies entirely inside, `None` when nothing is left.
-fn clip_mask<'a>(mask: &'a GlyphMask, clip: &Rect, inverse: &Affine) -> Option<std::borrow::Cow<'a, GlyphMask>> {
-	if mask.is_empty() {
-		return None;
-	}
-	let bounds = mask.bounds();
-	let corners = [
-		[bounds.min_x, bounds.min_y],
-		[bounds.max_x, bounds.min_y],
-		[bounds.max_x, bounds.max_y],
-		[bounds.min_x, bounds.max_y],
-	];
-	// The clip rect is convex and the mapping affine: four corners inside means all inside.
-	if corners.iter().all(|corner| clip.contains(inverse.apply(*corner))) {
-		return Some(std::borrow::Cow::Borrowed(mask));
-	}
-	let mut clipped = mask.clone();
-	let mut any = false;
-	for row in 0..mask.height as usize {
-		for column in 0..mask.width as usize {
-			let value = &mut clipped.data[row * mask.width as usize + column];
-			if *value == 0 {
-				continue;
-			}
-			let center = [
-				(mask.left + column as i32) as f32 + 0.5,
-				(mask.top + row as i32) as f32 + 0.5,
-			];
-			if clip.contains(inverse.apply(center)) {
-				any = true;
-			} else {
-				*value = 0;
-			}
-		}
-	}
-	any.then_some(std::borrow::Cow::Owned(clipped))
-}
-
-/// Fill color of one glyph (per-glyph gradient sample).
-fn sample_fill(fill: &FillStyle, glyph: &LaidOutGlyph, bounds: &Rect) -> [f32; 4] {
-	if let FillStyle::Solid(color) = fill {
-		// Solid fills never need the glyph's ink bounds (an outline read).
-		return *color;
-	}
-	let center = crate::layout::glyph_ink_bounds(glyph).map_or([glyph.x, glyph.y], |rect| rect.center());
-	let t = match fill {
-		FillStyle::Solid(color) => return *color,
-		FillStyle::LinearGradient { angle_deg, .. } => {
-			let (sin, cos) = angle_deg.to_radians().sin_cos();
-			let [cx, cy] = bounds.center();
-			let half_extent = (bounds.width() * cos.abs() + bounds.height() * sin.abs()) * 0.5;
-			if half_extent <= f32::EPSILON {
-				0.5
-			} else {
-				((center[0] - cx) * cos + (center[1] - cy) * sin) / (2.0 * half_extent) + 0.5
-			}
-		}
-		FillStyle::RadialGradient {
-			center: relative,
-			radius,
-			..
-		} => {
-			let origin = [
-				bounds.min_x + relative[0] * bounds.width(),
-				bounds.min_y + relative[1] * bounds.height(),
-			];
-			let radius = radius * bounds.width().max(bounds.height());
-			if radius <= f32::EPSILON {
-				1.0
-			} else {
-				(center[0] - origin[0]).hypot(center[1] - origin[1]) / radius
-			}
-		}
-	};
-	fill.sample(t.clamp(0.0, 1.0))
-}
-
-/// Renders `layout` into a new premultiplied RGBA8 buffer of `width × height` (source-over).
+/// Renders `layout` into a new premultiplied RGBA8 buffer of `width × height` with the full
+/// layered pipeline of [`render_text_layer`] (opacity 1, source-over).
 pub fn rasterize_text_to_rgba(
 	layout: &TextLayout,
 	evaluated: &EvaluatedText,
@@ -380,9 +436,9 @@ pub fn rasterize_text_to_rgba(
 	height: u32,
 ) -> Vec<u8> {
 	let mut pixels = vec![0_u8; width as usize * height as usize * 4];
-	for_each_text_mask(layout, evaluated, matrix, |mask, color| {
-		composite_mask(&mut pixels, width, height, mask, color);
-	});
+	if let Some(layer) = render_text_layer(layout, evaluated, matrix, [width, height]) {
+		layer.composite_onto_rgba8(&mut pixels, width, height, 1.0);
+	}
 	pixels
 }
 
@@ -679,44 +735,6 @@ mod tests {
 		assert_eq!(merged.data, vec![10, 30, 0, 40]);
 		assert_eq!(merged.coverage_at(1, 1), 40);
 		assert_eq!(merged.coverage_at(5, 5), 0);
-	}
-
-	#[test]
-	fn clip_rect_limits_coverage_to_the_area_box() {
-		use crate::model::paragraph::{BoxMode, OverflowMode};
-		let catalog = FontCatalog::with_bundled_only();
-		let mut document = TextDocument::new("WWW");
-		document.default_style.font_size = 96.0;
-		let lay = |overflow: OverflowMode| {
-			let mut document = document.clone();
-			document.paragraph.box_mode = BoxMode::Area {
-				width: 100.0,
-				height: 40.0,
-				overflow,
-			};
-			let evaluated = document.evaluate(0.0);
-			let layout = layout_text(&evaluated, &catalog);
-			let matrix = Affine::translate(200.0, 200.0);
-			let mut masks = Vec::new();
-			for_each_text_mask(&layout, &evaluated, &matrix, |mask, _| masks.push(mask.clone()));
-			(layout, masks)
-		};
-		let (_, visible) = lay(OverflowMode::Visible);
-		let (clipped_layout, clipped) = lay(OverflowMode::Clip);
-		let clip = clipped_layout.clip_rect.expect("clip rect");
-		let total = |masks: &[GlyphMask]| masks.iter().map(GlyphMask::total_coverage).sum::<u64>();
-		assert!(total(&clipped) > 0 && total(&clipped) < total(&visible));
-		for mask in &clipped {
-			for row in 0..mask.height as i32 {
-				for column in 0..mask.width as i32 {
-					let (x, y) = (mask.left + column, mask.top + row);
-					if mask.coverage_at(x, y) > 0 {
-						let layer = [x as f32 + 0.5 - 200.0, y as f32 + 0.5 - 200.0];
-						assert!(clip.contains(layer), "{layer:?} outside {clip:?}");
-					}
-				}
-			}
-		}
 	}
 
 	#[test]

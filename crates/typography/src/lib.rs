@@ -3,7 +3,7 @@
 //! Text layer model (rich text, paragraph layout settings, appearance, animation) and the font
 //! catalog used to resolve it. [`layout_text`] shapes and positions an [`EvaluatedText`]
 //! ([`shaper`] + [`layout`]); [`rasterizer`] turns the resulting [`TextLayout`] into coverage
-//! masks.
+//! masks and composites whole text layers (background, strokes, fill, decorations) offscreen.
 
 pub mod font_catalog;
 pub mod layout;
@@ -20,6 +20,6 @@ pub use layout::{
 };
 pub use model::*;
 pub use rasterizer::{
-	GlyphMask, MaskStyle, composite_mask, for_each_text_mask, glyph_outline, rasterize_glyph_mask,
-	rasterize_text_to_rgba,
+	GlyphMask, MaskStyle, TextLayer, composite_mask, glyph_outline, rasterize_glyph_mask, rasterize_text_to_rgba,
+	render_text_layer,
 };

@@ -791,6 +791,15 @@ pub enum TextFill {
 - **装飾線 (`TextDecoration`)**:
   `kind` (`Underline` / `Strikethrough`), `thickness: Option<f32>`（`None` 時はフォント `post`/`OS/2` テーブル値を採用し、無ければ `font_size * 0.07`）, `offset: f32`, `color: Option<[f32; 4]>`（`None` 時は `fill` 継承）。縦書き時は `Underline` を文字右側の傍線、`Strikethrough` を文字中心軸上の縦線として自動配置する。
 
+### 4.5 実装メモ (M3-a: `nade_typography::rasterizer::render_text_layer`)
+
+- **オフスクリーン**: グリフの制御点ボックス（アウトラインは 1 回だけデコードして `PreparedGlyph` に保持）＋ストローク到達幅（Miter は `miter_limit` 倍）＋オフセット＋装飾線＋座布団を `paint.matrix` で写した矩形をキャンバスにクリップし、その範囲だけの Premultiplied RGBA (`TextLayer`) を確保する。グリフマスクは 1 枚ずつ層サイズの単チャンネルカバレッジへ max 合成し、`Vec<GlyphMask>` は保持しない。`nade_renderer` は完成した `TextLayer` を `paint.opacity` / `paint.blend` で 1 回だけ合成する。
+- **パス順**: 座布団 → (`FillOverStroke` 時) ストローク → 塗り → (`StrokeOverFill` 時) ストローク → 装飾線。`appearance.strokes` は「先頭が最前面（内側）」で、描画ループは末尾（外側・背面）から先頭へ。各ストロークは全グリフを 1 枚のカバレッジに統合してから合成し、`Outside` は層全体の塗りカバレッジで `S · (1 − F)` と抜く（半透明塗り・`StrokeOverFill` でも内側に色が出ない）。
+- **塗り**: 全グリフの塗りカバレッジを統合し、ピクセルごとに最大寄与グリフの `fill_color` 上書き、またはグラデーション（`Block` = `layout_bounds`、`PerLine` = 行 `bounds`、`PerGlyph` = クラスタ `bounds`）を逆行列で求めたローカル座標でサンプリングする。グラデーションは Premultiplied 空間の LUT で補間する。
+- **座布団**: `Block` はエリアテキストでエリア枠、ポイントテキストでは非空行の和集合。`PerLine` は非空行ごと。角は超楕円 (`n = 4`、曲率連続) で、`corner_radius` は各辺から角が消費する長さ。枠線は箱の内側に `border_width` 幅で描く。逆変換の勾配から求めた画面距離で AA するため回転・スキュー後も縁が 1px で滑らか。`clip_rect` ではクリップしない。
+- **装飾線**: 行ごと（行頭・行末の空白は除外）に同じ太さ・色の連続クラスタを 1 本の線に統合。横書きは下線 = ベースライン + `0.12 em`、取り消し線 = ベースライン − `0.35 · ascent`。縦書きは下線 = 列の右側の傍線、取り消し線 = 列の中心軸。太さは `thickness` か `max(em / 14, 1)`、色は `color` → クラスタの `fill_color` → レイヤー塗りの順。
+- **クリップ**: `OverflowMode::Clip` ではストローク・塗り・装飾線をエリア枠で AA クリップする。
+
 ---
 
 ## 5. モーショングラフィックス & リッチテキスト
