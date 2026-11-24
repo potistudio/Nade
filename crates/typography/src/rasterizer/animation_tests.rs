@@ -777,3 +777,106 @@ fn shrink_to_fit_scales_stroke_offsets_and_animated_widths() {
 		"animated width not scaled"
 	);
 }
+
+/// A uniform fade at `opacity` is the un-faded group at `opacity` (no backdrop): every pixel is
+/// `opacity · opaque` within `0.005`, wherever strokes and fills of neighbouring glyphs overlap.
+fn assert_uniform_fade(text: &TextDocument, label: &str) {
+	let opacity = 0.5;
+	let opaque = render_at(text, 0.0);
+	let faded = render_at(
+		&with_animator(text.clone(), |animator| animator.properties.opacity = Some(opacity)),
+		0.0,
+	);
+	assert_eq!(opaque.matrix, faded.matrix, "{label}");
+	let mut checked = 0;
+	for ([x, y], _) in opaque.pixels().chain(faded.pixels()) {
+		let (expected, pixel) = (opaque.at(x, y), faded.at(x, y));
+		for channel in 0..4 {
+			assert!(
+				(pixel[channel] - opacity * expected[channel]).abs() < 0.005,
+				"{label} ({x}, {y}): {pixel:?} vs {opacity} · {expected:?}"
+			);
+		}
+		checked += 1;
+	}
+	assert!(checked > 1000, "{label}: {checked}");
+}
+
+fn outside(color: [f32; 4], width: f32) -> TextStroke {
+	TextStroke {
+		color,
+		width,
+		position: StrokePosition::Outside,
+		..TextStroke::default()
+	}
+}
+
+fn center(color: [f32; 4], width: f32) -> TextStroke {
+	TextStroke {
+		position: StrokePosition::Center,
+		..outside(color, width)
+	}
+}
+
+/// A drop stroke cast onto the neighbouring glyphs fades with them: it never shows through
+/// their half-transparent fills (the neighbour's fill is as opaque as the stroke's glyph).
+#[test]
+fn uniform_fade_of_a_drop_stroke_matches_the_faded_group() {
+	let mut text = document("Subtitle text", 72.0);
+	text.appearance.fill = FillStyle::Solid(WHITE);
+	text.appearance.strokes = vec![TextStroke {
+		offset: [14.0, 10.0],
+		..outside(RED, 3.0)
+	}];
+	assert_uniform_fade(&text, "drop stroke");
+}
+
+/// Tightly overlapping glyphs: every glyph's stroke lies under its neighbours' fills.
+#[test]
+fn uniform_fade_of_overlapping_glyphs_matches_the_faded_group() {
+	for word in ["HHH", "Hello World"] {
+		for (stroke, paint_orders) in [
+			(
+				outside(RED, 6.0),
+				&[PaintOrder::FillOverStroke, PaintOrder::StrokeOverFill][..],
+			),
+			(
+				center(RED, 6.0),
+				&[PaintOrder::FillOverStroke, PaintOrder::StrokeOverFill][..],
+			),
+		] {
+			for paint_order in paint_orders {
+				let mut text = document(word, 96.0);
+				text.default_style.tracking = -250.0;
+				text.appearance.fill = FillStyle::Solid(GREEN);
+				text.appearance.paint_order = *paint_order;
+				text.appearance.strokes = vec![stroke];
+				assert_uniform_fade(&text, &format!("{word} {:?} {paint_order:?}", stroke.position));
+			}
+		}
+	}
+}
+
+/// A double-stroke telop (a thin front stroke over a wide back stroke) fades as one group: the
+/// back stroke never bleeds through the faded front stroke.
+#[test]
+fn uniform_fade_of_nested_strokes_matches_the_faded_group() {
+	for (front, paint_order) in [
+		(outside(RED, 4.0), PaintOrder::FillOverStroke),
+		(outside(RED, 4.0), PaintOrder::StrokeOverFill),
+		(center(RED, 4.0), PaintOrder::FillOverStroke),
+		(center(RED, 4.0), PaintOrder::StrokeOverFill),
+	] {
+		for tracking in [0.0, -250.0] {
+			let mut text = document("Telop", 96.0);
+			text.default_style.tracking = tracking;
+			text.appearance.fill = FillStyle::Solid(WHITE);
+			text.appearance.paint_order = paint_order;
+			text.appearance.strokes = vec![front, outside(BLUE, 10.0)];
+			assert_uniform_fade(
+				&text,
+				&format!("{:?} front, {paint_order:?}, tracking {tracking}", front.position),
+			);
+		}
+	}
+}

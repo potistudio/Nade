@@ -135,11 +135,18 @@ pub struct ParagraphBidi {
 
 impl ParagraphBidi {
 	pub fn new(text: &str) -> Self {
-		let info = BidiInfo::new(text, None);
+		let mut info = BidiInfo::new(text, None);
 		let base_level = info
 			.paragraphs
 			.first()
 			.map_or(Level::ltr(), |paragraph| paragraph.level);
+		// Paragraph separators that are not hard line breaks for layout (U+001C..=U+001E, U+0085)
+		// split UAX #9 paragraphs, and each later segment would pick its own direction from its
+		// first strong character. Layout treats the whole text as one paragraph, so every segment
+		// keeps the first one's level.
+		if info.paragraphs.len() > 1 {
+			info = BidiInfo::new(text, Some(base_level));
+		}
 		Self {
 			levels: info.levels,
 			classes: info.original_classes,
@@ -946,6 +953,23 @@ mod tests {
 		let styles = StyleTable::new(&evaluated);
 		let mut context = ShapeContext::new(catalog);
 		shape_line(&evaluated, &styles, 0..evaluated.text.len(), None, &mut context)
+	}
+
+	#[test]
+	fn paragraph_bidi_keeps_base_level_across_inner_separators() {
+		for separator in ['\u{0085}', '\u{001E}'] {
+			// An LTR paragraph whose segment after the separator starts with a Hebrew letter.
+			let text = format!("ab{separator}\u{05D0}\u{05D1} cd");
+			let bidi = ParagraphBidi::new(&text);
+			assert!(bidi.base_level.is_ltr());
+			let space = text.find(' ').unwrap();
+			// Under its own RTL base the space between Hebrew and Latin would resolve to 1;
+			// under the paragraph's LTR base it stays at 0.
+			assert_eq!(bidi.levels[space], Level::ltr(), "{separator:?}");
+			let line = bidi.line_levels(0..text.len());
+			assert_eq!(line[text.find('c').unwrap()], Level::ltr());
+			assert!(line[text.find('\u{05D0}').unwrap()].is_rtl());
+		}
 	}
 
 	#[test]

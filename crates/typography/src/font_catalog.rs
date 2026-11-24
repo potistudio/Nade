@@ -28,6 +28,17 @@ pub struct FontBytes {
 	mapped: bool,
 }
 
+/// Reads `file` from its start to the end. `len` (the size from its metadata) only sizes the
+/// buffer up front, capped so a bogus size never reserves an unbounded allocation.
+fn read_whole_file(file: &mut std::fs::File, len: u64) -> std::io::Result<Vec<u8>> {
+	use std::io::{Read, Seek, SeekFrom};
+	const MAX_RESERVE: u64 = 256 * 1024 * 1024;
+	file.seek(SeekFrom::Start(0))?;
+	let mut bytes = Vec::with_capacity(usize::try_from(len.min(MAX_RESERVE)).unwrap_or(0));
+	file.read_to_end(&mut bytes)?;
+	Ok(bytes)
+}
+
 impl FontBytes {
 	/// Bytes owned on the heap (tests, fonts built at run time).
 	pub fn from_vec(bytes: Vec<u8>) -> Self {
@@ -47,18 +58,22 @@ impl FontBytes {
 
 	/// Loads the font file at `path`: memory mapped when it is a large file in an OS-managed,
 	/// read-only font directory ([`MIN_MAPPED_FONT_BYTES`], [`is_system_readonly_font_path`]),
-	/// otherwise read onto the heap (also the fallback when mapping fails).
+	/// otherwise read onto the heap (also the fallback when mapping fails). The file is opened
+	/// once; its canonical path only decides whether it may be mapped.
 	pub fn from_file(path: &Path) -> std::io::Result<Self> {
-		let canonical = path.canonicalize()?;
-		let file = std::fs::File::open(&canonical)?;
+		let mut file = std::fs::File::open(path)?;
+		let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
 		let len = file.metadata()?.len();
 		if len < MIN_MAPPED_FONT_BYTES || !is_system_readonly_font_path(&canonical) {
-			return std::fs::read(&canonical).map(Self::from_vec);
+			return read_whole_file(&mut file, len).map(Self::from_vec);
 		}
 		// SAFETY: a mapping is only UB-free while nobody truncates or rewrites the file in place.
-		// It is restricted to the OS font directories above, which only the system (updates and
-		// asset downloads, replacing files by rename, which keeps the mapped inode alive) writes;
-		// user and project font files, which apps and users edit freely, are always heap copies.
+		// Long-lived mappings made here are restricted to files of at least
+		// `MIN_MAPPED_FONT_BYTES` in the read-only OS font directories above, which only the
+		// system (updates and asset downloads, replacing files by rename, which keeps the mapped
+		// inode alive) writes; user and project font files, which apps and users edit freely, are
+		// always heap copies. (`fontdb::Database::with_face_data` maps files on its own, but only
+		// transiently while checking fallback charmaps, never for the lifetime of a `FontBytes`.)
 		match unsafe { memmap2::Mmap::map(&file) } {
 			Ok(map) => Ok(Self {
 				data: Arc::new(map),
@@ -66,7 +81,7 @@ impl FontBytes {
 			}),
 			Err(error) => {
 				log::debug!("Cannot map font {}: {error}; reading it", path.display());
-				std::fs::read(&canonical).map(Self::from_vec)
+				read_whole_file(&mut file, len).map(Self::from_vec)
 			}
 		}
 	}
@@ -615,6 +630,10 @@ impl FontCatalog {
 	/// [`ResolvedFontData::can_draw`] of a primary face. Pure vector faces decide from the
 	/// charmap alone; faces with bitmap / color tables are cached per face and character. Keys are
 	/// the shared byte address, so lookups never clone the face's path.
+	///
+	/// `primary` must be a face resolved by this catalog, whose [`FontBytes`] the catalog keeps
+	/// alive for its whole lifetime: the address key is only unique while those bytes are never
+	/// freed, since a dropped allocation's address can be reused by an unrelated face.
 	pub fn primary_can_draw(&self, primary: &ResolvedFontData, ch: char) -> bool {
 		if !primary.has_glyph(ch) {
 			return false;

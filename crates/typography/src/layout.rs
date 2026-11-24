@@ -394,6 +394,14 @@ struct PendingCluster {
 	/// Tracking and manual kerning included in `inline_advance` on the cluster's visual trailing
 	/// (+inline) side (no tracking after the line's visually last cluster).
 	space_after: f32,
+	/// Tracking the cluster puts before its visual neighbour, px, wherever it ends up on a line
+	/// (`space_after` drops it for the line's visually last cluster). Line breaking adds it
+	/// between the cluster and its logical successor: the gap count of a line is the same in
+	/// either visual order.
+	tracking_gap: f32,
+	/// Manual kerning between the cluster and its logical successor, px, wherever it ends up on
+	/// a line (`space_before` / `space_after` drop it for the line's logical last cluster).
+	manual_kerning: f32,
 	is_whitespace: bool,
 	is_rtl: bool,
 	/// Font extents of the cluster's run (towards the block start / end), baseline shift excluded.
@@ -1016,15 +1024,23 @@ fn wrap_paragraph(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreak
 	let mut lines = Vec::new();
 	let mut start = 0;
 	while start < count {
-		// Longest fitting prefix start..fit_end (trailing spaces never overflow).
+		// Longest fitting prefix start..fit_end (trailing spaces never overflow). Measured in
+		// logical order and independently of the paragraph's visual order: the clusters' own
+		// advances plus one tracking / manual kerning gap between each logically adjacent pair,
+		// none after the line's logical last cluster (the reshaped line drops the tracking after
+		// its visually last cluster and the kerning after its logical last one, the same count).
 		let mut sum = 0.0_f32;
+		let mut pending_gap = 0.0_f32;
 		let mut fit_end = start;
 		while fit_end < count {
 			let cluster = clusters[fit_end];
-			sum += cluster.inline_advance;
-			if !collapsible[fit_end] && sum - cluster.space_after > limit + FIT_EPSILON {
+			let base = cluster.inline_advance - cluster.space_before - cluster.space_after;
+			let width_with_this = sum + pending_gap + base;
+			if !collapsible[fit_end] && width_with_this > limit + FIT_EPSILON {
 				break;
 			}
+			sum = width_with_this;
+			pending_gap = cluster.tracking_gap + cluster.manual_kerning;
 			fit_end += 1;
 		}
 		if fit_end == count {
@@ -1352,6 +1368,8 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				inline_advance: pen - cluster_pen,
 				space_before: 0.0,
 				space_after: 0.0,
+				tracking_gap: 0.0,
+				manual_kerning: 0.0,
 				is_whitespace,
 				is_rtl: run.is_rtl(),
 				ascent: run_ascent,
@@ -1382,18 +1400,25 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 	let mut shift = 0.0_f32;
 	for (index, cluster) in clusters.iter_mut().enumerate() {
 		let em = |value: f32| finite_or(value * shaped.runs[cluster_runs[index]].font_size / 1000.0, 0.0);
-		let tracking = if index + 1 < cluster_count && !cluster.continues_unit() {
-			em(finite_or(shaped.runs[cluster_runs[index]].style.tracking, 0.0))
+		let (tracking_gap, manual_kerning) = if cluster.continues_unit() {
+			(0.0, 0.0)
 		} else {
-			0.0
-		};
-		let manual = if Some(index) != last_logical && !cluster.continues_unit() {
 			let first = kerning.partition_point(|kerning| kerning.byte_offset < cluster.byte_range.start);
-			em(kerning[first..]
+			let manual = kerning[first..]
 				.iter()
 				.take_while(|kerning| kerning.byte_offset < cluster.byte_range.end)
 				.map(|kerning| finite_or(kerning.value, 0.0))
-				.sum())
+				.sum();
+			(
+				em(finite_or(shaped.runs[cluster_runs[index]].style.tracking, 0.0)),
+				em(manual),
+			)
+		};
+		cluster.tracking_gap = tracking_gap;
+		cluster.manual_kerning = manual_kerning;
+		let tracking = if index + 1 < cluster_count { tracking_gap } else { 0.0 };
+		let manual = if Some(index) != last_logical {
+			manual_kerning
 		} else {
 			0.0
 		};
@@ -1545,6 +1570,8 @@ fn place_tate_chu_yoko(
 				inline_advance: if is_first { slot } else { 0.0 },
 				space_before: 0.0,
 				space_after: 0.0,
+				tracking_gap: 0.0,
+				manual_kerning: 0.0,
 				is_whitespace,
 				is_rtl: false,
 				ascent: half_block,
@@ -2660,6 +2687,116 @@ mod tests {
 			.find(|cluster| cluster.byte_range.start == 6)
 			.unwrap();
 		assert!(close(last.bounds.min_x, tracked.lines[0].bounds.min_x));
+	}
+
+	/// Inline span of the glyph advances of the non-space clusters of `line` (the tracking and
+	/// kerning around the line's content excluded).
+	fn content_span(result: &TextLayout, line: usize) -> (f32, f32) {
+		result.clusters[result.lines[line].cluster_range.clone()]
+			.iter()
+			.filter(|cluster| !cluster.is_whitespace)
+			.flat_map(|cluster| &result.glyphs[cluster.glyph_range.clone()])
+			.fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), glyph| {
+				(min.min(glyph.x), max.max(glyph.x + glyph.advance))
+			})
+	}
+
+	/// Every line's content lies inside an area box `width` wide (centered on the origin).
+	fn assert_lines_fit(result: &TextLayout, width: f32) {
+		for line in 0..result.lines.len() {
+			let (min, max) = content_span(result, line);
+			assert!(
+				max - min <= width + 0.5,
+				"{width}: line {line} is {} px wide",
+				max - min
+			);
+			assert!(
+				min >= -width * 0.5 - 0.5 && max <= width * 0.5 + 0.5,
+				"{width}: {min}..{max}"
+			);
+		}
+	}
+
+	/// Wraps of right-to-left area text measure each line in logical order: the visually last
+	/// (logical first) cluster's tracking still separates it from its logical successor, so the
+	/// first line never overflows by one tracking gap.
+	#[test]
+	fn right_to_left_wrap_counts_every_tracking_gap() {
+		let catalog = bundled();
+		let text = "אב גד הו";
+		let tracked = |document: &mut TextDocument| document.default_style.tracking = 500.0;
+		let mut first = horizontal("אב גד");
+		tracked(&mut first);
+		let (min, max) = content_span(&layout(&first, &catalog), 0);
+		let first_width = max - min;
+		assert_eq!(first.default_style.font_size, 48.0);
+		let tracking = 500.0 * 48.0 / 1000.0;
+
+		// Just wide enough: the first two words share the line (no premature wrap).
+		let mut document = area(text, first_width + 1.0, 600.0, OverflowMode::Visible);
+		tracked(&mut document);
+		let result = layout(&document, &catalog);
+		assert_eq!(line_text(&result, text, 0).trim_end(), "אב גד", "{:?}", result.lines);
+		assert_lines_fit(&result, first_width + 1.0);
+		// Narrower than the two words: they no longer share the line, which used to overflow by
+		// the one tracking gap left uncounted.
+		for width in [first_width - tracking * 0.5, first_width - tracking + 1.0] {
+			let mut document = area(text, width, 600.0, OverflowMode::Visible);
+			tracked(&mut document);
+			let result = layout(&document, &catalog);
+			assert_eq!(
+				line_text(&result, text, 0).trim_end(),
+				"אב",
+				"{width}: {:?}",
+				result.lines
+			);
+			assert_lines_fit(&result, width);
+		}
+	}
+
+	/// Manual kerning after a line's logical last cluster opens a gap to the next line, never
+	/// inside it: right-to-left lines neither wrap early (positive) nor overflow (negative).
+	#[test]
+	fn right_to_left_wrap_ignores_kerning_after_the_line_end() {
+		let catalog = bundled();
+		let text = "אב גד הו";
+		let (min, max) = content_span(&layout(&horizontal("אב גד"), &catalog), 0);
+		let first_width = max - min;
+		let dalet = text.find('ד').unwrap();
+		let kerned = |width: f32, at: usize, value: f32| {
+			let mut document = area(text, width, 600.0, OverflowMode::Visible);
+			document.kerning_overrides.push(KerningOverride::new(at, value));
+			layout(&document, &catalog)
+		};
+
+		// ד|" " opens by one em: "אב גד" still shares the first line.
+		let width = first_width + 1.0;
+		let result = kerned(width, dalet, 1000.0);
+		assert_eq!(line_text(&result, text, 0).trim_end(), "אב גד", "{:?}", result.lines);
+		assert_lines_fit(&result, width);
+
+		// ד|" " closes by one em: the content is no narrower, so a narrower box still wraps it.
+		for width in [first_width - 10.0, first_width - 40.0] {
+			let result = kerned(width, dalet, -1000.0);
+			assert_eq!(
+				line_text(&result, text, 0).trim_end(),
+				"אב",
+				"{width}: {:?}",
+				result.lines
+			);
+			assert_lines_fit(&result, width);
+		}
+
+		// Kerning inside the first line counts: א|ב opening by half an em pushes "גד" down.
+		let width = first_width + 1.0;
+		let result = kerned(width, 0, 500.0);
+		assert_eq!(line_text(&result, text, 0).trim_end(), "אב", "{:?}", result.lines);
+		assert_lines_fit(&result, width);
+		// … and closing it by half an em makes room for a narrower box.
+		let width = first_width - 20.0;
+		let result = kerned(width, 0, -500.0);
+		assert_eq!(line_text(&result, text, 0).trim_end(), "אב גד", "{:?}", result.lines);
+		assert_lines_fit(&result, width);
 	}
 
 	#[test]

@@ -557,7 +557,11 @@ impl SourceTextTrack {
 			.keys
 			.get(index + 1)
 			.map_or(f32::INFINITY, |next| next.time - KEY_TIME_EPSILON);
-		self.keys[index].time = time.max(min_time).min(max_time);
+		// Keys closer than twice the epsilon (built through the public `keys` field) leave no
+		// valid slot: keep the key where it is, like `AnimationCurve::set_key`.
+		if min_time <= max_time {
+			self.keys[index].time = time.max(min_time).min(max_time);
+		}
 		true
 	}
 }
@@ -1741,6 +1745,29 @@ mod tests {
 		assert_eq!(texts(&track), vec!["ok"]);
 		let empty: SourceTextTrack = serde_json::from_str("{}").unwrap();
 		assert!(empty.is_empty());
+	}
+
+	#[test]
+	fn source_text_move_key_keeps_key_between_crowded_neighbours() {
+		let key = |time: f32, text: &str| SourceTextKey {
+			time,
+			text: text.into(),
+			spans: Vec::new(),
+		};
+		// Neighbours closer than twice the epsilon: the clamp bounds are inverted.
+		let mut track = SourceTextTrack {
+			keys: vec![
+				key(1.0, "a"),
+				key(1.0 + KEY_TIME_EPSILON * 0.5, "b"),
+				key(1.0 + KEY_TIME_EPSILON, "c"),
+			],
+		};
+		let before = track.keys[1].time;
+		assert!(track.move_key(1, 5.0));
+		assert_eq!(track.keys[1].time, before);
+		assert!(track.move_key(1, -5.0));
+		assert_eq!(track.keys[1].time, before);
+		assert!(track.keys.windows(2).all(|pair| pair[0].time <= pair[1].time));
 	}
 
 	#[test]

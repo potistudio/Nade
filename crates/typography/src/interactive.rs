@@ -282,7 +282,9 @@ impl TextLayout {
 	/// and word boundaries); the result's offset is a char boundary in `0..=text.len()`.
 	///
 	/// Horizontal `Left` / `Right` visit every item edge of the line in screen order, through
-	/// right-to-left runs, so a selection extended by one step covers exactly one grapheme.
+	/// right-to-left runs as well. At a direction boundary two edges share one logical offset
+	/// (told apart by [`Caret`] affinity), so a visual step across a BiDi boundary may jump
+	/// across the logical run rather than changing the logical offset by one grapheme.
 	pub fn move_caret(&self, text: &str, caret: Caret, direction: CursorMove) -> Caret {
 		let offset = snap_char_boundary(text, caret.offset);
 		let caret = Caret { offset, ..caret };
