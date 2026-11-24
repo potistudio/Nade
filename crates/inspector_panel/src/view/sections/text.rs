@@ -943,7 +943,7 @@ fn align_label(align: TextAlign, vertical: bool) -> (&'static str, &'static str)
 }
 
 // ---------------------------------------------------------------------------
-// Character geometry
+// Character transforms
 // ---------------------------------------------------------------------------
 
 fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
@@ -993,7 +993,7 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 	.menu_style(widgets::menu);
 
 	vec![
-		labelled("Text Scale", scale.into()),
+		labelled("Scale", scale.into()),
 		labelled("Baseline", baseline.into()),
 		labelled("Case", case.into()),
 	]
