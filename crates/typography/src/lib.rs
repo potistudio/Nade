@@ -15,7 +15,8 @@ pub use font_catalog::{
 	FontBytes, FontCatalog, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
 };
 pub use layout::{
-	GlyphOrientation, LaidOutCluster, LaidOutGlyph, LaidOutLine, Rect, TextLayout, glyph_ink_bounds, layout_text,
+	GlyphOrientation, LaidOutCluster, LaidOutGlyph, LaidOutLine, MIN_SHRINK_SCALE, Rect, TextLayout, glyph_ink_bounds,
+	layout_text,
 };
 pub use model::*;
 pub use rasterizer::{

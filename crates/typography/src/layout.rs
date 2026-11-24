@@ -9,13 +9,19 @@
 //! The block coordinate of a line is its baseline (horizontal) or its center axis (vertical).
 //! Point text is positioned around the layer origin by [`TextAlign`] (inline axis, per line) and
 //! [`BlockAlign`] (block axis); area text is aligned inside its box, centered on the origin.
-//! Area text does not wrap yet: lines only break at explicit newlines.
+//!
+//! Text is split into paragraphs at `\n`. In area text every paragraph wraps at the box's inline
+//! extent (`width` horizontally, `height` vertically): UAX #14 break opportunities restricted by
+//! Japanese kinsoku (禁則) rules, with push-out (追い出し) and hanging punctuation (ぶら下げ), or
+//! at any grapheme boundary for [`LineBreakMode::Anywhere`]. A word wider than the box is broken
+//! at grapheme boundaries, so every line holds at least one cluster.
 
 use std::ops::Range;
 
 use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
 
 use nade_core::Affine;
@@ -23,11 +29,27 @@ use nade_core::Affine;
 use crate::font_catalog::{FontBytes, FontCatalog, FontKey, ResolvedFontData};
 use crate::model::document::EvaluatedText;
 use crate::model::font::{FontSpec, FontVariationAxisValue};
-use crate::model::paragraph::{BlockAlign, BoxMode, TextAlign, WritingMode};
+use crate::model::paragraph::{
+	BlockAlign, BoxMode, LineBreakMode, LineHeightMode, OverflowMode, ParagraphStyle, TextAlign, WritingMode,
+};
 pub use crate::shaper::GlyphOrientation;
 use crate::shaper::{
 	ShapeContext, ShapedLine, StyleTable, effective_variations, sanitize_size, shape_line, skrifa_location,
 };
+
+/// Smallest uniform scale [`OverflowMode::ShrinkToFit`] applies.
+pub const MIN_SHRINK_SCALE: f32 = 0.1;
+/// Binary search steps of [`OverflowMode::ShrinkToFit`] (precision ≈ 0.9 / 2¹²).
+const SHRINK_ITERATIONS: usize = 12;
+/// Slack for fit comparisons, px.
+const FIT_EPSILON: f32 = 1e-3;
+
+/// Cannot start a line (行頭禁則文字), plus ASCII closing punctuation.
+const KINSOKU_START: &str = "、。，．・：；？！）」』】〉》〕｝］ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー〜‐–—…‥々ゝゞヽヾ゛゜’”.,:;?!)]}";
+/// Cannot end a line (行末禁則文字), plus ASCII opening brackets.
+const KINSOKU_END: &str = "（「『【〈《〔｛［‘“([{";
+/// Punctuation that may hang past the line end (ぶら下げ).
+const HANGING_PUNCTUATION: &str = "、。，．";
 
 /// Axis-aligned rectangle in layer-local px (+Y down).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -200,7 +222,8 @@ pub struct LaidOutCluster {
 	pub word_index: usize,
 	pub line_index: usize,
 	pub is_whitespace: bool,
-	/// Line box slice of the cluster (inline advance × line ascent/descent), layer px.
+	/// Line box slice of the cluster (inline advance × line ascent/descent, grown by the
+	/// cluster's baseline shift), layer px.
 	pub bounds: Rect,
 	/// Middle of the advance on the baseline (horizontal) / center axis (vertical), layer px.
 	pub anchor_point: [f32; 2],
@@ -208,14 +231,18 @@ pub struct LaidOutCluster {
 	pub glyph_range: Range<usize>,
 	/// Start along the inline axis, relative to the line start.
 	pub inline_pos: f32,
-	/// Advance including tracking and manual kerning after the cluster.
+	/// Advance including tracking, manual kerning and justification space after the cluster.
 	pub inline_advance: f32,
 }
 
-/// One line (in this milestone: one `\n`-delimited paragraph).
+/// One line: a `\n`-delimited paragraph, or a soft-wrapped part of one (area text).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaidOutLine {
 	pub line_index: usize,
+	/// Index of the `\n`-delimited paragraph the line belongs to.
+	pub paragraph_index: usize,
+	/// The line ends its paragraph (explicit newline or end of text) rather than at a soft wrap.
+	pub is_hard_break_end: bool,
 	/// Bytes in [`EvaluatedText::text`], without the newline.
 	pub byte_range: Range<usize>,
 	/// Indices into [`TextLayout::clusters`], in visual order.
@@ -225,13 +252,14 @@ pub struct LaidOutLine {
 	pub baseline_or_center: f32,
 	/// Inline coordinate where the line starts (after alignment).
 	pub inline_start: f32,
-	/// Inline length (no trailing tracking).
+	/// Inline length (no trailing tracking; trailing spaces and hanging punctuation included).
 	pub inline_length: f32,
-	/// Extent towards the block start (above the baseline / right of the axis), px.
+	/// Extent towards the block start (above the baseline / right of the axis), px. Font
+	/// metrics only; baseline shifts are reflected in `bounds`.
 	pub ascent: f32,
 	/// Extent towards the block end (below the baseline / left of the axis), px.
 	pub descent: f32,
-	/// Line box, layer px.
+	/// Line box (including baseline-shifted clusters), layer px.
 	pub bounds: Rect,
 }
 
@@ -246,18 +274,34 @@ pub struct TextLayout {
 	pub word_count: usize,
 	/// Union of line boxes (point text) or the area box (area text).
 	pub layout_bounds: Rect,
-	/// Union of glyph ink bounds; `layout_bounds` when nothing has ink.
+	/// Cheap visual extent: union of the boxes of non-whitespace clusters, grown by faux bold;
+	/// `layout_bounds` when nothing is drawn. No glyph outline is read to compute it; see
+	/// [`TextLayout::compute_ink_bounds`] for exact ink bounds.
 	pub visual_bounds: Rect,
 	/// Physical translation applied for block alignment (logical block offset mapped to x / y).
 	pub origin_offset: [f32; 2],
 	/// A requested font was not found or some character is drawn as `.notdef`.
 	pub has_missing_font: bool,
+	/// Area text with [`OverflowMode::Clip`]: drawing is limited to this rect (the area box).
+	pub clip_rect: Option<Rect>,
+	/// Uniform scale applied by [`OverflowMode::ShrinkToFit`]; `1.0` when not shrunk.
+	pub shrink_scale: f32,
 }
 
 impl TextLayout {
 	/// `[width, height]` of [`TextLayout::layout_bounds`].
 	pub fn size(&self) -> [f32; 2] {
 		[self.layout_bounds.width(), self.layout_bounds.height()]
+	}
+
+	/// Exact union of glyph ink bounds (reads every glyph outline); `visual_bounds` when
+	/// nothing has ink.
+	pub fn compute_ink_bounds(&self) -> Rect {
+		self.glyphs
+			.iter()
+			.filter_map(glyph_ink_bounds)
+			.reduce(|a, b| a.union(&b))
+			.unwrap_or(self.visual_bounds)
 	}
 }
 
@@ -279,7 +323,23 @@ struct PendingCluster {
 	glyphs: Range<usize>,
 	inline_pos: f32,
 	inline_advance: f32,
+	/// Tracking and manual kerning included in `inline_advance` (`0` for the line's last cluster).
+	tracking_after: f32,
 	is_whitespace: bool,
+	/// Font extents of the cluster's run (towards the block start / end), baseline shift excluded.
+	ascent: f32,
+	descent: f32,
+	/// Baseline shift towards the block start, px.
+	shift: f32,
+	/// Style font size, for `LineHeightMode::Auto`.
+	font_size: f32,
+}
+
+impl PendingCluster {
+	/// Block extents `(towards start, towards end)` including the baseline shift.
+	fn shifted_extents(&self) -> (f32, f32) {
+		(self.ascent + self.shift, self.descent - self.shift)
+	}
 }
 
 struct PendingLine {
@@ -291,95 +351,224 @@ struct PendingLine {
 	descent: f32,
 	/// Largest font size, for `LineHeightMode::Auto`.
 	font_size: f32,
+	missing_font: bool,
+}
+
+/// A line of the final layout before block positioning.
+struct LineSlot {
+	line: PendingLine,
+	paragraph_index: usize,
+	hard_end: bool,
+	/// Clusters starting at or after this byte hang past the line end (trailing spaces of soft
+	/// wraps, hanging punctuation): excluded from alignment and justification.
+	hang_from: usize,
+}
+
+/// A `\n`-delimited paragraph shaped as a single line.
+struct Paragraph {
+	range: Range<usize>,
+	line: PendingLine,
+	/// Indices into `line.clusters`, in logical (byte) order.
+	logical: Vec<usize>,
+}
+
+/// One wrapped line of a paragraph.
+#[derive(Debug, Clone, PartialEq)]
+struct WrapLine {
+	/// Indices into [`Paragraph::logical`].
+	clusters: Range<usize>,
+	byte_range: Range<usize>,
+	hang_from: usize,
+	hard_end: bool,
+	/// A word had to be broken (or a single cluster is wider than the line).
+	overflow: bool,
+}
+
+/// Area box extents in logical axes.
+#[derive(Debug, Clone, Copy)]
+struct AreaBox {
+	inline: f32,
+	block: f32,
+	overflow: OverflowMode,
+}
+
+impl AreaBox {
+	fn new(paragraph: &ParagraphStyle) -> Option<Self> {
+		let BoxMode::Area {
+			width,
+			height,
+			overflow,
+		} = paragraph.box_mode
+		else {
+			return None;
+		};
+		let clean = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
+		let (width, height) = (clean(width), clean(height));
+		let (inline, block) = if paragraph.writing_mode.is_vertical() {
+			(height, width)
+		} else {
+			(width, height)
+		};
+		Some(Self {
+			inline,
+			block,
+			overflow,
+		})
+	}
+
+	/// Inline limit lines wrap at, `None` when the box has no inline extent.
+	fn wrap_limit(&self) -> Option<f32> {
+		(self.inline > 0.0).then_some(self.inline)
+	}
 }
 
 /// Lays out `evaluated` with fonts from `catalog`.
+///
+/// Never reads glyph outlines (see [`TextLayout::compute_ink_bounds`]).
 pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayout {
+	let mut context = ShapeContext::new(catalog);
+	let area = AreaBox::new(&evaluated.paragraph);
+	let styles = StyleTable::new(evaluated);
+	let paragraphs = shape_paragraphs(evaluated, &styles, &mut context);
+
+	if let Some(area) = area
+		&& area.overflow == OverflowMode::ShrinkToFit
+		&& area.inline > 0.0
+		&& area.block > 0.0
+	{
+		let scale = shrink_scale(&evaluated.text, &paragraphs, &evaluated.paragraph, area);
+		if scale < 1.0 {
+			let scaled = scale_evaluated(evaluated, scale);
+			let styles = StyleTable::new(&scaled);
+			let paragraphs = shape_paragraphs(&scaled, &styles, &mut context);
+			let mut layout = build_layout(&scaled, &styles, &mut context, paragraphs, Some(area));
+			layout.shrink_scale = scale;
+			return layout;
+		}
+	}
+	build_layout(evaluated, &styles, &mut context, paragraphs, area)
+}
+
+fn shape_paragraphs(evaluated: &EvaluatedText, styles: &StyleTable, context: &mut ShapeContext<'_>) -> Vec<Paragraph> {
+	let vertical = evaluated.paragraph.writing_mode.is_vertical();
+	line_ranges(&evaluated.text)
+		.into_iter()
+		.map(|range| {
+			let line = build_line(evaluated, styles, context, range.clone(), vertical);
+			let mut logical: Vec<usize> = (0..line.clusters.len()).collect();
+			logical.sort_by_key(|index| line.clusters[*index].byte_range.start);
+			Paragraph { range, line, logical }
+		})
+		.collect()
+}
+
+/// Shapes and places `range` (no `\n`) as one line; empty lines get a strut.
+fn build_line(
+	evaluated: &EvaluatedText,
+	styles: &StyleTable,
+	context: &mut ShapeContext<'_>,
+	range: Range<usize>,
+	vertical: bool,
+) -> PendingLine {
+	let shaped = shape_line(evaluated, styles, range.clone(), context);
+	let mut line = place_line(shaped, evaluated, vertical);
+	if line.shaped.runs.is_empty() {
+		// Empty line: a strut from the style the line would be typed in.
+		let style = styles.style_at(range.start);
+		let font = context.resolve_font(&style.font);
+		line.missing_font |= font.is_missing;
+		let size = sanitize_size(style.font_size);
+		let (ascent, descent) = if vertical {
+			(size * 0.5, size * 0.5)
+		} else {
+			let scale = sanitize_scale(style.vertical_scale);
+			let (ascent, descent) = font_extents(&font.data, size, &style.font);
+			(ascent * scale, descent * scale)
+		};
+		line.ascent = ascent;
+		line.descent = descent;
+		line.font_size = size;
+	}
+	line
+}
+
+fn build_layout(
+	evaluated: &EvaluatedText,
+	styles: &StyleTable,
+	context: &mut ShapeContext<'_>,
+	paragraphs: Vec<Paragraph>,
+	area: Option<AreaBox>,
+) -> TextLayout {
 	let text = evaluated.text.as_str();
 	let paragraph = &evaluated.paragraph;
 	let mode = paragraph.writing_mode;
 	let vertical = mode.is_vertical();
-	let styles = StyleTable::new(evaluated);
-	let mut context = ShapeContext::new(catalog);
 	let index = TextIndex::new(text);
+	let wrap_limit = area.and_then(|area| area.wrap_limit());
 
-	let mut has_missing_font = false;
-	let mut pending: Vec<PendingLine> = Vec::new();
-	for range in line_ranges(text) {
-		let shaped = shape_line(evaluated, &styles, range.clone(), &mut context);
-		has_missing_font |= shaped.missing_font;
-		let mut line = place_line(shaped, evaluated, vertical);
-		if line.shaped.runs.is_empty() {
-			// Empty line: a strut from the style the line would be typed in.
-			let style = styles.style_at(range.start);
-			let font = context.resolve_font(&style.font);
-			has_missing_font |= font.is_missing;
-			let size = sanitize_size(style.font_size);
-			let (ascent, descent) = if vertical {
-				(size * 0.5, size * 0.5)
-			} else {
-				font_extents(&font.data, size, &style.font)
-			};
-			line.ascent = ascent * if vertical { 1.0 } else { style.vertical_scale };
-			line.descent = descent * if vertical { 1.0 } else { style.vertical_scale };
-			line.font_size = size;
+	// Wrap paragraphs into lines; wrapped lines are reshaped on their own (BiDi reordering and
+	// contextual shaping are per line).
+	let mut slots: Vec<LineSlot> = Vec::with_capacity(paragraphs.len());
+	for (paragraph_index, shaped) in paragraphs.into_iter().enumerate() {
+		let wraps = match wrap_limit {
+			Some(limit) => wrap_paragraph(text, &shaped, limit, paragraph.line_break),
+			None => vec![whole_paragraph(&shaped)],
+		};
+		if let [only] = wraps.as_slice() {
+			slots.push(LineSlot {
+				hang_from: only.hang_from,
+				hard_end: true,
+				paragraph_index,
+				line: shaped.line,
+			});
+			continue;
 		}
-		pending.push(line);
+		for wrap in wraps {
+			slots.push(LineSlot {
+				line: build_line(evaluated, styles, context, wrap.byte_range.clone(), vertical),
+				paragraph_index,
+				hard_end: wrap.hard_end,
+				hang_from: wrap.hang_from,
+			});
+		}
 	}
 
-	// Block positions: first line at 0, then line pitch + paragraph spacing.
-	let mut blocks = Vec::with_capacity(pending.len());
+	// Justification: soft-wrapped lines of area text stretch to the box's inline extent.
+	if paragraph.alignment == TextAlign::Justify
+		&& let Some(limit) = wrap_limit
+	{
+		for slot in slots.iter_mut().filter(|slot| !slot.hard_end) {
+			justify_line(&mut slot.line, slot.hang_from, limit, text);
+		}
+	}
+
+	// Block positions: first line at 0, then line pitch (+ paragraph spacing after a paragraph).
+	let mut blocks = Vec::with_capacity(slots.len());
 	let mut block = 0.0_f32;
-	for (line_index, line) in pending.iter().enumerate() {
+	for (line_index, slot) in slots.iter().enumerate() {
 		if line_index > 0 {
-			block += paragraph.line_height.resolve(line.font_size) + paragraph.paragraph_spacing;
+			block += line_pitch(paragraph, slot.line.font_size, slots[line_index - 1].hard_end);
 		}
 		blocks.push(block);
 	}
-	let block_min = pending
-		.iter()
-		.zip(&blocks)
-		.map(|(line, block)| block - line.ascent)
-		.fold(f32::INFINITY, f32::min);
-	let block_max = pending
-		.iter()
-		.zip(&blocks)
-		.map(|(line, block)| block + line.descent)
-		.fold(f32::NEG_INFINITY, f32::max);
-	let first_baseline = blocks.first().copied().unwrap_or(0.0);
-	let first_ascent = pending.first().map_or(0.0, |line| line.ascent);
+	let (first, last) = (&slots[0].line, &slots[slots.len() - 1].line);
+	let first_top = blocks[0] - first.ascent;
+	let last_bottom = blocks[blocks.len() - 1] + last.descent;
 
-	let area = match paragraph.box_mode {
-		BoxMode::Point => None,
-		BoxMode::Area { width, height, .. } => {
-			let (width, height) = (width.max(0.0), height.max(0.0));
-			Some(if vertical { (height, width) } else { (width, height) })
-		}
-	};
+	// Anchored on the first line's top (Start), the first baseline (FirstBaseline) or the last
+	// line's bottom (End), so adding lines never moves the anchored edge.
 	let block_offset = match area {
 		None => match paragraph.block_alignment {
-			BlockAlign::Start => -block_min,
-			BlockAlign::Center => -(block_min + block_max) * 0.5,
-			BlockAlign::End => -block_max,
-			BlockAlign::FirstBaseline => -first_baseline,
+			BlockAlign::Start => -first_top,
+			BlockAlign::Center => -(first_top + last_bottom) * 0.5,
+			BlockAlign::End => -last_bottom,
+			BlockAlign::FirstBaseline => -blocks[0],
 		},
-		Some((_, block_limit)) => {
-			let top = -block_limit * 0.5;
-			match paragraph.block_alignment {
-				BlockAlign::Start => top - block_min,
-				BlockAlign::Center => -(block_min + block_max) * 0.5,
-				BlockAlign::End => block_limit * 0.5 - block_max,
-				BlockAlign::FirstBaseline => top + first_ascent - first_baseline,
-			}
-		}
-	};
-	let inline_start_for = |length: f32| match (area, paragraph.alignment) {
-		(None, TextAlign::Start | TextAlign::Justify) => 0.0,
-		(None, TextAlign::Center) => -length * 0.5,
-		(None, TextAlign::End) => -length,
-		(Some((limit, _)), TextAlign::Start | TextAlign::Justify) => -limit * 0.5,
-		(Some(_), TextAlign::Center) => -length * 0.5,
-		(Some((limit, _)), TextAlign::End) => limit * 0.5 - length,
+		Some(area) => match paragraph.block_alignment {
+			BlockAlign::Start | BlockAlign::FirstBaseline => -area.block * 0.5 - first_top,
+			BlockAlign::Center => -(first_top + last_bottom) * 0.5,
+			BlockAlign::End => area.block * 0.5 - last_bottom,
+		},
 	};
 	let physical = |inline: f32, block: f32| -> [f32; 2] { if vertical { [-block, inline] } else { [inline, block] } };
 	let logical_rect = |inline: Range<f32>, block: Range<f32>| -> Rect {
@@ -390,22 +579,33 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 		}
 	};
 
-	let mut lines = Vec::with_capacity(pending.len());
+	let mut lines = Vec::with_capacity(slots.len());
 	let mut clusters = Vec::new();
 	let mut glyphs: Vec<LaidOutGlyph> = Vec::new();
 	let mut layout_bounds: Option<Rect> = None;
-	for (line_index, (line, block)) in pending.into_iter().zip(blocks).enumerate() {
+	let mut visual_bounds: Option<Rect> = None;
+	let mut has_missing_font = false;
+	for (line_index, (slot, block)) in slots.into_iter().zip(blocks).enumerate() {
+		let line = slot.line;
+		has_missing_font |= line.missing_font;
 		let baseline = block + block_offset;
-		let inline_start = inline_start_for(line.inline_length);
+		let (content_start, content_end) = content_extent(&line, slot.hang_from);
+		let inline_start = match (area, paragraph.alignment) {
+			(None, TextAlign::Start | TextAlign::Justify) => -content_start,
+			(Some(area), TextAlign::Start | TextAlign::Justify) => -area.inline * 0.5 - content_start,
+			(_, TextAlign::Center) => -(content_start + content_end) * 0.5,
+			(None, TextAlign::End) => -content_end,
+			(Some(area), TextAlign::End) => area.inline * 0.5 - content_end,
+		};
 		let line_block = baseline - line.ascent..baseline + line.descent;
-		let line_bounds = logical_rect(inline_start..inline_start + line.inline_length, line_block.clone());
-		layout_bounds = Some(layout_bounds.map_or(line_bounds, |bounds| bounds.union(&line_bounds)));
+		let mut line_bounds = logical_rect(inline_start..inline_start + line.inline_length, line_block.clone());
 
 		let cluster_start = clusters.len();
 		let glyph_start = glyphs.len();
 		for pending_cluster in &line.clusters {
 			let cluster_index = clusters.len();
 			let first_glyph = glyphs.len();
+			let mut faux_bold = 0.0_f32;
 			for pending_glyph in &line.glyphs[pending_cluster.glyphs.clone()] {
 				let run = &line.shaped.runs[pending_glyph.run];
 				let style = &run.style;
@@ -414,6 +614,8 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 				} else {
 					[inline_start + pending_glyph.inline, baseline + pending_glyph.cross]
 				};
+				let glyph_bold = finite_or(style.faux_bold, 0.0).max(0.0);
+				faux_bold = faux_bold.max(glyph_bold);
 				glyphs.push(LaidOutGlyph {
 					font_key: run.font.key.clone(),
 					font_bytes: run.font.data.clone(),
@@ -425,9 +627,12 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 					y,
 					advance: pending_glyph.advance,
 					rotation_deg: pending_glyph.rotation_deg,
-					scale_xy: [style.horizontal_scale, style.vertical_scale],
-					faux_bold: style.faux_bold.max(0.0),
-					faux_italic: style.faux_italic,
+					scale_xy: [
+						sanitize_scale(style.horizontal_scale),
+						sanitize_scale(style.vertical_scale),
+					],
+					faux_bold: glyph_bold,
+					faux_italic: finite_or(style.faux_italic, 0.0),
 					cluster_index,
 					line_index,
 					fill_color: style.fill_color,
@@ -437,6 +642,14 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 				debug_assert_eq!(pending_glyph.cluster, pending_cluster.byte_range.start);
 			}
 			let inline = inline_start + pending_cluster.inline_pos;
+			let (ascent, descent) = pending_cluster.shifted_extents();
+			let cluster_block = baseline - line.ascent.max(ascent)..baseline + line.descent.max(descent);
+			let bounds = logical_rect(inline..inline + pending_cluster.inline_advance, cluster_block);
+			line_bounds = line_bounds.union(&bounds);
+			if !pending_cluster.is_whitespace && !pending_cluster.glyphs.is_empty() {
+				let ink = bounds.expand(faux_bold);
+				visual_bounds = Some(visual_bounds.map_or(ink, |visual| visual.union(&ink)));
+			}
 			let byte = pending_cluster.byte_range.start;
 			clusters.push(LaidOutCluster {
 				byte_range: pending_cluster.byte_range.clone(),
@@ -444,15 +657,18 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 				word_index: index.word_index(byte),
 				line_index,
 				is_whitespace: pending_cluster.is_whitespace,
-				bounds: logical_rect(inline..inline + pending_cluster.inline_advance, line_block.clone()),
+				bounds,
 				anchor_point: physical(inline + pending_cluster.inline_advance * 0.5, baseline),
 				glyph_range: first_glyph..glyphs.len(),
 				inline_pos: pending_cluster.inline_pos,
 				inline_advance: pending_cluster.inline_advance,
 			});
 		}
+		layout_bounds = Some(layout_bounds.map_or(line_bounds, |bounds| bounds.union(&line_bounds)));
 		lines.push(LaidOutLine {
 			line_index,
+			paragraph_index: slot.paragraph_index,
+			is_hard_break_end: slot.hard_end,
 			byte_range: line.shaped.range.clone(),
 			cluster_range: cluster_start..clusters.len(),
 			glyph_range: glyph_start..glyphs.len(),
@@ -466,17 +682,15 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 	}
 
 	let layout_bounds = match area {
-		Some((inline_limit, block_limit)) => logical_rect(
-			-inline_limit * 0.5..inline_limit * 0.5,
-			-block_limit * 0.5..block_limit * 0.5,
+		Some(area) => logical_rect(
+			-area.inline * 0.5..area.inline * 0.5,
+			-area.block * 0.5..area.block * 0.5,
 		),
 		None => layout_bounds.unwrap_or_default(),
 	};
-	let visual_bounds = glyphs
-		.iter()
-		.filter_map(glyph_ink_bounds)
-		.reduce(|a, b| a.union(&b))
-		.unwrap_or(layout_bounds);
+	let clip_rect = area
+		.is_some_and(|area| area.overflow == OverflowMode::Clip)
+		.then_some(layout_bounds);
 
 	TextLayout {
 		writing_mode: mode,
@@ -485,10 +699,354 @@ pub fn layout_text(evaluated: &EvaluatedText, catalog: &FontCatalog) -> TextLayo
 		glyphs,
 		word_count: index.word_count(),
 		layout_bounds,
-		visual_bounds,
+		visual_bounds: visual_bounds.unwrap_or(layout_bounds),
 		origin_offset: physical(0.0, block_offset),
 		has_missing_font,
+		clip_rect,
+		shrink_scale: 1.0,
 	}
+}
+
+/// Distance from the previous line's block position to this line's.
+fn line_pitch(paragraph: &ParagraphStyle, font_size: f32, after_paragraph_end: bool) -> f32 {
+	let pitch = paragraph.line_height.resolve(font_size);
+	let pitch = finite_or(pitch, LineHeightMode::default().resolve(font_size));
+	if after_paragraph_end {
+		pitch + finite_or(paragraph.paragraph_spacing, 0.0)
+	} else {
+		pitch
+	}
+}
+
+/// Inline span `(start, end)` of the line's non-hanging clusters, relative to the line start
+/// (trailing tracking excluded). `(0, 0)` when everything hangs.
+fn content_extent(line: &PendingLine, hang_from: usize) -> (f32, f32) {
+	line.clusters
+		.iter()
+		.filter(|cluster| cluster.byte_range.start < hang_from)
+		.map(|cluster| {
+			(
+				cluster.inline_pos,
+				cluster.inline_pos + cluster.inline_advance - cluster.tracking_after,
+			)
+		})
+		.reduce(|(start, end), (cluster_start, cluster_end)| (start.min(cluster_start), end.max(cluster_end)))
+		.unwrap_or((0.0, 0.0))
+}
+
+/// Stretches a soft-wrapped line to `target` px: extra space goes to the word spaces between
+/// the line's first and last visible clusters, or (no word spaces, e.g. Japanese) evenly to the
+/// gaps between its clusters. Hanging clusters keep their advance.
+fn justify_line(line: &mut PendingLine, hang_from: usize, target: f32, text: &str) {
+	let (start, end) = content_extent(line, hang_from);
+	let remaining = target - (end - start);
+	if remaining.is_nan() || remaining <= FIT_EPSILON {
+		return;
+	}
+	let content: Vec<usize> = (0..line.clusters.len())
+		.filter(|index| line.clusters[*index].byte_range.start < hang_from)
+		.collect();
+	if content.len() < 2 {
+		return;
+	}
+	let visible = |index: &&usize| !line.clusters[**index].is_whitespace;
+	let first_visible = content.iter().find(visible).copied();
+	let last_visible = content.iter().rev().find(visible).copied();
+	let mut expand = vec![false; line.clusters.len()];
+	if let (Some(first), Some(last)) = (first_visible, last_visible) {
+		for index in content.iter().copied().filter(|index| (first..last).contains(index)) {
+			let cluster = &line.clusters[index];
+			if is_word_space(&text[cluster.byte_range.clone()]) {
+				expand[index] = true;
+			}
+		}
+	}
+	if !expand.contains(&true) {
+		for index in &content[..content.len() - 1] {
+			expand[*index] = true;
+		}
+	}
+	let per_gap = remaining / expand.iter().filter(|flag| **flag).count() as f32;
+	let mut shift = 0.0_f32;
+	for (index, cluster) in line.clusters.iter_mut().enumerate() {
+		cluster.inline_pos += shift;
+		for glyph in &mut line.glyphs[cluster.glyphs.clone()] {
+			glyph.inline += shift;
+		}
+		if expand[index] {
+			cluster.inline_advance += per_gap;
+			shift += per_gap;
+		}
+	}
+	line.inline_length += shift;
+}
+
+/// `U+0020` / `U+00A0` only (justification opportunities).
+fn is_word_space(cluster: &str) -> bool {
+	!cluster.is_empty() && cluster.chars().all(|ch| matches!(ch, ' ' | '\u{00A0}'))
+}
+
+/// Spaces that hang at a soft wrap and are excluded from alignment.
+fn is_collapsible_space(cluster: &str) -> bool {
+	!cluster.is_empty() && cluster.chars().all(|ch| matches!(ch, ' ' | '\t'))
+}
+
+fn whole_paragraph(paragraph: &Paragraph) -> WrapLine {
+	WrapLine {
+		clusters: 0..paragraph.logical.len(),
+		byte_range: paragraph.range.clone(),
+		hang_from: paragraph.range.end,
+		hard_end: true,
+		overflow: false,
+	}
+}
+
+/// Greedy line breaking of one paragraph at `limit` px.
+///
+/// Per line: take the longest prefix that fits (trailing spaces hang), then break at
+/// 1. a hanging punctuation mark (ぶら下げ) overflowing by one cluster, else
+/// 2. the last allowed break inside the prefix — kinsoku rules remove opportunities, which pushes
+///    the offending characters to the next line (追い出し), else
+/// 3. a break inside the word (at least one cluster), marked as `overflow`.
+fn wrap_paragraph(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreakMode) -> Vec<WrapLine> {
+	let line = &paragraph.line;
+	let clusters: Vec<&PendingCluster> = paragraph.logical.iter().map(|index| &line.clusters[*index]).collect();
+	let count = clusters.len();
+	if count == 0 {
+		return vec![whole_paragraph(paragraph)];
+	}
+	let slice = |cluster: &PendingCluster| &text[cluster.byte_range.clone()];
+	let collapsible: Vec<bool> = clusters
+		.iter()
+		.map(|cluster| is_collapsible_space(slice(cluster)))
+		.collect();
+	let hangable = |index: usize| {
+		mode == LineBreakMode::Normal
+			&& slice(clusters[index])
+				.chars()
+				.next()
+				.is_some_and(|ch| HANGING_PUNCTUATION.contains(ch))
+	};
+
+	// allowed[k]: a line may start at logical cluster k (UAX #14 opportunity, kinsoku permitting).
+	// kinsoku_ok[k]: breaking before k leaves no prohibited character at a line edge.
+	let mut allowed = vec![mode == LineBreakMode::Anywhere; count + 1];
+	let mut kinsoku_ok = vec![true; count + 1];
+	allowed[count] = true;
+	if mode == LineBreakMode::Normal {
+		let paragraph_text = &text[paragraph.range.clone()];
+		let opportunities: Vec<usize> = linebreaks(paragraph_text)
+			.map(|(offset, _)| paragraph.range.start + offset)
+			.collect();
+		for k in 1..count {
+			let start = clusters[k].byte_range.start;
+			let opportunity = opportunities.binary_search(&start).is_ok();
+			let starts_prohibited = slice(clusters[k]).chars().next().is_some_and(is_kinsoku_start);
+			let ends_prohibited = slice(clusters[k - 1]).chars().last().is_some_and(is_kinsoku_end);
+			kinsoku_ok[k] = !starts_prohibited && !ends_prohibited;
+			allowed[k] = opportunity && kinsoku_ok[k];
+		}
+	}
+
+	let byte_at = |k: usize| {
+		if k == 0 {
+			paragraph.range.start
+		} else if k >= count {
+			paragraph.range.end
+		} else {
+			clusters[k].byte_range.start
+		}
+	};
+	let mut lines = Vec::new();
+	let mut start = 0;
+	while start < count {
+		// Longest fitting prefix start..fit_end (trailing spaces never overflow).
+		let mut sum = 0.0_f32;
+		let mut fit_end = start;
+		while fit_end < count {
+			let cluster = clusters[fit_end];
+			sum += cluster.inline_advance;
+			if !collapsible[fit_end] && sum - cluster.tracking_after > limit + FIT_EPSILON {
+				break;
+			}
+			fit_end += 1;
+		}
+		if fit_end == count {
+			lines.push(WrapLine {
+				clusters: start..count,
+				byte_range: byte_at(start)..paragraph.range.end,
+				hang_from: paragraph.range.end,
+				hard_end: true,
+				overflow: false,
+			});
+			break;
+		}
+
+		// Hanging punctuation (with the spaces after it) stays on this line.
+		let hang = |at: usize| -> Option<usize> {
+			if !hangable(at) {
+				return None;
+			}
+			let mut end = at + 1;
+			while end < count && collapsible[end] {
+				end += 1;
+			}
+			allowed[end].then_some(end)
+		};
+		let (end, hang_at, overflow) = if fit_end > start
+			&& let Some(end) = hang(fit_end)
+		{
+			(end, Some(fit_end), false)
+		} else if let Some(end) = (start + 1..=fit_end).rev().find(|k| allowed[*k]) {
+			(end, None, false)
+		} else {
+			// Nothing breakable fits: break inside the word, still keeping prohibited characters
+			// off the line edges when possible (inside the prefix, else overflowing by up to
+			// two clusters), and always taking at least one cluster.
+			let end = (start + 1..=fit_end)
+				.rev()
+				.find(|k| kinsoku_ok[*k])
+				.or_else(|| (fit_end + 1..=(fit_end + 2).min(count)).find(|k| kinsoku_ok[*k]))
+				.unwrap_or(fit_end)
+				.max(start + 1);
+			(end, None, true)
+		};
+
+		let hang_from = match hang_at {
+			Some(at) => byte_at(at),
+			None => {
+				let mut trailing = end;
+				while trailing > start && collapsible[trailing - 1] {
+					trailing -= 1;
+				}
+				if trailing < end {
+					byte_at(trailing)
+				} else {
+					byte_at(end)
+				}
+			}
+		};
+		lines.push(WrapLine {
+			clusters: start..end,
+			byte_range: byte_at(start)..byte_at(end),
+			hang_from,
+			hard_end: end == count,
+			overflow,
+		});
+		start = end;
+	}
+	lines
+}
+
+fn is_kinsoku_start(ch: char) -> bool {
+	KINSOKU_START.contains(ch)
+}
+
+fn is_kinsoku_end(ch: char) -> bool {
+	KINSOKU_END.contains(ch)
+}
+
+/// Largest scale in `[MIN_SHRINK_SCALE, 1]` at which the text fits `area` (the minimum when
+/// nothing fits).
+///
+/// Every layout metric (advances, tracking, font extents, fixed line height, paragraph spacing,
+/// baseline shift) is linear in the font scale, so "fits at scale `s`" is evaluated on the
+/// unscaled paragraphs against the box divided by `s`: only line breaking reruns, no shaping.
+fn shrink_scale(text: &str, paragraphs: &[Paragraph], paragraph: &ParagraphStyle, area: AreaBox) -> f32 {
+	let fits = |scale: f32| fits_box(text, paragraphs, paragraph, area.inline / scale, area.block / scale);
+	if fits(1.0) {
+		return 1.0;
+	}
+	if !fits(MIN_SHRINK_SCALE) {
+		return MIN_SHRINK_SCALE;
+	}
+	let (mut low, mut high) = (MIN_SHRINK_SCALE, 1.0_f32);
+	for _ in 0..SHRINK_ITERATIONS {
+		let middle = (low + high) * 0.5;
+		if fits(middle) {
+			low = middle;
+		} else {
+			high = middle;
+		}
+	}
+	low
+}
+
+/// Wraps at `inline_limit` without breaking words and stays within `block_limit`.
+fn fits_box(
+	text: &str,
+	paragraphs: &[Paragraph],
+	paragraph: &ParagraphStyle,
+	inline_limit: f32,
+	block_limit: f32,
+) -> bool {
+	let mut first_top: Option<f32> = None;
+	let mut block = 0.0_f32;
+	let mut bottom = 0.0_f32;
+	let mut previous_hard_end = false;
+	for shaped in paragraphs {
+		let wraps = wrap_paragraph_for_fit(text, shaped, inline_limit, paragraph.line_break);
+		let Some(wraps) = wraps else {
+			return false;
+		};
+		for wrap in wraps {
+			let (ascent, descent, font_size) = wrap_metrics(shaped, &wrap);
+			if first_top.is_some() {
+				block += line_pitch(paragraph, font_size, previous_hard_end);
+			} else {
+				first_top = Some(-ascent);
+			}
+			bottom = block + descent;
+			previous_hard_end = wrap.hard_end;
+		}
+	}
+	bottom - first_top.unwrap_or(0.0) <= block_limit + FIT_EPSILON
+}
+
+/// `None` when some word had to be broken.
+fn wrap_paragraph_for_fit(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreakMode) -> Option<Vec<WrapLine>> {
+	let wraps = wrap_paragraph(text, paragraph, limit, mode);
+	(!wraps.iter().any(|wrap| wrap.overflow)).then_some(wraps)
+}
+
+/// `(ascent, descent, font_size)` of a wrapped line from its clusters' runs.
+fn wrap_metrics(paragraph: &Paragraph, wrap: &WrapLine) -> (f32, f32, f32) {
+	let line = &paragraph.line;
+	if paragraph.logical.is_empty() {
+		return (line.ascent, line.descent, line.font_size);
+	}
+	paragraph.logical[wrap.clusters.clone()]
+		.iter()
+		.map(|index| &line.clusters[*index])
+		.fold((0.0_f32, 0.0_f32, 0.0_f32), |(ascent, descent, size), cluster| {
+			(
+				ascent.max(cluster.ascent),
+				descent.max(cluster.descent),
+				size.max(cluster.font_size),
+			)
+		})
+}
+
+/// `evaluated` with every font size, baseline shift, fixed line height and paragraph spacing
+/// multiplied by `scale` (tracking and kerning are em-relative and follow the font size).
+fn scale_evaluated(evaluated: &EvaluatedText, scale: f32) -> EvaluatedText {
+	let mut scaled = evaluated.clone();
+	scaled.default_style.font_size *= scale;
+	scaled.default_style.baseline_shift *= scale;
+	for span in &mut scaled.spans {
+		if let Some(size) = &mut span.style.font_size {
+			*size *= scale;
+		}
+		if let Some(shift) = &mut span.style.baseline_shift {
+			*shift *= scale;
+		}
+	}
+	let paragraph = &mut scaled.paragraph;
+	if let LineHeightMode::Fixed(pixels) = paragraph.line_height {
+		paragraph.line_height = LineHeightMode::Fixed(pixels * scale);
+	}
+	paragraph.paragraph_spacing *= scale;
+	scaled
 }
 
 /// Positions the glyphs of one shaped line along its inline axis (line start = 0).
@@ -496,6 +1054,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 	let text = evaluated.text.as_str();
 	let mut glyphs = Vec::new();
 	let mut clusters: Vec<PendingCluster> = Vec::new();
+	let mut cluster_runs: Vec<usize> = Vec::new();
 	let mut ascent = 0.0_f32;
 	let mut descent = 0.0_f32;
 	let mut font_size = 0.0_f32;
@@ -503,21 +1062,26 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 
 	for (run_index, run) in shaped.runs.iter().enumerate() {
 		let style = &run.style;
-		let [h_scale, v_scale] = [style.horizontal_scale, style.vertical_scale];
-		font_size = font_size.max(sanitize_size(style.font_size));
+		let [h_scale, v_scale] = [
+			sanitize_scale(style.horizontal_scale),
+			sanitize_scale(style.vertical_scale),
+		];
+		let shift = finite_or(style.baseline_shift, 0.0);
+		let style_size = sanitize_size(style.font_size);
+		font_size = font_size.max(style_size);
 		let sideways = vertical && !run.vertical;
-		if vertical {
+		let (run_ascent, run_descent) = if vertical {
 			let half = if sideways {
-				(run.ascent + run.descent) * v_scale * 0.5
+				(run.ascent + run.descent) * v_scale.abs() * 0.5
 			} else {
-				run.font_size * h_scale * 0.5
+				run.font_size * h_scale.abs() * 0.5
 			};
-			ascent = ascent.max(half);
-			descent = descent.max(half);
+			(half, half)
 		} else {
-			ascent = ascent.max(run.ascent * v_scale);
-			descent = descent.max(run.descent * v_scale);
-		}
+			(run.ascent * v_scale.abs(), run.descent * v_scale.abs())
+		};
+		ascent = ascent.max(run_ascent);
+		descent = descent.max(run_descent);
 
 		// Logical cluster starts of this run, to find each cluster's byte end.
 		let mut starts: Vec<usize> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
@@ -538,7 +1102,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				let (inline, cross, advance, rotation, origin_offset) = if !vertical {
 					(
 						pen + glyph.x_offset * h_scale,
-						-glyph.y_offset * v_scale - style.baseline_shift,
+						-glyph.y_offset * v_scale - shift,
 						glyph.x_advance * h_scale,
 						0.0,
 						[0.0, 0.0],
@@ -550,7 +1114,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 					let offset = [-center + glyph.y_offset * v_scale, glyph.x_offset * h_scale];
 					(
 						pen + offset[1],
-						offset[0] + style.baseline_shift,
+						offset[0] + shift,
 						glyph.x_advance * h_scale,
 						90.0,
 						offset,
@@ -560,7 +1124,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 					let offset = [glyph.x_offset * h_scale, -glyph.y_offset * v_scale];
 					(
 						pen + offset[1],
-						offset[0] + style.baseline_shift,
+						offset[0] + shift,
 						-glyph.y_advance * v_scale,
 						0.0,
 						offset,
@@ -588,12 +1152,20 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				glyphs: first_glyph..glyphs.len(),
 				inline_pos: cluster_pen,
 				inline_advance: pen - cluster_pen,
+				tracking_after: 0.0,
 				is_whitespace,
+				ascent: run_ascent,
+				descent: run_descent,
+				shift,
+				font_size: style_size,
 			});
+			cluster_runs.push(run_index);
 		}
 	}
 
 	// Tracking and manual kerning go between clusters, never after the last one of the line.
+	// Both are 1/1000 em of the run's effective size (synthetic small caps track proportionally).
+	let kerning = &evaluated.kerning_overrides;
 	let mut shift = 0.0_f32;
 	let cluster_count = clusters.len();
 	for (index, cluster) in clusters.iter_mut().enumerate() {
@@ -602,22 +1174,24 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 			glyph.inline += shift;
 		}
 		if index + 1 < cluster_count {
-			let style = evaluated.style_at(cluster.byte_range.start);
-			let size = sanitize_size(style.font_size);
-			let kerning: f32 = evaluated
-				.kerning_overrides
+			let run = &shaped.runs[cluster_runs[index]];
+			let first = kerning.partition_point(|kerning| kerning.byte_offset < cluster.byte_range.start);
+			let manual: f32 = kerning[first..]
 				.iter()
-				.filter(|kerning| cluster.byte_range.contains(&kerning.byte_offset))
-				.map(|kerning| kerning.value)
+				.take_while(|kerning| kerning.byte_offset < cluster.byte_range.end)
+				.map(|kerning| finite_or(kerning.value, 0.0))
 				.sum();
-			let extra = (style.tracking + kerning) * size / 1000.0;
+			let extra = (finite_or(run.style.tracking, 0.0) + manual) * run.font_size / 1000.0;
+			let extra = finite_or(extra, 0.0);
 			cluster.inline_advance += extra;
+			cluster.tracking_after = extra;
 			shift += extra;
 		}
 	}
 
 	PendingLine {
 		inline_length: pen + shift,
+		missing_font: shaped.missing_font,
 		shaped,
 		glyphs,
 		clusters,
@@ -625,6 +1199,16 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 		descent,
 		font_size,
 	}
+}
+
+/// `value`, or `fallback` when it is NaN / infinite.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+	if value.is_finite() { value } else { fallback }
+}
+
+/// Glyph scale factors: non-finite values act as `1.0`.
+fn sanitize_scale(scale: f32) -> f32 {
+	finite_or(scale, 1.0)
 }
 
 /// Byte ranges of the lines of `text` (split at `\n`; a trailing `\r` is dropped).
@@ -658,6 +1242,19 @@ fn font_extents(font: &ResolvedFontData, size: f32, spec: &FontSpec) -> (f32, f3
 	(metrics.ascent * scale, -metrics.descent * scale)
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Glyph outline reads on this thread (tests assert layout never reads outlines).
+	pub(crate) static OUTLINE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts an outline read (tests only).
+#[inline]
+pub(crate) fn note_outline_read() {
+	#[cfg(test)]
+	OUTLINE_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
 /// Ink bounds of a glyph in layer px (outline control box through the glyph transform).
 pub fn glyph_ink_bounds(glyph: &LaidOutGlyph) -> Option<Rect> {
 	if glyph.font_size <= 0.0 {
@@ -666,6 +1263,7 @@ pub fn glyph_ink_bounds(glyph: &LaidOutGlyph) -> Option<Rect> {
 	let font = glyph.font_ref()?;
 	let location = skrifa_location(&font, &glyph.variations);
 	let outline = font.outline_glyphs().get(GlyphId::new(glyph.glyph_id))?;
+	note_outline_read();
 	let mut pen = BoundsPen::default();
 	outline
 		.draw(DrawSettings::unhinted(Size::new(glyph.font_size), &location), &mut pen)
@@ -1129,5 +1727,494 @@ mod tests {
 		assert_eq!(index.word_index(6), 0, "space belongs to the previous word");
 		assert_eq!(index.word_index(7), 1);
 		assert_eq!(index.word_index(14), 2);
+	}
+
+	// ---- Area text: wrapping, kinsoku, justification, overflow ----------------------------
+
+	fn area(text: &str, width: f32, height: f32, overflow: OverflowMode) -> TextDocument {
+		let mut document = TextDocument::new(text);
+		document.paragraph.box_mode = BoxMode::Area {
+			width,
+			height,
+			overflow,
+		};
+		document.paragraph.block_alignment = BlockAlign::Start;
+		document
+	}
+
+	fn line_text<'a>(result: &TextLayout, text: &'a str, line: usize) -> &'a str {
+		&text[result.lines[line].byte_range.clone()]
+	}
+
+	/// Inline span (physical x in horizontal text) of a line's non-whitespace clusters.
+	fn ink_span(result: &TextLayout, line: usize) -> (f32, f32) {
+		result.clusters[result.lines[line].cluster_range.clone()]
+			.iter()
+			.filter(|cluster| !cluster.is_whitespace)
+			.fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), cluster| {
+				(min.min(cluster.bounds.min_x), max.max(cluster.bounds.max_x))
+			})
+	}
+
+	/// Advance of one bundled-font kana cluster (`.notdef`: every CJK char has the same width).
+	fn cjk_width(catalog: &FontCatalog) -> f32 {
+		layout(&horizontal("あ"), catalog).lines[0].inline_length
+	}
+
+	const PANGRAM: &str = "The quick brown fox jumps over the lazy dog";
+
+	#[test]
+	fn area_wraps_words_within_width() {
+		let catalog = bundled();
+		let result = layout(&area(PANGRAM, 300.0, 600.0, OverflowMode::Visible), &catalog);
+		assert!(result.lines.len() > 1);
+		for (index, line) in result.lines.iter().enumerate() {
+			let text = line_text(&result, PANGRAM, index);
+			assert!(!text.starts_with(' '), "line {index} starts with a space: {text:?}");
+			assert_eq!(line.paragraph_index, 0);
+			assert_eq!(line.is_hard_break_end, index + 1 == result.lines.len());
+			assert!(close(line.inline_start, -150.0));
+			let (_, max) = ink_span(&result, index);
+			assert!(max <= 150.0 + 1e-3, "line {index} {text:?} overflows: {max}");
+		}
+		// Soft wraps keep the space on the previous line.
+		assert!(line_text(&result, PANGRAM, 0).ends_with(' '));
+		let rejoined: String = (0..result.lines.len())
+			.map(|index| line_text(&result, PANGRAM, index))
+			.collect();
+		assert_eq!(rejoined, PANGRAM);
+		// Lines advance downward from the box top.
+		assert!(close(result.lines[0].bounds.min_y, -300.0));
+		for pair in result.lines.windows(2) {
+			assert!(pair[1].baseline_or_center > pair[0].baseline_or_center);
+		}
+	}
+
+	#[test]
+	fn paragraphs_record_hard_breaks() {
+		let catalog = bundled();
+		let text = "one two three four five\nsix";
+		let mut document = area(text, 200.0, 600.0, OverflowMode::Visible);
+		document.paragraph.line_height = LineHeightMode::Fixed(50.0);
+		document.paragraph.paragraph_spacing = 10.0;
+		let result = layout(&document, &catalog);
+		let last = result.lines.len() - 1;
+		assert_eq!(result.lines[last].paragraph_index, 1);
+		assert!(result.lines[last].is_hard_break_end && result.lines[last - 1].is_hard_break_end);
+		assert!(!result.lines[0].is_hard_break_end);
+		// Paragraph spacing only after paragraph ends.
+		let pitch = |line: usize| result.lines[line].baseline_or_center - result.lines[line - 1].baseline_or_center;
+		assert!(close(pitch(1), 50.0));
+		assert!(close(pitch(last), 60.0));
+	}
+
+	#[test]
+	fn trailing_spaces_are_excluded_from_alignment() {
+		let catalog = bundled();
+		let mut document = area(PANGRAM, 300.0, 600.0, OverflowMode::Visible);
+		document.paragraph.alignment = TextAlign::End;
+		let result = layout(&document, &catalog);
+		let line = &result.lines[0];
+		assert!(line_text(&result, PANGRAM, 0).ends_with(' '));
+		let (_, max) = ink_span(&result, 0);
+		assert!(close(max, 150.0), "visible text ends at the box edge: {max}");
+		// The hanging space sticks out past the edge.
+		assert!(line.bounds.max_x > 150.0 + 1.0);
+
+		document.paragraph.alignment = TextAlign::Center;
+		let centered = layout(&document, &catalog);
+		let (min, max) = ink_span(&centered, 0);
+		assert!(close(min + max, 0.0), "centered without the space: {min}..{max}");
+	}
+
+	#[test]
+	fn anywhere_breaks_inside_words() {
+		let catalog = bundled();
+		let text = "hello wonderful world";
+		let normal = layout(&area(text, 260.0, 600.0, OverflowMode::Visible), &catalog);
+		let mut document = area(text, 260.0, 600.0, OverflowMode::Visible);
+		document.paragraph.line_break = LineBreakMode::Anywhere;
+		let anywhere = layout(&document, &catalog);
+		assert_eq!(line_text(&normal, text, 0), "hello ");
+		let first = line_text(&anywhere, text, 0);
+		assert!(first.len() > "hello ".len(), "{first:?}");
+		assert!(!first.ends_with(' ') && first.starts_with("hello w"), "{first:?}");
+		for index in 0..anywhere.lines.len() {
+			let (_, max) = ink_span(&anywhere, index);
+			assert!(max <= 130.0 + 1e-3);
+		}
+	}
+
+	#[test]
+	fn overlong_words_break_without_looping() {
+		let catalog = bundled();
+		let text = "supercalifragilistic";
+		for width in [0.5, 1.0, 20.0, 50.0, 120.0] {
+			let result = layout(&area(text, width, 100.0, OverflowMode::Visible), &catalog);
+			assert!(result.lines.len() > 1, "width {width}");
+			assert_eq!(result.clusters.len(), text.len());
+			assert!(result.lines.iter().all(|line| !line.cluster_range.is_empty()));
+		}
+		// Zero width: no wrapping at all.
+		let result = layout(&area(text, 0.0, 100.0, OverflowMode::Visible), &catalog);
+		assert_eq!(result.lines.len(), 1);
+	}
+
+	#[test]
+	fn kinsoku_keeps_closing_punctuation_off_line_starts() {
+		let catalog = bundled();
+		let text = "あいうえお。";
+		let width = cjk_width(&catalog);
+		for chars in [0.5_f32, 1.0, 1.5, 2.5, 3.5, 4.5, 5.0, 5.5] {
+			let result = layout(
+				&area(text, width * chars + 0.01, 1000.0, OverflowMode::Visible),
+				&catalog,
+			);
+			for index in 1..result.lines.len() {
+				let line = line_text(&result, text, index);
+				assert!(!line.starts_with('。'), "{chars} chars: line {index} = {line:?}");
+			}
+		}
+		// Pushed out (追い出し): "お" moves down with "。".
+		let pushed = layout(&area(text, width * 4.5, 1000.0, OverflowMode::Visible), &catalog);
+		assert_eq!(line_text(&pushed, text, 0), "あいうえ");
+		assert_eq!(line_text(&pushed, text, 1), "お。");
+		// Hanging (ぶら下げ): "。" hangs past the edge of a 5 character line.
+		let hung = layout(&area(text, width * 5.0 + 0.01, 1000.0, OverflowMode::Visible), &catalog);
+		assert_eq!(hung.lines.len(), 1);
+		assert!(hung.lines[0].bounds.max_x > hung.layout_bounds.max_x);
+	}
+
+	#[test]
+	fn kinsoku_keeps_opening_brackets_off_line_ends() {
+		let catalog = bundled();
+		let text = "あいう「えお";
+		let width = cjk_width(&catalog);
+		for chars in [1.5_f32, 2.5, 3.5, 4.5, 5.5] {
+			let result = layout(
+				&area(text, width * chars + 0.01, 1000.0, OverflowMode::Visible),
+				&catalog,
+			);
+			for index in 0..result.lines.len() - 1 {
+				let line = line_text(&result, text, index);
+				assert!(!line.ends_with('「'), "{chars} chars: line {index} = {line:?}");
+			}
+		}
+		let result = layout(&area(text, width * 4.5, 1000.0, OverflowMode::Visible), &catalog);
+		assert_eq!(line_text(&result, text, 0), "あいう");
+		assert_eq!(line_text(&result, text, 1), "「えお");
+	}
+
+	#[test]
+	fn small_kana_and_long_vowel_mark_never_start_lines() {
+		let catalog = bundled();
+		let text = "あいうっーぁ";
+		let width = cjk_width(&catalog);
+		let result = layout(&area(text, width * 4.5, 1000.0, OverflowMode::Visible), &catalog);
+		assert_eq!(line_text(&result, text, 0), "あい");
+		for index in 1..result.lines.len() {
+			let first = line_text(&result, text, index).chars().next().unwrap();
+			assert!(!"っーぁ".contains(first), "line {index} starts with {first}");
+		}
+	}
+
+	#[test]
+	fn vertical_area_wraps_along_height_into_columns_to_the_left() {
+		let catalog = bundled();
+		let text = "あいうえおかきくけこ";
+		let advance = layout(&vertical("あ"), &catalog).lines[0].inline_length;
+		let height = advance * 3.5;
+		let mut document = area(text, 400.0, height, OverflowMode::Visible);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		let result = layout(&document, &catalog);
+		assert_eq!(result.lines.len(), 4, "3 + 3 + 3 + 1 characters");
+		assert!(
+			close(result.lines[0].bounds.max_x, 200.0),
+			"first column at the box's right edge"
+		);
+		for pair in result.lines.windows(2) {
+			assert!(
+				pair[1].bounds.max_x <= pair[0].bounds.min_x + 1e-3,
+				"columns advance leftward"
+			);
+		}
+		for cluster in &result.clusters {
+			assert!(cluster.bounds.min_y >= -height * 0.5 - 1e-3);
+			assert!(cluster.bounds.max_y <= height * 0.5 + 1e-3);
+		}
+		assert!(close(result.layout_bounds.height(), height));
+	}
+
+	#[test]
+	fn justify_stretches_soft_wrapped_lines() {
+		let catalog = bundled();
+		let mut document = area(PANGRAM, 300.0, 600.0, OverflowMode::Visible);
+		document.paragraph.alignment = TextAlign::Justify;
+		let result = layout(&document, &catalog);
+		let last = result.lines.len() - 1;
+		assert!(last >= 1);
+		for index in 0..last {
+			let (min, max) = ink_span(&result, index);
+			assert!(close(min, -150.0) && close(max, 150.0), "line {index}: {min}..{max}");
+		}
+		// The paragraph's last line stays start aligned.
+		let (min, max) = ink_span(&result, last);
+		assert!(close(min, -150.0) && max < 150.0 - 1.0);
+		// Only word spaces grew.
+		let plain = layout(&area(PANGRAM, 300.0, 600.0, OverflowMode::Visible), &catalog);
+		let line = &result.lines[0];
+		for (justified, start) in result.clusters[line.cluster_range.clone()]
+			.iter()
+			.zip(&plain.clusters[plain.lines[0].cluster_range.clone()])
+		{
+			if !justified.is_whitespace {
+				assert!(close(justified.inline_advance, start.inline_advance));
+			}
+		}
+	}
+
+	#[test]
+	fn justify_spreads_cjk_between_clusters() {
+		let catalog = bundled();
+		let text = "あいうえおかきくけこさ";
+		let width = cjk_width(&catalog) * 4.5;
+		let mut document = area(text, width, 1000.0, OverflowMode::Visible);
+		document.paragraph.alignment = TextAlign::Justify;
+		let result = layout(&document, &catalog);
+		assert!(result.lines.len() >= 2);
+		let (min, max) = ink_span(&result, 0);
+		assert!(close(min, -width * 0.5) && close(max, width * 0.5), "{min}..{max}");
+		let line = &result.lines[0];
+		let clusters = &result.clusters[line.cluster_range.clone()];
+		let gaps: Vec<f32> = clusters
+			.windows(2)
+			.map(|pair| pair[1].bounds.min_x - pair[0].bounds.min_x)
+			.collect();
+		assert!(
+			gaps.windows(2).all(|pair| close(pair[0], pair[1])),
+			"even gaps: {gaps:?}"
+		);
+		let last = result.lines.len() - 1;
+		let (min, _) = ink_span(&result, last);
+		assert!(close(min, -width * 0.5));
+	}
+
+	#[test]
+	fn clip_records_the_area_box() {
+		let catalog = bundled();
+		let clipped = layout(&area(PANGRAM, 200.0, 50.0, OverflowMode::Clip), &catalog);
+		assert_eq!(clipped.clip_rect, Some(clipped.layout_bounds));
+		let visible = layout(&area(PANGRAM, 200.0, 50.0, OverflowMode::Visible), &catalog);
+		assert_eq!(visible.clip_rect, None);
+		assert_eq!(layout(&horizontal(PANGRAM), &catalog).clip_rect, None);
+		// Visible overflow still lays out every line.
+		assert_eq!(visible.lines.len(), clipped.lines.len());
+		assert!(visible.lines.last().unwrap().bounds.max_y > visible.layout_bounds.max_y);
+	}
+
+	fn assert_inside(result: &TextLayout) {
+		let bounds = result.layout_bounds;
+		for line in &result.lines {
+			let (min, max) = ink_span(result, line.line_index);
+			assert!(min >= bounds.min_x - 0.05 && max <= bounds.max_x + 0.05, "{line:?}");
+			assert!(line.bounds.min_y >= bounds.min_y - 0.05, "{line:?}");
+			assert!(line.bounds.max_y <= bounds.max_y + 0.05, "{line:?}");
+		}
+	}
+
+	#[test]
+	fn shrink_to_fit_scales_overflowing_text() {
+		let catalog = bundled();
+		let result = layout(&area(PANGRAM, 300.0, 120.0, OverflowMode::ShrinkToFit), &catalog);
+		assert!(result.shrink_scale < 1.0 && result.shrink_scale >= MIN_SHRINK_SCALE);
+		assert!(result.glyphs.iter().all(|glyph| glyph.font_size < 48.0));
+		assert_inside(&result);
+		// Not much smaller than needed: 5 % larger text overflows.
+		let mut document = area(PANGRAM, 300.0, 120.0, OverflowMode::Visible);
+		document.default_style.font_size = 48.0 * result.shrink_scale * 1.05;
+		let larger = layout(&document, &catalog);
+		let overflows = larger.lines.last().unwrap().bounds.max_y > 60.0
+			|| (0..larger.lines.len()).any(|line| ink_span(&larger, line).1 > 150.0);
+		assert!(overflows);
+
+		// An unbreakable word wider than the box shrinks too.
+		let word = layout(&area("Typography", 120.0, 400.0, OverflowMode::ShrinkToFit), &catalog);
+		assert!(word.shrink_scale < 1.0);
+		assert_eq!(word.lines.len(), 1);
+		assert_inside(&word);
+
+		// Text that fits is untouched.
+		let fits = layout(&area("ab", 300.0, 120.0, OverflowMode::ShrinkToFit), &catalog);
+		assert_eq!(fits.shrink_scale, 1.0);
+		assert_eq!(layout(&horizontal("ab"), &catalog).shrink_scale, 1.0);
+	}
+
+	#[test]
+	fn shrink_to_fit_in_vertical_text() {
+		let catalog = bundled();
+		let mut document = area(
+			"あいうえおかきくけこさしすせそ",
+			100.0,
+			200.0,
+			OverflowMode::ShrinkToFit,
+		);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		let result = layout(&document, &catalog);
+		assert!(result.shrink_scale < 1.0);
+		let bounds = result.layout_bounds;
+		for line in &result.lines {
+			assert!(line.bounds.min_x >= bounds.min_x - 0.05 && line.bounds.max_x <= bounds.max_x + 0.05);
+		}
+		for cluster in &result.clusters {
+			assert!(cluster.bounds.max_y <= bounds.max_y + 0.05);
+		}
+	}
+
+	#[test]
+	fn block_start_and_first_baseline_stay_put_when_lines_are_added() {
+		let catalog = bundled();
+		for block in [BlockAlign::Start, BlockAlign::FirstBaseline] {
+			for box_mode in [
+				BoxMode::Point,
+				BoxMode::Area {
+					width: 300.0,
+					height: 400.0,
+					overflow: OverflowMode::Visible,
+				},
+			] {
+				let lay = |text: &str| {
+					let mut document = TextDocument::new(text);
+					document.paragraph.block_alignment = block;
+					document.paragraph.box_mode = box_mode;
+					layout(&document, &catalog)
+				};
+				let one = lay("The quick");
+				let two = lay("The quick\nbrown fox");
+				let wrapped = lay(PANGRAM);
+				let mut others = vec![&two];
+				if box_mode != BoxMode::Point {
+					others.push(&wrapped);
+				}
+				for other in others {
+					assert!(other.lines.len() > 1);
+					assert!(close(
+						other.lines[0].baseline_or_center,
+						one.lines[0].baseline_or_center
+					));
+					assert!(close(other.lines[0].bounds.min_y, one.lines[0].bounds.min_y));
+				}
+			}
+		}
+		// End pins the last line's bottom.
+		let lay_end = |text: &str| {
+			let mut document = TextDocument::new(text);
+			document.paragraph.block_alignment = BlockAlign::End;
+			layout(&document, &catalog)
+		};
+		let one = lay_end("ab");
+		let two = lay_end("cd\nab");
+		assert!(close(one.lines[0].bounds.max_y, two.lines[1].bounds.max_y));
+	}
+
+	#[test]
+	fn baseline_shift_grows_line_and_cluster_bounds() {
+		let catalog = bundled();
+		let plain = layout(&horizontal("ab"), &catalog);
+		let mut document = horizontal("ab");
+		document.spans.push(crate::model::rich_text::StyleSpan::new(
+			1,
+			2,
+			crate::model::style::CharacterStylePatch {
+				baseline_shift: Some(40.0),
+				..Default::default()
+			},
+		));
+		let shifted = layout(&document, &catalog);
+		assert!(close(shifted.glyphs[1].y, plain.glyphs[1].y - 40.0));
+		assert!(close(shifted.lines[0].bounds.min_y, plain.lines[0].bounds.min_y - 40.0));
+		assert!(close(
+			shifted.clusters[1].bounds.min_y,
+			plain.clusters[1].bounds.min_y - 40.0
+		));
+		// Font metrics (and therefore alignment) are unchanged.
+		assert!(close(shifted.lines[0].ascent, plain.lines[0].ascent));
+		assert!(close(shifted.layout_bounds.min_y, plain.layout_bounds.min_y - 40.0));
+
+		let mut vertical_document = vertical("ab");
+		vertical_document.default_style.baseline_shift = 10.0;
+		let plain_vertical = layout(&vertical("ab"), &catalog);
+		let shifted_vertical = layout(&vertical_document, &catalog);
+		assert!(close(
+			shifted_vertical.lines[0].bounds.max_x,
+			plain_vertical.lines[0].bounds.max_x + 10.0
+		));
+	}
+
+	#[test]
+	fn non_finite_tracking_and_scales_are_ignored() {
+		let catalog = bundled();
+		let plain = layout(&horizontal("abc"), &catalog);
+		for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+			let mut document = horizontal("abc");
+			document.default_style.tracking = value;
+			let result = layout(&document, &catalog);
+			for (glyph, expected) in result.glyphs.iter().zip(&plain.glyphs) {
+				assert!(glyph.x.is_finite() && glyph.y.is_finite());
+				assert!(close(glyph.x, expected.x));
+			}
+			assert!(result.layout_bounds.width().is_finite());
+
+			let mut document = horizontal("abc");
+			document.default_style.horizontal_scale = value;
+			let result = layout(&document, &catalog);
+			assert!(result.glyphs.iter().all(|glyph| glyph.x.is_finite()));
+		}
+	}
+
+	#[test]
+	fn horizontal_scale_scales_advances() {
+		let catalog = bundled();
+		let plain = layout(&horizontal("Hello"), &catalog);
+		let mut document = horizontal("Hello");
+		document.default_style.horizontal_scale = 2.0;
+		let wide = layout(&document, &catalog);
+		assert!(close(wide.lines[0].inline_length, plain.lines[0].inline_length * 2.0));
+		for (wide, plain) in wide.glyphs.iter().zip(&plain.glyphs) {
+			assert!(close(wide.advance, plain.advance * 2.0));
+			assert_eq!(wide.scale_xy, [2.0, 1.0]);
+		}
+		let mut document = horizontal("Hello");
+		document.default_style.vertical_scale = 2.0;
+		let tall = layout(&document, &catalog);
+		assert!(close(tall.lines[0].ascent, plain.lines[0].ascent * 2.0));
+		assert!(close(tall.lines[0].inline_length, plain.lines[0].inline_length));
+	}
+
+	#[test]
+	fn synthetic_small_caps_track_proportionally() {
+		let catalog = bundled();
+		let mut document = horizontal("Abc");
+		document.default_style.text_transform = crate::model::style::TextTransform::SmallCaps;
+		let plain = layout(&document, &catalog);
+		document.default_style.tracking = 100.0;
+		let tracked = layout(&document, &catalog);
+		let font_size = tracked.glyphs[1].font_size;
+		// The gap after "b" uses the run's (possibly synthetic 0.75×) size.
+		let extra = tracked.clusters[1].inline_advance - plain.clusters[1].inline_advance;
+		assert!(close(extra, 100.0 * font_size / 1000.0), "{extra} at {font_size}px");
+	}
+
+	#[test]
+	fn layout_never_reads_glyph_outlines() {
+		let catalog = bundled();
+		OUTLINE_READS.with(|reads| reads.set(0));
+		let result = layout(&area(PANGRAM, 300.0, 100.0, OverflowMode::ShrinkToFit), &catalog);
+		let _ = layout(&vertical("abc\ndef"), &catalog);
+		assert_eq!(OUTLINE_READS.with(std::cell::Cell::get), 0);
+		assert!(!result.visual_bounds.is_empty());
+		let ink = result.compute_ink_bounds();
+		assert!(OUTLINE_READS.with(std::cell::Cell::get) > 0);
+		// The cheap bounds contain the exact ink of plain upright text.
+		assert!(ink.min_x >= result.visual_bounds.min_x - 1.0 && ink.max_x <= result.visual_bounds.max_x + 1.0);
 	}
 }

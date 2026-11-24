@@ -120,6 +120,7 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 	let font = glyph.font_ref()?;
 	let location = skrifa_location(&font, &glyph.variations);
 	let outline = font.outline_glyphs().get(GlyphId::new(glyph.glyph_id))?;
+	crate::layout::note_outline_read();
 	let mut pen = CommandPen::default();
 	outline
 		.draw(DrawSettings::unhinted(Size::new(size), &location), &mut pen)
@@ -219,12 +220,31 @@ fn zeno_join(join: StrokeJoin) -> Join {
 /// moves the stroke in layer px). Fill colors are `CharacterStyle::fill_color` or the fill style;
 /// gradients are sampled once per glyph (at the glyph center, along the gradient direction
 /// across the layout bounds) until per-pixel gradients land with the appearance compositor.
+///
+/// With [`TextLayout::clip_rect`] set, coverage of pixels whose center lies outside the clip
+/// rect (layer px, mapped through `matrix`) is dropped.
 pub fn for_each_text_mask(
 	layout: &TextLayout,
 	evaluated: &EvaluatedText,
 	matrix: &Affine,
 	mut sink: impl FnMut(&GlyphMask, [f32; 4]),
 ) {
+	let clip = match layout.clip_rect {
+		None => None,
+		Some(rect) => match matrix.inverse() {
+			Some(inverse) => Some((rect, inverse)),
+			// Singular transform: the clip box has no area on the canvas.
+			None => return,
+		},
+	};
+	let mut sink = |mask: &GlyphMask, color: [f32; 4]| match &clip {
+		None => sink(mask, color),
+		Some((rect, inverse)) => match clip_mask(mask, rect, inverse) {
+			Some(std::borrow::Cow::Borrowed(mask)) => sink(mask, color),
+			Some(std::borrow::Cow::Owned(mask)) => sink(&mask, color),
+			None => {}
+		},
+	};
 	let appearance = &evaluated.appearance;
 	let draw_strokes = |sink: &mut dyn FnMut(&GlyphMask, [f32; 4])| {
 		for stroke in appearance.strokes.iter().rev().filter(|stroke| stroke.enabled) {
@@ -273,8 +293,51 @@ pub fn for_each_text_mask(
 	}
 }
 
+/// `mask` limited to canvas pixels whose center maps (through `inverse`, canvas → layer px)
+/// inside `clip`. Borrowed when the mask lies entirely inside, `None` when nothing is left.
+fn clip_mask<'a>(mask: &'a GlyphMask, clip: &Rect, inverse: &Affine) -> Option<std::borrow::Cow<'a, GlyphMask>> {
+	if mask.is_empty() {
+		return None;
+	}
+	let bounds = mask.bounds();
+	let corners = [
+		[bounds.min_x, bounds.min_y],
+		[bounds.max_x, bounds.min_y],
+		[bounds.max_x, bounds.max_y],
+		[bounds.min_x, bounds.max_y],
+	];
+	// The clip rect is convex and the mapping affine: four corners inside means all inside.
+	if corners.iter().all(|corner| clip.contains(inverse.apply(*corner))) {
+		return Some(std::borrow::Cow::Borrowed(mask));
+	}
+	let mut clipped = mask.clone();
+	let mut any = false;
+	for row in 0..mask.height as usize {
+		for column in 0..mask.width as usize {
+			let value = &mut clipped.data[row * mask.width as usize + column];
+			if *value == 0 {
+				continue;
+			}
+			let center = [
+				(mask.left + column as i32) as f32 + 0.5,
+				(mask.top + row as i32) as f32 + 0.5,
+			];
+			if clip.contains(inverse.apply(center)) {
+				any = true;
+			} else {
+				*value = 0;
+			}
+		}
+	}
+	any.then_some(std::borrow::Cow::Owned(clipped))
+}
+
 /// Fill color of one glyph (per-glyph gradient sample).
 fn sample_fill(fill: &FillStyle, glyph: &LaidOutGlyph, bounds: &Rect) -> [f32; 4] {
+	if let FillStyle::Solid(color) = fill {
+		// Solid fills never need the glyph's ink bounds (an outline read).
+		return *color;
+	}
 	let center = crate::layout::glyph_ink_bounds(glyph).map_or([glyph.x, glyph.y], |rect| rect.center());
 	let t = match fill {
 		FillStyle::Solid(color) => return *color,
@@ -616,5 +679,43 @@ mod tests {
 		assert_eq!(merged.data, vec![10, 30, 0, 40]);
 		assert_eq!(merged.coverage_at(1, 1), 40);
 		assert_eq!(merged.coverage_at(5, 5), 0);
+	}
+
+	#[test]
+	fn clip_rect_limits_coverage_to_the_area_box() {
+		use crate::model::paragraph::{BoxMode, OverflowMode};
+		let catalog = FontCatalog::with_bundled_only();
+		let mut document = TextDocument::new("WWW");
+		document.default_style.font_size = 96.0;
+		let lay = |overflow: OverflowMode| {
+			let mut document = document.clone();
+			document.paragraph.box_mode = BoxMode::Area {
+				width: 100.0,
+				height: 40.0,
+				overflow,
+			};
+			let evaluated = document.evaluate(0.0);
+			let layout = layout_text(&evaluated, &catalog);
+			let matrix = Affine::translate(200.0, 200.0);
+			let mut masks = Vec::new();
+			for_each_text_mask(&layout, &evaluated, &matrix, |mask, _| masks.push(mask.clone()));
+			(layout, masks)
+		};
+		let (_, visible) = lay(OverflowMode::Visible);
+		let (clipped_layout, clipped) = lay(OverflowMode::Clip);
+		let clip = clipped_layout.clip_rect.expect("clip rect");
+		let total = |masks: &[GlyphMask]| masks.iter().map(GlyphMask::total_coverage).sum::<u64>();
+		assert!(total(&clipped) > 0 && total(&clipped) < total(&visible));
+		for mask in &clipped {
+			for row in 0..mask.height as i32 {
+				for column in 0..mask.width as i32 {
+					let (x, y) = (mask.left + column, mask.top + row);
+					if mask.coverage_at(x, y) > 0 {
+						let layer = [x as f32 + 0.5 - 200.0, y as f32 + 0.5 - 200.0];
+						assert!(clip.contains(layer), "{layer:?} outside {clip:?}");
+					}
+				}
+			}
+		}
 	}
 }

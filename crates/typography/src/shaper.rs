@@ -249,19 +249,34 @@ pub fn shape_line(
 
 	let mut items: Vec<Item> = Vec::with_capacity(line_text.len());
 	let mut previous_font: Option<ResolvedFontData> = None;
+	// Primary font of the current style segment, resolved once per segment (not per grapheme).
+	let mut segment_font: Option<(usize, ResolvedFont)> = None;
 	for (offset, grapheme) in line_text.grapheme_indices(true) {
 		let start = range.start + offset;
 		let Some(style_index) = styles.index_of(start) else {
 			continue;
 		};
 		let style = styles.segment(style_index);
-		let primary = context.resolve_font(&style.font);
+		let primary = match &segment_font {
+			Some((index, font)) if *index == style_index => font.clone(),
+			_ => {
+				let font = context.resolve_font(&style.font);
+				segment_font = Some((style_index, font.clone()));
+				font
+			}
+		};
 
 		let cased: Vec<char> = grapheme
 			.chars()
 			.flat_map(|ch| case_transform(ch, style.text_transform))
 			.collect();
-		let (font, missing) = pick_font(context.catalog(), &style.font, &primary, &cased, previous_font.as_ref());
+		let (font, missing) = pick_font(
+			context.catalog(),
+			&style.font.fallback_families,
+			&primary,
+			&cased,
+			previous_font.as_ref(),
+		);
 		let missing = missing || primary.is_missing;
 		previous_font = Some(font.clone());
 
@@ -503,10 +518,11 @@ impl FontFuncs for VerticalOriginFuncs {
 /// Font for one grapheme: the primary font when it covers every character, the previous run's
 /// font for whitespace / invisible characters it covers, otherwise the catalog fallback.
 /// The flag is set when no font covers the grapheme (it is drawn with the primary font's
-/// `.notdef`).
+/// `.notdef`). Fallback lookup reuses the resolved primary face, so it never re-resolves the
+/// [`FontSpec`] or touches the file system.
 fn pick_font(
 	catalog: &FontCatalog,
-	spec: &FontSpec,
+	fallback_families: &[String],
 	primary: &ResolvedFont,
 	chars: &[char],
 	previous: Option<&ResolvedFontData>,
@@ -524,7 +540,7 @@ fn pick_font(
 	if visible.iter().all(|ch| ch.is_control() || primary.data.has_glyph(*ch)) {
 		return (primary.data.clone(), false);
 	}
-	match catalog.resolve_for_char(first, spec) {
+	match catalog.resolve_for_char_with_primary(first, &primary.data, fallback_families) {
 		Some(font) => (font, false),
 		None => (primary.data.clone(), true),
 	}

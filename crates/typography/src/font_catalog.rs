@@ -173,9 +173,8 @@ struct CustomFace {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CharCacheKey {
 	primary: FontKey,
+	primary_index: u32,
 	fallback_families: Vec<String>,
-	weight: u16,
-	italic: bool,
 	ch: char,
 }
 
@@ -415,40 +414,73 @@ impl FontCatalog {
 	/// A face that has a glyph for `ch`: the primary font, its `fallback_families`, well known
 	/// system / bundled families, then any font in the catalog. `None` if nothing covers `ch`.
 	/// Control characters always map to the primary font.
+	///
+	/// Resolves `primary` first (which may touch the file system for custom paths); callers that
+	/// already hold the resolved face should use [`FontCatalog::resolve_for_char_with_primary`].
 	pub fn resolve_for_char(&self, ch: char, primary: &FontSpec) -> Option<ResolvedFontData> {
 		let primary_font = self.resolve_font(primary);
-		if ch.is_control() || primary_font.data.has_glyph(ch) {
-			return Some(primary_font.data);
+		self.resolve_for_char_with_primary(ch, &primary_font.data, &primary.fallback_families)
+	}
+
+	/// [`FontCatalog::resolve_for_char`] with an already resolved primary face: never resolves a
+	/// [`FontSpec`] or touches the file system. Fallback faces are matched to the primary face's
+	/// weight and slant. Decisions are cached per primary face, fallback list and character.
+	pub fn resolve_for_char_with_primary(
+		&self,
+		ch: char,
+		primary: &ResolvedFontData,
+		fallback_families: &[String],
+	) -> Option<ResolvedFontData> {
+		if ch.is_control() || primary.has_glyph(ch) {
+			return Some(primary.clone());
 		}
 		let key = CharCacheKey {
-			primary: primary_font.data.key.clone(),
-			fallback_families: primary.fallback_families.clone(),
-			weight: primary.clamped_weight(),
-			italic: primary.italic,
+			primary: primary.key.clone(),
+			primary_index: primary.face_index,
+			fallback_families: fallback_families.to_vec(),
 			ch,
 		};
 		if let Some(cached) = read_lock(&self.char_cache).get(&key) {
 			return cached.clone();
 		}
-		let found = self.find_fallback(ch, primary);
+		let (weight, italic) = self.face_style(&primary.key);
+		let found = self.find_fallback(ch, fallback_families, weight, italic);
 		write_lock(&self.char_cache).insert(key, found.clone());
 		found
 	}
 
-	fn find_fallback(&self, ch: char, primary: &FontSpec) -> Option<ResolvedFontData> {
-		let weight = primary.clamped_weight();
+	/// `(weight, italic)` of a loaded face (`(400, false)` when unknown).
+	fn face_style(&self, key: &FontKey) -> (u16, bool) {
+		match key {
+			FontKey::Database(id) => self
+				.db
+				.face(*id)
+				.map_or((400, false), |face| (face.weight.0, face.style != Style::Normal)),
+			FontKey::File { path, .. } => read_lock(&self.custom_faces)
+				.get(path)
+				.and_then(Option::as_ref)
+				.map_or((400, false), |face| (face.weight, face.italic)),
+		}
+	}
+
+	fn find_fallback(
+		&self,
+		ch: char,
+		fallback_families: &[String],
+		weight: u16,
+		italic: bool,
+	) -> Option<ResolvedFontData> {
 		let preferred = if is_cjk(ch) {
 			CJK_FALLBACK_FAMILIES
 		} else {
 			COMMON_FALLBACK_FAMILIES
 		};
-		let candidates = primary
-			.fallback_families
+		let candidates = fallback_families
 			.iter()
 			.map(String::as_str)
 			.chain(preferred.iter().copied());
 		for family in candidates {
-			if let Some(id) = self.best_face_id(family, weight, primary.italic)
+			if let Some(id) = self.best_face_id(family, weight, italic)
 				&& self.face_has_glyph(id, ch)
 			{
 				return self.face_data_for(id);
