@@ -25,6 +25,8 @@ use crate::model::appearance::StrokeJoin;
 use crate::model::document::EvaluatedText;
 use crate::shaper::skrifa_location;
 
+#[cfg(test)]
+mod animation_tests;
 mod layer;
 mod shader;
 mod shape;
@@ -171,10 +173,27 @@ pub(crate) enum GlyphShape {
 impl PreparedGlyph {
 	/// `None` for empty glyphs (spaces), non-positive font sizes and singular transforms.
 	pub(crate) fn new(glyph: &LaidOutGlyph, matrix: &Affine) -> Option<Self> {
+		Self::placed(glyph, matrix, glyph.linear_transform(), [glyph.x, glyph.y])
+	}
+
+	/// Like [`Self::new`], drawn with `transform` (glyph outline → layer px, e.g. an animated
+	/// [`crate::GlyphEvalTransform::glyph_transform`]) instead of the glyph's own
+	/// [`LaidOutGlyph::local_transform`]. Stroke widths and faux bold scale with whatever
+	/// `transform` adds to the glyph's own scale.
+	pub(crate) fn with_transform(glyph: &LaidOutGlyph, matrix: &Affine, transform: &Affine) -> Option<Self> {
+		let linear = Affine {
+			tx: 0.0,
+			ty: 0.0,
+			..*transform
+		};
+		Self::placed(glyph, matrix, linear, [transform.tx, transform.ty])
+	}
+
+	/// `glyph_linear` (outline → layer px, linear) placed at the layer px `position`.
+	fn placed(glyph: &LaidOutGlyph, matrix: &Affine, glyph_linear: Affine, position: [f32; 2]) -> Option<Self> {
 		if !(glyph.font_size.is_finite() && glyph.font_size > 0.0) {
 			return None;
 		}
-		let glyph_linear = glyph.linear_transform();
 		let linear = Affine {
 			tx: 0.0,
 			ty: 0.0,
@@ -191,7 +210,7 @@ impl PreparedGlyph {
 		}
 		let render_size = glyph.font_size * bake;
 		let residual = linear.then_apply(Affine::scale(1.0 / bake, 1.0 / bake));
-		let origin = matrix.apply([glyph.x, glyph.y]);
+		let origin = matrix.apply(position);
 		if !(origin[0].is_finite() && origin[1].is_finite()) {
 			return None;
 		}
@@ -212,8 +231,9 @@ impl PreparedGlyph {
 			.map(|corner| placed.apply(corner)),
 		)?;
 		// Layer px → render (outline) px for widths: the residual transform scales stroke widths
-		// too (`Stroke::scale`), so divide out the glyph's own scale and multiply in the bake.
-		let glyph_scale = glyph_linear.determinant().abs().sqrt().max(1e-6);
+		// too (`Stroke::scale`), so divide out the glyph's own (layout) scale and multiply in the
+		// bake. An animated scale on top of it is kept: animated glyphs scale their strokes.
+		let glyph_scale = glyph.linear_transform().determinant().abs().sqrt().max(1e-6);
 		Some(Self {
 			commands,
 			residual,
@@ -312,18 +332,17 @@ impl PreparedGlyph {
 	}
 
 	/// Rasterizes `shape`, moved by `shift` canvas px, into the canvas pixels `[x0, x1) × [y0, y1)`
-	/// only (`area`), max-merging coverage into `target` (row major over `target_rect`).
-	/// `on_raise(index)` is called for every target pixel whose coverage this glyph raised.
-	#[allow(clippy::too_many_arguments)]
+	/// only (`area`) of a row major buffer over `target_rect`: `merge(index, coverage)` is called
+	/// for every non-zero coverage value (once per `zeno` style: a faux bold fill visits a pixel
+	/// twice), `index` being the pixel's index in the target buffer.
 	pub(crate) fn rasterize_into(
 		&self,
 		shape: GlyphShape,
 		shift: [f32; 2],
 		area: [i32; 4],
 		target_rect: [i32; 4],
-		target: &mut [u8],
 		buffers: &mut RasterBuffers,
-		mut on_raise: impl FnMut(usize),
+		mut merge: impl FnMut(usize, u8),
 	) {
 		let Some((style, extra)) = self.styles(shape) else {
 			return;
@@ -354,10 +373,8 @@ impl PreparedGlyph {
 				let start = (y0 - target_rect[1]) as usize + row;
 				let start = start * target_width + (x0 - target_rect[0]) as usize;
 				for (column, value) in source.iter().enumerate() {
-					let index = start + column;
-					if *value > target[index] {
-						target[index] = *value;
-						on_raise(index);
+					if *value > 0 {
+						merge(start + column, *value);
 					}
 				}
 			}

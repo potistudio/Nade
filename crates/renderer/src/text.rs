@@ -9,7 +9,8 @@ use rayon::prelude::*;
 use crate::compositor::{self, Paint};
 
 /// Layout box of `evaluated` in layer px (+Y down, around the layer origin). Used by the UI
-/// for selection gizmos and hit-testing; matches what [`draw_text`] lays out.
+/// for selection gizmos and hit-testing; matches what [`draw_text`] lays out. Text animators
+/// move the drawn glyphs, never this box: gizmos stay put while the text animates.
 pub fn measure_text_document(evaluated: &EvaluatedText) -> Rect {
 	layout_text(evaluated, FontCatalog::global()).layout_bounds
 }
@@ -91,12 +92,16 @@ mod tests {
 	}
 
 	fn text_scene(document: nade_typography::TextDocument, opacity: f32) -> Scene {
+		text_scene_at(document, opacity, 0.0)
+	}
+
+	fn text_scene_at(document: nade_typography::TextDocument, opacity: f32, time: f32) -> Scene {
 		let mut composition = Composition::new(nade_core::CompositionId::new(0), "Text", 240, 240, 30.0);
 		composition.set_background([0.0, 0.0, 0.0, 1.0]);
 		let layer = composition.add_instance_named(NodeId::new(0), "Text");
 		layer.set_content(InstanceContent::from_text_document(document));
 		layer.transform.opacity = opacity;
-		Scene::from_composition(&composition, 0.0, 1.0, |_| true, &())
+		Scene::from_composition(&composition, time, 1.0, |_| true, &())
 	}
 
 	#[test]
@@ -247,5 +252,82 @@ mod tests {
 		let image = crate::render_scene(&text_scene(document, 1.0));
 		let [min_x, min_y, max_x, max_y] = lit_bounds(&image).expect("plate pixels");
 		assert_eq!((max_x - min_x + 1, max_y - min_y + 1), (80, 40));
+	}
+	/// Lit pixel count of `image` left and right of the column `split`.
+	fn lit_halves(image: &RgbaImage, split: u32) -> (usize, usize) {
+		image
+			.enumerate_pixels()
+			.filter(|(_, _, pixel)| pixel[0] > 32)
+			.fold((0, 0), |(left, right), (x, _, _)| {
+				if x < split {
+					(left + 1, right)
+				} else {
+					(left, right + 1)
+				}
+			})
+	}
+
+	fn animated(preset: nade_typography::TextAnimatorPreset) -> nade_typography::TextDocument {
+		let mut document = nade_typography::TextDocument::new("HHHH");
+		document.default_style.font_size = 40.0;
+		document.add_animator(preset.build(0));
+		document
+	}
+
+	#[test]
+	fn typewriter_animates_across_frames() {
+		let document = animated(nade_typography::TextAnimatorPreset::Typewriter);
+		let frames = [0.0, 0.5, 1.0].map(|time| {
+			let scene = text_scene_at(document.clone(), 1.0, time);
+			let LayerKind::Text(evaluated) = &scene.layers[0].kind else {
+				panic!("expected a text layer");
+			};
+			(measure_text_document(evaluated), crate::render_scene(&scene))
+		});
+		// The gizmo box never moves while the text animates.
+		assert!(frames.iter().all(|(bounds, _)| *bounds == frames[0].0));
+		// Layer origin at the comp center (120, 120); the split between the 2nd and 3rd H.
+		let split = (120.0 + frames[0].0.center()[0]).round() as u32;
+		let [start, middle, end] = frames.map(|(_, image)| lit_halves(&image, split));
+		assert_eq!(start, (0, 0), "nothing typed at 0 s");
+		assert!(middle.0 > 50 && middle.1 == 0, "left half typed at 0.5 s: {middle:?}");
+		assert!(end.0 >= middle.0 && end.1 > 50, "everything typed at 1 s: {end:?}");
+	}
+
+	#[test]
+	fn fade_up_settles_on_the_static_text() {
+		let document = animated(nade_typography::TextAnimatorPreset::FadeUp);
+		let mut plain = document.clone();
+		plain.animators.clear();
+		let render = |document: &nade_typography::TextDocument, time: f32| {
+			crate::render_scene(&text_scene_at(document.clone(), 1.0, time))
+		};
+		let start = render(&document, 0.0);
+		assert!(lit_bounds(&start).is_none(), "hidden at 0 s");
+		let middle = render(&document, 0.5);
+		let end = render(&document, 1.0);
+		let rest = render(&plain, 1.0);
+		assert!(lit_bounds(&middle).is_some());
+		assert_ne!(middle, rest, "still moving at 0.5 s");
+		assert_eq!(end, rest, "landed at 1 s");
+		// The animator pushes glyphs below the static ink.
+		let [_, _, _, middle_bottom] = lit_bounds(&middle).unwrap();
+		let [_, _, _, rest_bottom] = lit_bounds(&rest).unwrap();
+		assert!(middle_bottom > rest_bottom, "{middle_bottom} vs {rest_bottom}");
+	}
+
+	#[test]
+	fn tracking_expand_renders_beyond_the_layout_box() {
+		let mut document = animated(nade_typography::TextAnimatorPreset::TrackingExpand);
+		// Small enough to stay on the 240 px canvas: three gaps of 0.2 em = 12 px.
+		document.default_style.font_size = 20.0;
+		let scene = text_scene_at(document, 1.0, 1.0);
+		let LayerKind::Text(evaluated) = &scene.layers[0].kind else {
+			panic!("expected a text layer");
+		};
+		let bounds = measure_text_document(evaluated);
+		let [_, _, max_x, _] = lit_bounds(&crate::render_scene(&scene)).unwrap();
+		assert!(max_x < 239, "on canvas");
+		assert!(max_x as f32 > 120.0 + bounds.max_x + 6.0, "{max_x} vs {bounds:?}");
 	}
 }

@@ -26,6 +26,25 @@
 //! coverage buffers, clipped to the layer rect: no per-glyph mask is kept. The caller composites
 //! the finished layer onto its canvas once, with the layer opacity and blend mode.
 //!
+//! **Animators** ([`EvaluatedText::animators`], see [`crate::animator`]) are evaluated once per
+//! cluster; without any, nothing is evaluated and every glyph takes the static fast path. With
+//! them, every glyph is drawn with its animated
+//! [`GlyphEvalTransform::glyph_transform`] (the outline is re-baked at the animated scale, so
+//! enlarged, rotated or skewed glyphs stay sharp) and the layer rect follows the animated
+//! outlines, so glyphs moved or grown out of the layout box are never cut off. Per glyph:
+//!
+//! * `opacity` scales its fill and stroke coverage before the layer-wide max-union; a glyph at
+//!   opacity 0 is skipped entirely. `Outside` strokes are punched by the **un-faded** glyph
+//!   shapes, so they never show through a semi-transparent glyph;
+//! * `fill_color` blends the glyph's straight fill (solid, rich-text override, or the gradient
+//!   sample, un-premultiplied) towards the target before premultiplying; gradients are sampled
+//!   at the glyph's rest position, so they move with it;
+//! * `stroke_color` / `stroke_width` restyle the glyph's share of every stroke layer, keeping
+//!   the layer-wide stroke order.
+//!
+//! Decorations follow their clusters (span and block offset through the animated matrix) and
+//! fade with them; background boxes stay static, like the layout box the gizmos show.
+//!
 //! [`TextBackground`]: crate::model::appearance::TextBackground
 //! [`TextAppearance::strokes`]: crate::model::appearance::TextAppearance::strokes
 
@@ -34,8 +53,9 @@ use nade_core::Affine;
 use super::shader::{Shader, premultiply};
 use super::shape::{ScreenMap, box_coverage, canvas_bounds};
 use super::{GlyphShape, PreparedGlyph, RasterBuffers, intersect, pixel_rect};
-use crate::layout::{LaidOutCluster, Rect, TextLayout};
-use crate::model::appearance::{BackgroundScope, GradientScope, PaintOrder, StrokePosition};
+use crate::animator::{GlyphEvalTransform, evaluate_cluster_animators};
+use crate::layout::{LaidOutCluster, LaidOutGlyph, Rect, TextLayout};
+use crate::model::appearance::{BackgroundScope, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition};
 use crate::model::document::EvaluatedText;
 use crate::model::paragraph::BoxMode;
 
@@ -121,10 +141,13 @@ enum DecorationPaint {
 struct DecorationSegment {
 	rect: Rect,
 	paint: DecorationPaint,
+	/// Animated opacity of the clusters underneath, `0..=1`.
+	opacity: f32,
 }
 
 /// Renders the text layer through `matrix` (layer px → canvas px), clipped to the canvas
-/// `[0, canvas[0]) × [0, canvas[1])`. See the [module docs](self) for the pass order.
+/// `[0, canvas[0]) × [0, canvas[1])`. See the [module docs](self) for the pass order and the
+/// animator support.
 ///
 /// `None` when nothing can be drawn: singular transform, empty canvas, or nothing visible on it.
 pub fn render_text_layer(
@@ -143,53 +166,80 @@ pub fn render_text_layer(
 	];
 	let appearance = &evaluated.appearance;
 	let base = Shader::new(&appearance.fill);
+
+	// Animators, one result per cluster (every glyph of a cluster shares it). Without animators
+	// nothing is evaluated and every glyph uses the identity.
+	let animation: Option<Vec<GlyphEvalTransform>> = (!evaluated.animators.is_empty())
+		.then(|| evaluate_cluster_animators(layout, &evaluated.animators, evaluated.paragraph.alignment));
+	let animation = animation.as_deref();
+	let animated = |glyph: &LaidOutGlyph| animation_of(animation, glyph.cluster_index);
+	let animates = |test: fn(&GlyphEvalTransform) -> bool| animation.is_some_and(|clusters| clusters.iter().any(test));
+	let fades = animates(|animated| glyph_opacity(animated) < 1.0);
+	let moves = animates(|animated| animated.matrix != Affine::IDENTITY);
+	let animates_fill_color = animates(|animated| animated.fill_color.is_some());
+	let animates_stroke_color = animates(|animated| animated.stroke_color.is_some());
+	let animates_stroke_width = animates(|animated| animated.stroke_width.is_some());
+
 	let glyphs: Vec<Option<PreparedGlyph>> = layout
 		.glyphs
 		.iter()
-		.map(|glyph| PreparedGlyph::new(glyph, matrix))
+		.map(|glyph| {
+			let animated = animated(glyph);
+			if glyph_opacity(animated) <= 0.0 {
+				// Fully transparent (e.g. not yet typed): neither fill nor strokes.
+				return None;
+			}
+			if animated.matrix == Affine::IDENTITY {
+				PreparedGlyph::new(glyph, matrix)
+			} else {
+				PreparedGlyph::with_transform(glyph, matrix, &animated.glyph_transform(glyph))
+			}
+		})
 		.collect();
-	// Back (last, outermost) to front (first, innermost).
-	let strokes: Vec<(StrokePosition, [f32; 4], GlyphShape, [f32; 2])> = appearance
+	// Back (last, outermost) to front (first, innermost). A stroke that is invisible as styled is
+	// kept when an animator can widen or tint it.
+	let strokes: Vec<StrokePass> = appearance
 		.strokes
 		.iter()
 		.rev()
 		.filter(|stroke| {
 			stroke.enabled
 				&& stroke.width.is_finite()
-				&& stroke.width > 0.0
+				&& (stroke.width > 0.0 || animates_stroke_width)
 				&& stroke.color[3].is_finite()
-				&& stroke.color[3] > 0.0
+				&& (stroke.color[3] > 0.0 || animates_stroke_color)
 		})
 		.map(|stroke| {
-			let width = match stroke.position {
-				StrokePosition::Outside => stroke.width * 2.0,
-				StrokePosition::Center => stroke.width,
-			};
-			let shape = GlyphShape::Stroke {
-				width,
+			let offset = stroke.offset.map(|value| if value.is_finite() { value } else { 0.0 });
+			StrokePass {
+				position: stroke.position,
+				color: stroke.color,
+				width: stroke.width,
 				join: stroke.join,
 				miter_limit: stroke.miter_limit,
-			};
-			let offset = stroke.offset.map(|value| if value.is_finite() { value } else { 0.0 });
-			(stroke.position, stroke.color, shape, matrix.apply_vector(offset))
+				shift: matrix.apply_vector(offset),
+			}
 		})
 		.collect();
 	let boxes = background_boxes(layout, evaluated);
-	let decorations = decoration_segments(layout, &base);
+	let decorations = decoration_segments(layout, &base, animation);
 
-	// Tight canvas region: glyph ink + stroke reach + decorations (clipped to the clip rect),
-	// plus the background boxes.
+	// Tight canvas region: glyph ink + stroke reach (both where the animators put them) +
+	// decorations (clipped to the clip rect), plus the background boxes.
 	let mut ink: Option<Rect> = None;
 	let mut grow = |rect: Rect| ink = Some(ink.map_or(rect, |ink| ink.union(&rect)));
-	for glyph in glyphs.iter().flatten() {
-		grow(glyph.bounds.expand(glyph.reach(GlyphShape::Fill)));
-		for (_, _, shape, shift) in &strokes {
-			let reach = glyph.bounds.expand(glyph.reach(*shape));
+	for (glyph, prepared) in layout.glyphs.iter().zip(&glyphs) {
+		let Some(prepared) = prepared else {
+			continue;
+		};
+		grow(prepared.bounds.expand(prepared.reach(GlyphShape::Fill)));
+		for stroke in &strokes {
+			let reach = prepared.bounds.expand(prepared.reach(stroke.shape(animated(glyph))));
 			grow(Rect::new(
-				reach.min_x + shift[0],
-				reach.min_y + shift[1],
-				reach.max_x + shift[0],
-				reach.max_y + shift[1],
+				reach.min_x + stroke.shift[0],
+				reach.min_y + stroke.shift[1],
+				reach.max_x + stroke.shift[0],
+				reach.max_y + stroke.shift[1],
 			));
 		}
 	}
@@ -269,64 +319,112 @@ pub fn render_text_layer(
 	});
 	let clip = clip.as_deref();
 
-	// Layer-wide fill coverage (also punches `Outside` strokes) and, when glyphs differ in
-	// color or gradient bounds, the glyph that contributed each pixel's coverage.
+	// Layer-wide fill coverage (each glyph's coverage scaled by its animated opacity) and, when
+	// glyphs differ in color or gradient placement, the glyph that contributed each pixel's
+	// coverage. Gradients follow animated glyphs, so moving glyphs need owners too.
 	let needs_owner = layout.glyphs.iter().any(|glyph| glyph.fill_color.is_some())
-		|| (!base.is_solid() && base.scope != GradientScope::Block);
+		|| (!base.is_solid() && (base.scope != GradientScope::Block || moves))
+		|| animates_fill_color;
 	let mut raster = RasterBuffers::default();
 	let mut fill_coverage = vec![0_u8; if has_glyphs { size } else { 0 }];
+	// Un-faded glyph shapes, punching `Outside` strokes: a stroke never shows inside a
+	// semi-transparent glyph. Without fading glyphs this is the fill coverage itself.
+	let mut shape_coverage = vec![0_u8; if has_glyphs && fades { size } else { 0 }];
 	let mut owner = vec![u32::MAX; if has_glyphs && needs_owner { size } else { 0 }];
-	if has_glyphs {
-		for (index, glyph) in glyphs.iter().enumerate() {
-			let Some(glyph) = glyph else {
-				continue;
-			};
-			glyph.rasterize_into(
-				GlyphShape::Fill,
-				[0.0, 0.0],
-				rect,
-				rect,
-				&mut fill_coverage,
-				&mut raster,
-				|pixel| {
-					if needs_owner {
-						owner[pixel] = index as u32;
-					}
-				},
-			);
-		}
+	for (index, (glyph, prepared)) in layout.glyphs.iter().zip(&glyphs).enumerate() {
+		let Some(prepared) = prepared else {
+			continue;
+		};
+		let opacity = glyph_opacity(animated(glyph));
+		prepared.rasterize_into(GlyphShape::Fill, [0.0, 0.0], rect, rect, &mut raster, |pixel, value| {
+			if fades {
+				shape_coverage[pixel] = shape_coverage[pixel].max(value);
+			}
+			let value = fade(value, opacity);
+			if value > fill_coverage[pixel] {
+				fill_coverage[pixel] = value;
+				if needs_owner {
+					owner[pixel] = index as u32;
+				}
+			}
+		});
 	}
+	let shape_coverage: &[u8] = if fades { &shape_coverage } else { &fill_coverage };
 
 	let passes = match appearance.paint_order {
 		PaintOrder::FillOverStroke => [Pass::Strokes, Pass::Fill],
 		PaintOrder::StrokeOverFill => [Pass::Fill, Pass::Strokes],
 	};
+	// Glyph that contributed each pixel of the current stroke layer (animated stroke colors).
+	let mut stroke_owner = vec![u32::MAX; if has_glyphs && animates_stroke_color { size } else { 0 }];
 	for pass in passes.into_iter().filter(|_| has_glyphs) {
 		match pass {
 			Pass::Strokes => {
-				for (position, color, shape, shift) in &strokes {
+				for stroke in &strokes {
 					coverage.fill(0);
-					for glyph in glyphs.iter().flatten() {
-						glyph.rasterize_into(*shape, *shift, rect, rect, &mut coverage, &mut raster, |_| {});
+					stroke_owner.fill(u32::MAX);
+					for (index, (glyph, prepared)) in layout.glyphs.iter().zip(&glyphs).enumerate() {
+						let Some(prepared) = prepared else {
+							continue;
+						};
+						let animated = animated(glyph);
+						let opacity = glyph_opacity(animated);
+						let shape = stroke.shape(animated);
+						prepared.rasterize_into(shape, stroke.shift, rect, rect, &mut raster, |pixel, value| {
+							let value = fade(value, opacity);
+							if value > coverage[pixel] {
+								coverage[pixel] = value;
+								if animates_stroke_color {
+									stroke_owner[pixel] = index as u32;
+								}
+							}
+						});
 					}
-					if *position == StrokePosition::Outside {
-						for (stroke, fill) in coverage.iter_mut().zip(&fill_coverage) {
-							*stroke = ((u16::from(*stroke) * u16::from(255 - *fill) + 127) / 255) as u8;
+					if stroke.position == StrokePosition::Outside {
+						for (stroke, shape) in coverage.iter_mut().zip(shape_coverage) {
+							*stroke = ((u16::from(*stroke) * u16::from(255 - *shape) + 127) / 255) as u8;
 						}
 					}
-					let color = premultiply(*color);
-					paint(&mut layer, &coverage, clip, |_, _| color);
+					let color = premultiply(stroke.color);
+					paint(&mut layer, &coverage, clip, |index, _| {
+						let glyph = stroke_owner
+							.get(index)
+							.and_then(|owner| layout.glyphs.get(*owner as usize));
+						match glyph.map(animated) {
+							Some(animated) if animated.stroke_color.is_some() => {
+								premultiply(animated.apply_stroke_color(stroke.color))
+							}
+							_ => color,
+						}
+					});
 				}
 			}
 			Pass::Fill => {
 				let solid = base.is_solid().then(|| base.sample(&layout.layout_bounds, [0.0, 0.0]));
+				let solid_straight = match &appearance.fill {
+					FillStyle::Solid(color) => Some(*color),
+					_ => None,
+				};
+				// Animated layer px → layer px of the glyph at rest, so gradients stick to moving
+				// glyphs.
+				let rest: Vec<Affine> = match animation {
+					Some(clusters) if moves && !base.is_solid() => clusters
+						.iter()
+						.map(|animated| animated.matrix.inverse().unwrap_or(Affine::IDENTITY))
+						.collect(),
+					_ => Vec::new(),
+				};
 				paint(&mut layer, &fill_coverage, clip, |index, [x, y]| {
 					let glyph = owner.get(index).and_then(|owner| layout.glyphs.get(*owner as usize));
+					let animated = glyph.map_or(&GlyphEvalTransform::IDENTITY, animated);
 					if let Some(color) = glyph.and_then(|glyph| glyph.fill_color) {
-						return premultiply(color);
+						return premultiply(animated.apply_fill_color(color));
 					}
 					if let Some(solid) = solid {
-						return solid;
+						return match (animated.fill_color, solid_straight) {
+							(Some(_), Some(straight)) => premultiply(animated.apply_fill_color(straight)),
+							_ => solid,
+						};
 					}
 					let bounds = match (base.scope, glyph) {
 						(GradientScope::PerLine, Some(glyph)) => layout
@@ -339,7 +437,16 @@ pub fn render_text_layer(
 							.map_or(layout.layout_bounds, |cluster| cluster.bounds),
 						_ => layout.layout_bounds,
 					};
-					base.sample(&bounds, map.local(x, y))
+					let mut point = map.local(x, y);
+					if let Some(rest) = glyph.and_then(|glyph| rest.get(glyph.cluster_index)) {
+						point = rest.apply(point);
+					}
+					let color = base.sample(&bounds, point);
+					if animated.fill_color.is_some() {
+						premultiply(animated.apply_fill_color(unpremultiply(color)))
+					} else {
+						color
+					}
 				});
 			}
 		}
@@ -358,7 +465,7 @@ pub fn render_text_layer(
 				continue;
 			};
 			for_each_pixel(&map, rect, pixel_rect(&bounds.expand(1.0)), |index, local| {
-				let value = to_byte(box_coverage(&map, &other.rect, 0.0, local));
+				let value = to_byte(box_coverage(&map, &other.rect, 0.0, local) * other.opacity);
 				coverage[index] = coverage[index].saturating_add(value);
 			});
 		}
@@ -371,6 +478,71 @@ pub fn render_text_layer(
 	}
 
 	Some(layer)
+}
+
+/// One stroke of [`TextAppearance::strokes`], ready for the stroke passes.
+///
+/// [`TextAppearance::strokes`]: crate::model::appearance::TextAppearance::strokes
+struct StrokePass {
+	position: StrokePosition,
+	/// Straight RGBA.
+	color: [f32; 4],
+	/// Styled width, layer px (before animators and the `Outside` doubling).
+	width: f32,
+	join: StrokeJoin,
+	miter_limit: f32,
+	/// Canvas px offset.
+	shift: [f32; 2],
+}
+
+impl StrokePass {
+	/// Shape of this stroke around a glyph with the animated stroke width. An `Outside` stroke is
+	/// twice as wide, centered on the outline, its inner half punched out by the glyph shape.
+	fn shape(&self, animated: &GlyphEvalTransform) -> GlyphShape {
+		let width = animated.apply_stroke_width(self.width);
+		GlyphShape::Stroke {
+			width: match self.position {
+				StrokePosition::Outside => width * 2.0,
+				StrokePosition::Center => width,
+			},
+			join: self.join,
+			miter_limit: self.miter_limit,
+		}
+	}
+}
+
+/// The animator result of `cluster`; the identity without animators.
+fn animation_of(animation: Option<&[GlyphEvalTransform]>, cluster: usize) -> &GlyphEvalTransform {
+	animation
+		.and_then(|clusters| clusters.get(cluster))
+		.unwrap_or(&GlyphEvalTransform::IDENTITY)
+}
+
+/// Animated opacity factor, `0..=1`.
+fn glyph_opacity(animated: &GlyphEvalTransform) -> f32 {
+	if animated.opacity.is_finite() {
+		animated.opacity.clamp(0.0, 1.0)
+	} else {
+		0.0
+	}
+}
+
+/// `value` coverage scaled by `opacity` (`0..=1`).
+#[inline]
+fn fade(value: u8, opacity: f32) -> u8 {
+	if opacity >= 1.0 {
+		value
+	} else {
+		(f32::from(value) * opacity + 0.5) as u8
+	}
+}
+
+/// Premultiplied → straight RGBA (transparent black for zero alpha).
+fn unpremultiply(color: [f32; 4]) -> [f32; 4] {
+	if color[3] <= 0.0 {
+		return [0.0; 4];
+	}
+	[color[0] / color[3], color[1] / color[3], color[2] / color[3], color[3]]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -495,16 +667,46 @@ fn background_boxes(layout: &TextLayout, evaluated: &EvaluatedText) -> Vec<Rect>
 /// size on the line); color is [`TextDecoration::color`], else the cluster's fill override,
 /// else the layer fill.
 ///
+/// With `animation`, every cluster's slice of the line follows its animator: its inline extent
+/// and block offset are those of its baseline / center axis span through the animated matrix,
+/// and it is weighted by the cluster's opacity (whitespace by the smaller opacity of its
+/// neighbors too, so a gap is only decorated between visible characters). Clusters merge only
+/// with equal opacity and block offset; fully transparent clusters are not decorated.
+///
 /// [`TextDecoration::thickness`]: crate::model::style::TextDecoration::thickness
 /// [`TextDecoration::color`]: crate::model::style::TextDecoration::color
-fn decoration_segments(layout: &TextLayout, base: &Shader) -> Vec<DecorationSegment> {
+fn decoration_segments(
+	layout: &TextLayout,
+	base: &Shader,
+	animation: Option<&[GlyphEvalTransform]>,
+) -> Vec<DecorationSegment> {
 	#[derive(Clone, Copy, PartialEq)]
 	enum Kind {
 		Underline,
 		Strikethrough,
 	}
+	/// A run of decorated clusters along the inline axis.
+	#[derive(Clone, Copy, PartialEq)]
+	struct Run {
+		start: f32,
+		end: f32,
+		thickness: f32,
+		paint: DecorationPaint,
+		opacity: f32,
+		/// Block axis offset, layer px.
+		shift: f32,
+	}
+	impl Run {
+		fn joins(&self, next: &Self) -> bool {
+			self.thickness == next.thickness
+				&& self.paint == next.paint
+				&& self.opacity == next.opacity
+				&& self.shift == next.shift
+		}
+	}
 	let vertical = layout.writing_mode.is_vertical();
 	let mut segments = Vec::new();
+	let mut opacities: Vec<f32> = Vec::new();
 	for line in &layout.lines {
 		let Some(clusters) = layout.clusters.get(line.cluster_range.clone()) else {
 			continue;
@@ -528,42 +730,70 @@ fn decoration_segments(layout: &TextLayout, base: &Shader) -> Vec<DecorationSegm
 			GradientScope::PerLine | GradientScope::PerGlyph => line.bounds,
 		};
 		let block = line.baseline_or_center;
+		let first_index = line.cluster_range.start + first;
+		let animated = |offset: usize| animation_of(animation, first_index + offset);
+		if animation.is_some() {
+			opacities.clear();
+			opacities.extend((0..visible.len()).map(|offset| glyph_opacity(animated(offset))));
+			// Whitespace: never more opaque than the ink on either side.
+			let mut previous = 1.0_f32;
+			for (offset, cluster) in visible.iter().enumerate() {
+				if cluster.is_whitespace {
+					opacities[offset] = opacities[offset].min(previous);
+				} else {
+					previous = opacities[offset];
+				}
+			}
+			let mut next = 1.0_f32;
+			for (offset, cluster) in visible.iter().enumerate().rev() {
+				if cluster.is_whitespace {
+					opacities[offset] = opacities[offset].min(next);
+				} else {
+					next = opacities[offset];
+				}
+			}
+		}
 		for kind in [Kind::Underline, Kind::Strikethrough] {
-			let mut current: Option<(f32, f32, f32, DecorationPaint)> = None;
-			let mut flush = |segment: Option<(f32, f32, f32, DecorationPaint)>| {
-				let Some((start, end, thickness, paint)) = segment else {
+			let mut current: Option<Run> = None;
+			let mut flush = |run: Option<Run>| {
+				let Some(run) = run else {
 					return;
 				};
-				let half = thickness * 0.5;
+				let half = run.thickness * 0.5;
 				let rect = match (vertical, kind) {
 					(false, Kind::Underline) => {
-						let center = block + em * UNDERLINE_OFFSET_EM;
-						Rect::new(start, center - half, end, center + half)
+						let center = block + em * UNDERLINE_OFFSET_EM + run.shift;
+						Rect::new(run.start, center - half, run.end, center + half)
 					}
 					(false, Kind::Strikethrough) => {
-						let center = block - line.ascent * STRIKETHROUGH_ASCENT;
-						Rect::new(start, center - half, end, center + half)
+						let center = block - line.ascent * STRIKETHROUGH_ASCENT + run.shift;
+						Rect::new(run.start, center - half, run.end, center + half)
 					}
 					(true, Kind::Underline) => {
-						let center = -block + line.ascent + thickness * 0.6;
-						Rect::new(center - half, start, center + half, end)
+						let center = -block + line.ascent + run.thickness * 0.6 + run.shift;
+						Rect::new(center - half, run.start, center + half, run.end)
 					}
 					(true, Kind::Strikethrough) => {
-						let center = -block;
-						Rect::new(center - half, start, center + half, end)
+						let center = -block + run.shift;
+						Rect::new(center - half, run.start, center + half, run.end)
 					}
 				};
-				if !rect.is_empty() {
-					segments.push(DecorationSegment { rect, paint });
+				if !rect.is_empty() && run.opacity > 0.0 {
+					segments.push(DecorationSegment {
+						rect,
+						paint: run.paint,
+						opacity: run.opacity,
+					});
 				}
 			};
-			for cluster in visible {
+			for (offset, cluster) in visible.iter().enumerate() {
 				let decoration = cluster.decoration;
 				let enabled = match kind {
 					Kind::Underline => decoration.underline,
 					Kind::Strikethrough => decoration.strikethrough,
 				};
-				let item = enabled.then(|| {
+				let opacity = opacities.get(offset).copied().unwrap_or(1.0);
+				let item = (enabled && opacity > 0.0).then(|| {
 					let thickness = if decoration.thickness.is_finite() && decoration.thickness > 0.0 {
 						decoration.thickness
 					} else {
@@ -582,17 +812,41 @@ fn decoration_segments(layout: &TextLayout, base: &Shader) -> Vec<DecorationSegm
 						None => DecorationPaint::Fill { bounds: fill_bounds },
 					};
 					let bounds = cluster.bounds;
-					let (start, end) = if vertical {
-						(bounds.min_y, bounds.max_y)
+					let (start, end, shift) = if animation.is_none() {
+						if vertical {
+							(bounds.min_y, bounds.max_y, 0.0)
+						} else {
+							(bounds.min_x, bounds.max_x, 0.0)
+						}
 					} else {
-						(bounds.min_x, bounds.max_x)
+						// The cluster's span on the baseline / center axis, animated.
+						let matrix = animated(offset).matrix;
+						if vertical {
+							let axis = -block;
+							let [from, to] =
+								[[axis, bounds.min_y], [axis, bounds.max_y]].map(|point| matrix.apply(point));
+							(from[1].min(to[1]), from[1].max(to[1]), (from[0] + to[0]) * 0.5 - axis)
+						} else {
+							let [from, to] =
+								[[bounds.min_x, block], [bounds.max_x, block]].map(|point| matrix.apply(point));
+							(from[0].min(to[0]), from[0].max(to[0]), (from[1] + to[1]) * 0.5 - block)
+						}
 					};
-					(start, end, thickness, paint)
+					Run {
+						start,
+						end,
+						thickness,
+						paint,
+						opacity,
+						shift,
+					}
 				});
 				current = match (current, item) {
-					(Some(current), Some(next)) if current.2 == next.2 && current.3 == next.3 => {
-						Some((current.0.min(next.0), current.1.max(next.1), current.2, current.3))
-					}
+					(Some(current), Some(next)) if current.joins(&next) => Some(Run {
+						start: current.start.min(next.start),
+						end: current.end.max(next.end),
+						..current
+					}),
 					(current, next) => {
 						flush(current);
 						next
