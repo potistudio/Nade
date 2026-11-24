@@ -27,8 +27,8 @@ pub use animator::{
 	evaluate_animators, evaluate_cluster_animators,
 };
 pub use cache::{
-	CacheStats, DEFAULT_GLYPH_MASK_BYTES, DEFAULT_GLYPH_MASK_ENTRIES, DEFAULT_LAYOUT_CACHE_ENTRIES, GlyphMaskCache,
-	LayoutCacheKey, MAX_CACHED_MASK_BYTES, TextLayoutCache,
+	CacheStats, DEFAULT_GLYPH_MASK_BYTES, DEFAULT_GLYPH_MASK_ENTRIES, DEFAULT_LAYOUT_CACHE_BYTES,
+	DEFAULT_LAYOUT_CACHE_ENTRIES, GlyphMaskCache, LayoutCacheKey, MAX_CACHED_MASK_BYTES, TextLayoutCache,
 };
 pub use font_catalog::{
 	FontBytes, FontCatalog, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,

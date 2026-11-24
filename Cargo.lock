@@ -3296,6 +3296,7 @@ dependencies = [
  "fontdb",
  "harfrust 0.12.0",
  "log",
+ "memmap2",
  "nade_core",
  "serde",
  "serde_json",

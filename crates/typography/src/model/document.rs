@@ -112,8 +112,9 @@ impl TextDocument {
 		self.animators.iter_mut().find(|animator| animator.id == id)
 	}
 
-	/// Snapshot at `time` (seconds, layer local): source text, animated styles, clamped spans
-	/// and the enabled animators.
+	/// Snapshot at `time` (composition time, seconds; the same clock the keyframes, source text
+	/// keys and animators are timed in): source text, animated styles, clamped spans and the
+	/// enabled animators.
 	pub fn evaluate(&self, time: f32) -> EvaluatedText {
 		let (text, spans) = self.source_text.evaluate_at(time, &self.text, &self.spans);
 		let animated = self

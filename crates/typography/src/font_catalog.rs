@@ -7,18 +7,108 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fontdb::{Database, ID, Source, Style};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 pub use crate::model::font::font_family_from_legacy_path;
 use crate::model::font::{DEFAULT_FONT_FAMILY, FontSpec, FontTag, is_bundled_font_path};
 
 /// Shared, immutable font file contents.
-pub type FontBytes = Arc<Vec<u8>>;
+///
+/// Font files on disk are memory mapped (never copied to the heap: a 180 MB emoji collection
+/// costs address space only, and the pages of tables that are never read are never loaded);
+/// embedded fonts point straight at the binary. Cloning shares the same bytes; two `FontBytes`
+/// are the same face data exactly when [`FontBytes::address`] is equal.
+#[derive(Clone)]
+pub struct FontBytes {
+	data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+	mapped: bool,
+}
+
+impl FontBytes {
+	/// Bytes owned on the heap (tests, fonts built at run time).
+	pub fn from_vec(bytes: Vec<u8>) -> Self {
+		Self {
+			data: Arc::new(bytes),
+			mapped: false,
+		}
+	}
+
+	/// Bytes compiled into the binary: never copied.
+	pub fn from_static(bytes: &'static [u8]) -> Self {
+		Self {
+			data: Arc::new(bytes),
+			mapped: false,
+		}
+	}
+
+	/// Memory maps the font file at `path`, falling back to reading it when it cannot be mapped.
+	pub fn from_file(path: &Path) -> std::io::Result<Self> {
+		let file = std::fs::File::open(path)?;
+		// SAFETY: the mapping is read only. Like `fontdb` (which maps the same system font
+		// files), this assumes font files are not truncated while the app runs; a file replaced
+		// through a rename keeps the mapped (old) inode alive.
+		match unsafe { memmap2::Mmap::map(&file) } {
+			Ok(map) => Ok(Self {
+				data: Arc::new(map),
+				mapped: true,
+			}),
+			Err(error) => {
+				log::debug!("Cannot map font {}: {error}; reading it", path.display());
+				std::fs::read(path).map(Self::from_vec)
+			}
+		}
+	}
+
+	/// The bytes of a `fontdb` source that already holds its data in memory.
+	fn from_shared(data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
+		Self { data, mapped: false }
+	}
+
+	pub fn as_slice(&self) -> &[u8] {
+		(*self.data).as_ref()
+	}
+
+	/// The bytes are a memory map of a file (not a heap copy).
+	pub fn is_mapped(&self) -> bool {
+		self.mapped
+	}
+
+	/// Identity of the shared bytes (stable while any clone is alive).
+	pub fn address(&self) -> usize {
+		Arc::as_ptr(&self.data).cast::<()>() as usize
+	}
+}
+
+impl std::ops::Deref for FontBytes {
+	type Target = [u8];
+
+	fn deref(&self) -> &[u8] {
+		self.as_slice()
+	}
+}
+
+impl AsRef<[u8]> for FontBytes {
+	fn as_ref(&self) -> &[u8] {
+		self.as_slice()
+	}
+}
+
+impl fmt::Debug for FontBytes {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("FontBytes")
+			.field("len", &self.as_slice().len())
+			.field("mapped", &self.mapped)
+			.finish()
+	}
+}
 
 /// Bundled fonts compiled into the binary, keyed by their path inside `assets/fonts`.
 /// The first entry is the default font every lookup can fall back to.
-const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
+static EMBEDDED_FONTS: &[(&str, &[u8])] = &[
 	(
 		"Rubik/Rubik_regular.ttf",
 		include_bytes!(concat!(
@@ -109,6 +199,13 @@ impl ResolvedFontData {
 	pub fn has_glyph(&self, ch: char) -> bool {
 		self.glyph_id(ch).is_some()
 	}
+
+	/// The face has a glyph for `ch` that the vector rasterizer can draw: a non-empty outline,
+	/// or any glyph for characters drawn without ink ([`is_inkless`]). Bitmap-only glyphs
+	/// (`sbix` / `CBDT` / `EBDT` color emoji with empty or missing outlines) do not count.
+	pub fn can_draw(&self, ch: char) -> bool {
+		self.font_ref().is_some_and(|font| can_draw(&font, ch))
+	}
 }
 
 impl PartialEq for ResolvedFontData {
@@ -196,6 +293,8 @@ pub struct FontCatalog {
 	data_by_path: RwLock<HashMap<PathBuf, FontBytes>>,
 	custom_faces: RwLock<HashMap<PathBuf, Option<Arc<CustomFace>>>>,
 	char_cache: RwLock<HashMap<CharCacheKey, Option<ResolvedFontData>>>,
+	/// [`ResolvedFontData::can_draw`] of primary faces, per face and character.
+	drawable_cache: RwLock<HashMap<(FontKey, u32, char), bool>>,
 	scan_cache: RwLock<HashMap<char, Option<ID>>>,
 	scan_order: OnceLock<Vec<ID>>,
 }
@@ -235,8 +334,10 @@ impl FontCatalog {
 		let mut default_id = None;
 
 		for (relative, bytes) in EMBEDDED_FONTS {
-			let data: FontBytes = Arc::new(bytes.to_vec());
-			let ids: Vec<ID> = db.load_font_source(Source::Binary(data.clone())).into_iter().collect();
+			// One shared, uncopied view of the embedded bytes for the database and the catalog.
+			let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(*bytes);
+			let data = FontBytes::from_shared(shared.clone());
+			let ids: Vec<ID> = db.load_font_source(Source::Binary(shared)).into_iter().collect();
 			for id in &ids {
 				data_by_id.insert(*id, data.clone());
 			}
@@ -303,6 +404,7 @@ impl FontCatalog {
 			data_by_path: RwLock::new(HashMap::new()),
 			custom_faces: RwLock::new(HashMap::new()),
 			char_cache: RwLock::new(HashMap::new()),
+			drawable_cache: RwLock::new(HashMap::new()),
 			scan_cache: RwLock::new(HashMap::new()),
 			scan_order: OnceLock::new(),
 		}
@@ -422,9 +524,11 @@ impl FontCatalog {
 		font
 	}
 
-	/// A face that has a glyph for `ch`: the primary font, its `fallback_families`, well known
-	/// system / bundled families, then any font in the catalog. `None` if nothing covers `ch`.
-	/// Control characters always map to the primary font.
+	/// A face that can draw `ch` ([`ResolvedFontData::can_draw`]): the primary font, its
+	/// `fallback_families`, well known system / bundled families, then any font in the catalog.
+	/// `None` if nothing covers `ch` with a drawable outline (bitmap-only color emoji faces are
+	/// skipped: the vector rasterizer would draw them invisible). Control characters always map
+	/// to the primary font.
 	///
 	/// Resolves `primary` first (which may touch the file system for custom paths); callers that
 	/// already hold the resolved face should use [`FontCatalog::resolve_for_char_with_primary`].
@@ -442,7 +546,7 @@ impl FontCatalog {
 		primary: &ResolvedFontData,
 		fallback_families: &[String],
 	) -> Option<ResolvedFontData> {
-		if ch.is_control() || primary.has_glyph(ch) {
+		if ch.is_control() || self.primary_can_draw(primary, ch) {
 			return Some(primary.clone());
 		}
 		let key = CharCacheKey {
@@ -458,6 +562,24 @@ impl FontCatalog {
 		let found = self.find_fallback(ch, fallback_families, weight, italic);
 		write_lock(&self.char_cache).insert(key, found.clone());
 		found
+	}
+
+	/// [`ResolvedFontData::can_draw`] of a primary face, cached per face and character (the
+	/// charmap lookup alone decides for characters the face has no glyph for).
+	pub fn primary_can_draw(&self, primary: &ResolvedFontData, ch: char) -> bool {
+		if !primary.has_glyph(ch) {
+			return false;
+		}
+		if is_inkless(ch) {
+			return true;
+		}
+		let key = (primary.key.clone(), primary.face_index, ch);
+		if let Some(cached) = read_lock(&self.drawable_cache).get(&key) {
+			return *cached;
+		}
+		let drawable = primary.can_draw(ch);
+		write_lock(&self.drawable_cache).insert(key, drawable);
+		drawable
 	}
 
 	/// `(weight, italic)` of a loaded face (`(400, false)` when unknown).
@@ -623,21 +745,16 @@ impl FontCatalog {
 		self.font_for_id(id).map(|font| font.data)
 	}
 
-	/// Glyph check without caching the font bytes (memory maps file sources).
+	/// Fallback candidate check ([`can_draw`]) without caching the font bytes (`fontdb` memory
+	/// maps file sources for the duration of the check).
 	fn face_has_glyph(&self, id: ID, ch: char) -> bool {
 		if let Some(data) = read_lock(&self.data_by_id).get(&id).cloned() {
 			let index = self.db.face(id).map_or(0, |face| face.index);
-			return FontRef::from_index(&data, index)
-				.ok()
-				.and_then(|font| nominal_glyph(&font, ch))
-				.is_some();
+			return FontRef::from_index(&data, index).is_ok_and(|font| can_draw(&font, ch));
 		}
 		self.db
 			.with_face_data(id, |data, index| {
-				FontRef::from_index(data, index)
-					.ok()
-					.and_then(|font| nominal_glyph(&font, ch))
-					.is_some()
+				FontRef::from_index(data, index).is_ok_and(|font| can_draw(&font, ch))
 			})
 			.unwrap_or(false)
 	}
@@ -648,19 +765,21 @@ impl FontCatalog {
 		}
 		let face = self.db.face(id)?;
 		let data = match &face.source {
-			Source::Binary(bytes) => Arc::new((**bytes).as_ref().to_vec()),
-			source => self.load_path_bytes(source_path(source)?)?,
+			Source::Binary(bytes) => FontBytes::from_shared(bytes.clone()),
+			Source::SharedFile(_, bytes) => FontBytes::from_shared(bytes.clone()),
+			Source::File(path) => self.load_path_bytes(path)?,
 		};
 		write_lock(&self.data_by_id).insert(id, data.clone());
 		Some(data)
 	}
 
+	/// The (memory mapped) bytes of the font file at `path`, shared by every face in it.
 	fn load_path_bytes(&self, path: &Path) -> Option<FontBytes> {
 		if let Some(data) = read_lock(&self.data_by_path).get(path) {
 			return Some(data.clone());
 		}
-		let data = match std::fs::read(path) {
-			Ok(bytes) => Arc::new(bytes),
+		let data = match FontBytes::from_file(path) {
+			Ok(bytes) => bytes,
 			Err(error) => {
 				log::warn!("Failed to read font {}: {error}", path.display());
 				return None;
@@ -704,6 +823,80 @@ fn nominal_glyph(font: &FontRef<'_>, ch: char) -> Option<u32> {
 		.map(ch)
 		.map(|glyph| glyph.to_u32())
 		.filter(|glyph| *glyph != 0)
+}
+
+/// `ch` maps to a glyph the vector rasterizer can draw: a non-empty outline, or any glyph for
+/// characters drawn without ink.
+fn can_draw(font: &FontRef<'_>, ch: char) -> bool {
+	let Some(glyph) = nominal_glyph(font, ch) else {
+		return false;
+	};
+	is_inkless(ch) || glyph_has_outline(font, glyph)
+}
+
+/// The glyph has at least one outline drawing command (`glyf` / `CFF` / `CFF2`). Bitmap-only
+/// glyphs (`sbix`, `CBDT`, `EBDT` without outlines) have none.
+fn glyph_has_outline(font: &FontRef<'_>, glyph: u32) -> bool {
+	let Some(outline) = font.outline_glyphs().get(GlyphId::new(glyph)) else {
+		return false;
+	};
+	let mut pen = HasContourPen::default();
+	outline
+		.draw(
+			DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+			&mut pen,
+		)
+		.is_ok()
+		&& pen.drawn
+}
+
+/// Records whether an outline draws anything.
+#[derive(Default)]
+struct HasContourPen {
+	drawn: bool,
+}
+
+impl OutlinePen for HasContourPen {
+	fn move_to(&mut self, _: f32, _: f32) {}
+
+	fn line_to(&mut self, _: f32, _: f32) {
+		self.drawn = true;
+	}
+
+	fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+		self.drawn = true;
+	}
+
+	fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+		self.drawn = true;
+	}
+
+	fn close(&mut self) {}
+}
+
+/// Characters drawn without ink: whitespace, controls and default ignorable code points
+/// (joiners, bidi controls, variation selectors, tags, …). An empty glyph is their correct
+/// rendering, so they never need a drawable outline.
+pub(crate) fn is_inkless(ch: char) -> bool {
+	ch.is_whitespace()
+		|| ch.is_control()
+		|| matches!(
+			u32::from(ch),
+			0x00AD
+				| 0x034F | 0x061C
+				| 0x115F..=0x1160
+				| 0x17B4..=0x17B5
+				| 0x180B..=0x180F
+				| 0x200B..=0x200F
+				| 0x202A..=0x202E
+				| 0x2060..=0x206F
+				| 0x3164 | 0xFE00..=0xFE0F
+				| 0xFEFF | 0xFFA0
+				| 0xFFF0..=0xFFF8
+				| 0x1BCA0..=0x1BCA3
+				| 0x1D173..=0x1D17A
+				| 0xE0000..=0xE0FFF
+		)
 }
 
 fn localized(font: &FontRef<'_>, id: StringId) -> Option<String> {
@@ -926,6 +1119,98 @@ mod tests {
 					assert_ne!(data.key, catalog.default_font().data.key);
 				}
 				None => log::warn!("No system font covers {ch}; skipping (headless environment?)"),
+			}
+		}
+	}
+
+	#[test]
+	fn font_bytes_are_never_heap_copies() {
+		let catalog = catalog();
+		// Embedded fonts point straight at the binary.
+		let default = &catalog.default_font().data.data;
+		assert_eq!(default.as_slice().as_ptr(), EMBEDDED_FONTS[0].1.as_ptr());
+		assert_eq!(default.len(), EMBEDDED_FONTS[0].1.len());
+		// Font files are memory mapped, and every face of a file shares one mapping.
+		let path = std::env::temp_dir().join(format!("nade_typography_mapped_{}.ttf", std::process::id()));
+		std::fs::write(&path, EMBEDDED_FONTS[1].1).unwrap();
+		let spec = FontSpec {
+			custom_path: Some(path.clone()),
+			..FontSpec::new("Nonexistent")
+		};
+		let first = catalog.resolve_font(&spec);
+		let second = catalog.resolve_font(&spec);
+		let _ = std::fs::remove_file(&path);
+		assert!(first.data.data.is_mapped(), "{:?}", first.data.data);
+		assert_eq!(first.data.data.address(), second.data.data.address());
+		assert!(first.data.has_glyph('A'));
+
+		// System faces (when there are any) are mapped too.
+		let global = FontCatalog::global();
+		for ch in ['あ', 'Ж', '→'] {
+			if let Some(data) = global.resolve_for_char(ch, &FontSpec::new("Definitely Not A Font"))
+				&& let FontKey::Database(id) = data.key
+				&& matches!(
+					global.database().face(id).map(|face| &face.source),
+					Some(Source::File(_))
+				) {
+				assert!(data.data.is_mapped(), "{ch}: {data:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn drawable_outlines_decide_coverage() {
+		let catalog = catalog();
+		let rubik = &catalog.default_font().data;
+		let font = rubik.font_ref().unwrap();
+		let space = nominal_glyph(&font, ' ').unwrap();
+		let letter = nominal_glyph(&font, 'A').unwrap();
+		assert!(!glyph_has_outline(&font, space), "a space has no contour");
+		assert!(glyph_has_outline(&font, letter));
+		// Inkless characters only need a glyph; everything else needs a contour.
+		assert!(rubik.can_draw(' ') && rubik.can_draw('A'));
+		assert!(catalog.primary_can_draw(rubik, ' ') && catalog.primary_can_draw(rubik, 'A'));
+		assert!(!rubik.can_draw('あ') && !catalog.primary_can_draw(rubik, 'あ'));
+		assert!(is_inkless('\u{200D}') && is_inkless('\u{FE0F}') && is_inkless('\u{3000}'));
+		assert!(!is_inkless('A') && !is_inkless('😀'));
+	}
+
+	#[test]
+	fn bitmap_only_emoji_never_resolve_silently() {
+		let catalog = FontCatalog::global();
+		let primary = FontSpec::default();
+		// Whatever the system has: a face that resolves really draws the character with
+		// outlines, and a bitmap-only color emoji face is never picked.
+		for ch in ['😀', '🎉', '♥'] {
+			let resolved = catalog.resolve_for_char(ch, &primary);
+			if let Some(data) = &resolved {
+				assert!(
+					data.can_draw(ch),
+					"{ch} resolved to a face without an outline: {data:?}"
+				);
+			}
+			let mut document = crate::model::document::TextDocument::new(ch.to_string());
+			document.default_style.font_size = 64.0;
+			let evaluated = document.evaluate(0.0);
+			let layout = crate::layout::layout_text(&evaluated, catalog);
+			// Either it is flagged missing, or it draws ink.
+			let ink: f32 = crate::rasterizer::render_text_layer(
+				&layout,
+				&evaluated,
+				&nade_core::Affine::translate(64.0, 64.0),
+				[128, 128],
+			)
+			.map_or(0.0, |layer| layer.pixels.iter().map(|pixel| pixel[3]).sum());
+			assert!(
+				layout.has_missing_font || ink > 1.0,
+				"{ch}: invisible but not flagged missing"
+			);
+			assert_eq!(layout.has_missing_font, resolved.is_none(), "{ch}");
+		}
+		// The bitmap-only emoji family itself, when installed, cannot draw an emoji.
+		for family in ["Apple Color Emoji", "Noto Color Emoji"] {
+			if let Some(id) = catalog.best_face_id(family, 400, false) {
+				assert!(!catalog.face_has_glyph(id, '😀'), "{family} draws 😀 with outlines?");
 			}
 		}
 	}

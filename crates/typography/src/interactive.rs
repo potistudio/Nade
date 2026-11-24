@@ -31,7 +31,10 @@ const EPSILON: f32 = 1e-4;
 ///
 /// `Left` / `Right` / `Up` / `Down` are visual: they step graphemes along the inline axis
 /// (`Left` / `Right` horizontally, `Up` / `Down` vertically) and change lines across it,
-/// keeping the caret's inline position.
+/// keeping the caret's inline position. In horizontal text `Left` / `Right` move to the nearest
+/// caret position on screen, so they follow right-to-left runs visually (past the line's
+/// visual end they continue on the next / previous line in the paragraph's direction);
+/// `PrevGrapheme` / `NextGrapheme` always step logically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CursorMove {
 	Left,
@@ -206,8 +209,8 @@ impl TextLayout {
 			CursorMove::LineEnd => self
 				.line_index_at(offset)
 				.map_or(text.len(), |index| self.line_end(index)),
-			CursorMove::Left if !vertical => prev_grapheme_boundary(text, offset),
-			CursorMove::Right if !vertical => next_grapheme_boundary(text, offset),
+			CursorMove::Left if !vertical => self.move_visual(text, offset, false),
+			CursorMove::Right if !vertical => self.move_visual(text, offset, true),
 			CursorMove::Up if vertical => prev_grapheme_boundary(text, offset),
 			CursorMove::Down if vertical => next_grapheme_boundary(text, offset),
 			// Previous line: above (horizontal) / the column to the right (vertical).
@@ -216,6 +219,58 @@ impl TextLayout {
 			CursorMove::Down | CursorMove::Left => self.move_line(offset, true).unwrap_or(text.len()),
 		};
 		snap_char_boundary(text, moved)
+	}
+
+	/// Horizontal text: the caret position nearest to the caret at `offset` on its line, to the
+	/// right (`rightward`) or left on screen. Past the line's visual end it moves to the line that
+	/// logically follows / precedes in that direction (the paragraph's direction decides which).
+	fn move_visual(&self, text: &str, offset: usize, rightward: bool) -> usize {
+		let Some(index) = self.line_index_at(offset) else {
+			return if rightward {
+				next_grapheme_boundary(text, offset)
+			} else {
+				prev_grapheme_boundary(text, offset)
+			};
+		};
+		let line = &self.lines[index];
+		let current = self.caret_position(line, offset).inline();
+		// A soft-wrapped line's end offset is drawn on the next line.
+		let wrapped = !line.is_hard_break_end && index + 1 < self.lines.len();
+		let mut candidates: Vec<usize> = self
+			.line_items(line)
+			.iter()
+			.flat_map(|item| [item.bytes.start, item.bytes.end])
+			.chain([line.byte_range.start, line.byte_range.end])
+			.filter(|candidate| *candidate != offset && !(wrapped && *candidate == line.byte_range.end))
+			.collect();
+		candidates.sort_unstable();
+		candidates.dedup();
+		let nearest = candidates
+			.into_iter()
+			.map(|candidate| (candidate, self.caret_position(line, candidate).inline()))
+			.filter(|(_, inline)| {
+				if rightward {
+					*inline > current + EPSILON
+				} else {
+					*inline < current - EPSILON
+				}
+			})
+			.min_by(|a, b| (a.1 - current).abs().total_cmp(&(b.1 - current).abs()));
+		if let Some((candidate, _)) = nearest {
+			return candidate;
+		}
+		// Visual end of the line: continue on the logically next / previous line.
+		if rightward != line.is_rtl {
+			match self.lines.get(index + 1) {
+				Some(next) => next.byte_range.start,
+				None => offset,
+			}
+		} else {
+			match index.checked_sub(1) {
+				Some(previous) => self.line_end(previous),
+				None => offset,
+			}
+		}
 	}
 
 	fn is_vertical(&self) -> bool {
@@ -944,6 +999,74 @@ mod tests {
 		assert_eq!(result.move_cursor(&emoji, 1, CursorMove::Right), 1 + FAMILY.len());
 		assert_eq!(result.move_cursor(&emoji, 1 + FAMILY.len(), CursorMove::Left), 1);
 		assert_eq!(result.move_cursor(&emoji, 4, CursorMove::Right), 1 + FAMILY.len());
+	}
+
+	#[test]
+	fn left_and_right_move_visually_through_right_to_left_text() {
+		let catalog = catalog();
+		// "שלום" bytes 0..8, right to left: the caret at 0 is the right edge.
+		let text = "שלום";
+		let result = layout(&horizontal(text), &catalog);
+		assert!(result.lines[0].is_rtl);
+		let step = |offset, direction| result.move_cursor(text, offset, direction);
+		let x = |offset| result.caret_segment(offset).0[0];
+		assert_eq!(step(0, CursorMove::Left), 2, "left of the first letter is after it");
+		assert_eq!(step(2, CursorMove::Right), 0);
+		assert_eq!(step(0, CursorMove::Right), 0, "already at the right edge");
+		assert_eq!(step(8, CursorMove::Left), 8, "already at the left edge");
+		let mut offset = 0;
+		let mut previous = x(0);
+		while offset < text.len() {
+			offset = step(offset, CursorMove::Left);
+			assert!(x(offset) < previous, "every Left step moves left");
+			previous = x(offset);
+		}
+		// Logical steps stay logical.
+		assert_eq!(step(0, CursorMove::NextGrapheme), 2);
+		assert_eq!(step(4, CursorMove::PrevGrapheme), 2);
+
+		// Mixed: "abc " then a right-to-left run (bytes 4..10), visually "abc גבא".
+		let text = "abc אבג";
+		let result = layout(&horizontal(text), &catalog);
+		assert!(!result.lines[0].is_rtl);
+		let step = |offset, direction| result.move_cursor(text, offset, direction);
+		let x = |offset| result.caret_segment(offset).0[0];
+		let mut offset = 0;
+		let mut visited = vec![0];
+		loop {
+			let next = step(offset, CursorMove::Right);
+			if next == offset {
+				break;
+			}
+			assert!(x(next) > x(offset), "{offset} → {next} moves right");
+			visited.push(next);
+			offset = next;
+		}
+		// Through the right-to-left run against its logical order, ending at its logical start.
+		assert_eq!(visited.last(), Some(&4), "{visited:?}");
+		assert!(visited.contains(&8) && visited.contains(&6), "{visited:?}");
+		// And back left the same way.
+		let mut back = vec![offset];
+		loop {
+			let next = step(offset, CursorMove::Left);
+			if next == offset {
+				break;
+			}
+			back.push(next);
+			offset = next;
+		}
+		assert_eq!(back.last(), Some(&0), "{back:?}");
+
+		// Lines: Right past a left-to-right line's end continues on the next line.
+		let text = "ab\ncd";
+		let result = layout(&horizontal(text), &catalog);
+		assert_eq!(result.move_cursor(text, 2, CursorMove::Right), 3);
+		assert_eq!(result.move_cursor(text, 3, CursorMove::Left), 2);
+		// A right-to-left line ends on the left: Left continues on the next line.
+		let text = "אב\nגד";
+		let result = layout(&horizontal(text), &catalog);
+		assert_eq!(result.move_cursor(text, 4, CursorMove::Left), 5);
+		assert_eq!(result.move_cursor(text, 5, CursorMove::Right), 4);
 	}
 
 	#[test]

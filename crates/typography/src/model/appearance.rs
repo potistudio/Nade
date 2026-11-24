@@ -139,6 +139,11 @@ pub struct TextStroke {
 	pub join: StrokeJoin,
 	pub miter_limit: f32,
 	/// Px offset of this stroke (drop-stroke effects).
+	///
+	/// With [`StrokePosition::Outside`], a non-zero offset turns the stroke into a solid
+	/// silhouette (hard shadow): the glyph fill united with the stroke, moved by the offset and
+	/// hidden behind the un-moved glyphs. A zero offset keeps it a plain outline around them.
+	/// A [`StrokePosition::Center`] stroke just moves.
 	pub offset: [f32; 2],
 }
 

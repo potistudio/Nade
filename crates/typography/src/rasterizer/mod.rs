@@ -6,12 +6,15 @@
 //!   Y, so every `zeno` path below is +Y down and `zeno` renders with its default top-left origin.
 //! * `matrix` ([`Affine`]) maps layer-local px to canvas px.
 //!
-//! Like the legacy renderer, the largest scale of the full glyph transform is baked into the
-//! outline size (`render_size = font_size * max_scale`) and only the residual linear transform
-//! (layer matrix · glyph rotation · horizontal / vertical scale · faux italic skew, divided by
-//! `max_scale`) plus the translation is handed to `zeno`. Transforming the vector outline (never
-//! the rasterized pixels) means rotated, enlarged or anisotropically scaled glyphs have no
-//! screen-door gaps.
+//! The glyph's own linear transform ([`LaidOutGlyph::linear_transform`]: rotation, horizontal /
+//! vertical scale including tate-chu-yoko compression, faux italic skew) is baked into the
+//! outline coordinates, so strokes and faux bold are expanded **after** it: their width is the
+//! same in every direction however the glyph is squeezed or slanted. The largest scale of the
+//! rest of the transform (layer matrix · animator matrix) is baked into the outline size
+//! (`render_size = font_size * max_scale`), and only that residual (divided by `max_scale`) plus
+//! the translation is handed to `zeno`, which scales stroke widths with it (a layer or animator
+//! scale scales strokes too). Transforming the vector outline (never the rasterized pixels) means
+//! rotated, enlarged or anisotropically scaled glyphs have no screen-door gaps.
 
 use std::sync::Arc;
 
@@ -145,8 +148,9 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 /// A glyph outline decoded once and placed on the canvas, ready to be rasterized any number of
 /// times (fill, every stroke) without reading the font again.
 ///
-/// The outline is stored at `render_size = font_size · bake` (render px, +Y down) and mapped to
-/// canvas px by `residual` (linear, max column scale 1) plus `origin`.
+/// The outline is stored at `render_size = font_size · bake` through the glyph's own linear
+/// transform (render px, +Y down) and mapped to canvas px by `residual` (linear, max column
+/// scale 1) plus `origin`.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedGlyph {
 	outline: Arc<GlyphOutline>,
@@ -154,7 +158,7 @@ pub(crate) struct PreparedGlyph {
 	outline_key: Option<OutlineKey>,
 	residual: Affine,
 	origin: [f32; 2],
-	/// Layer px → render px for stroke widths.
+	/// Layer px → render px for stroke widths (the bake: uniform in every direction).
 	to_render: f32,
 	/// Layer px of faux bold outline expansion.
 	faux_bold: f32,
@@ -172,9 +176,31 @@ pub(crate) struct GlyphOutline {
 }
 
 impl GlyphOutline {
-	/// Reads the outline of `glyph` at `size` px. `None` for empty glyphs and bad sizes.
-	fn decode(glyph: &LaidOutGlyph, size: f32) -> Option<Self> {
-		let commands = glyph_outline(glyph, size)?;
+	/// Reads the outline of `glyph` at `size` px, mapped through `linear` (the glyph's own
+	/// rotation / scale / skew). `None` for empty glyphs and bad sizes.
+	fn decode(glyph: &LaidOutGlyph, size: f32, linear: &Affine) -> Option<Self> {
+		let mut commands = glyph_outline(glyph, size)?;
+		if *linear != Affine::IDENTITY {
+			let map = |point: &mut Point| {
+				let [x, y] = linear.apply_vector([point.x, point.y]);
+				*point = Point::new(x, y);
+			};
+			for command in &mut commands {
+				match command {
+					Command::MoveTo(point) | Command::LineTo(point) => map(point),
+					Command::QuadTo(control, point) => {
+						map(control);
+						map(point);
+					}
+					Command::CurveTo(first, second, point) => {
+						map(first);
+						map(second);
+						map(point);
+					}
+					Command::Close => {}
+				}
+			}
+		}
 		let control = Rect::from_points(commands.iter().flat_map(command_points))?;
 		Some(Self { commands, control })
 	}
@@ -185,8 +211,10 @@ impl GlyphOutline {
 	}
 }
 
-/// Steps per px of the sub-pixel phase glyph masks are rasterized at (and cached by).
-const PHASE_STEPS: f32 = 64.0;
+/// Steps per px of the sub-pixel phase glyph masks are rasterized at (and cached by). A quarter
+/// pixel keeps positions within 1/8 px while smooth sub-pixel motion reuses at most 4 × 4 masks
+/// per glyph and shape.
+pub(crate) const PHASE_STEPS: f32 = 4.0;
 
 /// Splits a canvas coordinate into whole pixels and a sub-pixel phase in `1 / PHASE_STEPS` px.
 fn snap_phase(value: f32) -> (i32, u8) {
@@ -313,23 +341,27 @@ impl PreparedGlyph {
 		if !determinant.is_finite() || determinant.abs() < 1e-12 {
 			return None;
 		}
-		let bake = linear.max_scale();
+		// The glyph's own transform goes into the outline (strokes expand after it); the rest
+		// (layer and animator matrices) is baked into the size plus the residual.
+		let own = glyph.linear_transform();
+		let rest = linear.then_apply(own.inverse()?);
+		let bake = rest.max_scale();
 		if !(bake.is_finite() && bake > 1e-6) {
 			return None;
 		}
 		let render_size = glyph.font_size * bake;
-		let residual = linear.then_apply(Affine::scale(1.0 / bake, 1.0 / bake));
+		let residual = rest.then_apply(Affine::scale(1.0 / bake, 1.0 / bake));
 		let origin = matrix.apply(position);
 		if !(origin[0].is_finite() && origin[1].is_finite()) {
 			return None;
 		}
 		let (outline, outline_key) = match cache {
 			Some(cache) => {
-				let key = OutlineKey::new(glyph, render_size);
-				let outline = cache.outline(&key, || GlyphOutline::decode(glyph, render_size))?;
+				let key = OutlineKey::new(glyph, render_size, &own);
+				let outline = cache.outline(&key, || GlyphOutline::decode(glyph, render_size, &own))?;
 				(outline, Some(key))
 			}
-			None => (Arc::new(GlyphOutline::decode(glyph, render_size)?), None),
+			None => (Arc::new(GlyphOutline::decode(glyph, render_size, &own)?), None),
 		};
 		let control = outline.control;
 		let placed = Affine {
@@ -346,16 +378,15 @@ impl PreparedGlyph {
 			]
 			.map(|corner| placed.apply(corner)),
 		)?;
-		// Layer px → render (outline) px for widths: the residual transform scales stroke widths
-		// too (`Stroke::scale`), so divide out the glyph's own (layout) scale and multiply in the
-		// bake. An animated scale on top of it is kept: animated glyphs scale their strokes.
-		let glyph_scale = glyph.linear_transform().determinant().abs().sqrt().max(1e-6);
+		// Layer px → render (outline) px for widths: the outline is in layer px (glyph transform
+		// applied) times the bake; the residual then scales widths like the layer / animator
+		// matrices (`Stroke::scale`), so animated glyphs scale their strokes.
 		Some(Self {
 			outline,
 			outline_key,
 			residual,
 			origin,
-			to_render: bake / glyph_scale,
+			to_render: bake,
 			faux_bold: glyph.faux_bold.max(0.0),
 			residual_norm: (residual.a * residual.a
 				+ residual.b * residual.b
@@ -469,7 +500,7 @@ impl PreparedGlyph {
 	/// buffer over `target_rect`, like [`Self::rasterize_into`].
 	///
 	/// Glyphs whose mask fits in [`MAX_CACHED_MASK_BYTES`] are rasterized whole at their
-	/// sub-pixel phase (1/64 px) and blitted at their whole-pixel position, through `cache` when
+	/// sub-pixel phase (1/4 px) and blitted at their whole-pixel position, through `cache` when
 	/// given: the result is the same with or without a cache, and a layer that only translates
 	/// reuses its masks. Bigger glyphs are rasterized directly, clipped to `area`.
 	#[allow(clippy::too_many_arguments)]
@@ -538,7 +569,7 @@ impl PreparedGlyph {
 		}
 	}
 
-	/// The whole mask of `spec` placed at the sub-pixel `phase` (1/64 px) of the canvas pixel
+	/// The whole mask of `spec` placed at the sub-pixel `phase` (1 / [`PHASE_STEPS`] px) of the canvas pixel
 	/// grid: `left` / `top` are relative to the glyph's whole-pixel cell. Faux bold fills are
 	/// max-unioned with their bold stroke.
 	fn render_phase_mask(&self, spec: ShapeSpec, phase: [u8; 2], scratch: &mut zeno::Scratch) -> Option<GlyphMask> {
@@ -892,6 +923,92 @@ mod tests {
 		)
 		.unwrap();
 		assert!(scaled.width >= stroke.width * 2 - 4);
+	}
+
+	/// Most common length of the covered runs (coverage ≥ 50 %, 2..=20 px: band crossings, not
+	/// runs along a band) along rows and along columns.
+	fn typical_runs(mask: &GlyphMask) -> (usize, usize) {
+		let (width, height) = (mask.width as usize, mask.height as usize);
+		let covered = |x: usize, y: usize| mask.data[y * width + x] >= 128;
+		let mode = |outer: usize, inner: usize, at: &dyn Fn(usize, usize) -> bool| {
+			let mut counts = [0_usize; 21];
+			for line in 0..outer {
+				let mut run = 0;
+				for step in 0..=inner {
+					if step < inner && at(line, step) {
+						run += 1;
+					} else if run > 0 {
+						if (2..=20).contains(&run) {
+							counts[run] += 1;
+						}
+						run = 0;
+					}
+				}
+			}
+			(0..counts.len()).max_by_key(|run| counts[*run]).unwrap_or(0)
+		};
+		(
+			mode(height, width, &|y, x| covered(x, y)),
+			mode(width, height, &|x, y| covered(x, y)),
+		)
+	}
+
+	#[test]
+	fn stroke_width_is_uniform_under_glyph_scale_and_tate_chu_yoko() {
+		use crate::layout::GlyphOrientation;
+		use crate::model::paragraph::WritingMode;
+		let stroke = MaskStyle::Stroke {
+			width: 6.0,
+			join: StrokeJoin::Round,
+			miter_limit: 4.0,
+		};
+		// Horizontally squeezed "I" (and the stretched one): the stroke band is 6 px both ways.
+		let catalog = FontCatalog::with_bundled_only();
+		let mut glyph = {
+			let mut document = TextDocument::new("I");
+			document.default_style.font_size = 160.0;
+			layout_text(&document.evaluate(0.0), &catalog).glyphs[0].clone()
+		};
+		for scale in [[1.0, 1.0], [0.5, 1.0], [1.0, 0.5], [2.0, 1.0]] {
+			glyph.scale_xy = scale;
+			let mask = rasterize_glyph_mask(&glyph, &Affine::IDENTITY, stroke).unwrap();
+			let (across, down) = typical_runs(&mask);
+			assert!(
+				across.abs_diff(6) <= 1 && down.abs_diff(6) <= 1,
+				"{scale:?}: {across} across, {down} down"
+			);
+		}
+
+		// Tate-chu-yoko "1234" is compressed into one em; its strokes are not.
+		let mut document = TextDocument::new("1234");
+		document.default_style.font_size = 160.0;
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.auto_tate_chu_yoko_digits = 4;
+		let layout = layout_text(&document.evaluate(0.0), &catalog);
+		let digits: Vec<&LaidOutGlyph> = layout
+			.glyphs
+			.iter()
+			.filter(|glyph| glyph.orientation == GlyphOrientation::TateChuYoko)
+			.collect();
+		assert_eq!(digits.len(), 4);
+		assert!(digits[0].scale_xy[0] < 0.6, "compressed: {:?}", digits[0].scale_xy);
+		// "1" is a narrow stem with a steep flag (no horizontal part): check its vertical band only.
+		for (index, digit) in digits.into_iter().enumerate() {
+			let mask = rasterize_glyph_mask(digit, &Affine::IDENTITY, stroke).unwrap();
+			let (across, down) = typical_runs(&mask);
+			let down = if index == 0 { 6 } else { down };
+			assert!(
+				across.abs_diff(6) <= 1 && down.abs_diff(6) <= 1,
+				"glyph {}: {across} across, {down} down",
+				digit.glyph_id
+			);
+		}
+
+		// A layer scale still scales strokes (uniformly).
+		glyph.scale_xy = [0.5, 1.0];
+		let mask = rasterize_glyph_mask(&glyph, &Affine::scale(2.0, 2.0), stroke).unwrap();
+		let (across, down) = typical_runs(&mask);
+		assert!(across.abs_diff(12) <= 1 && down.abs_diff(12) <= 1, "{across}, {down}");
 	}
 
 	#[test]

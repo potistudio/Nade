@@ -114,6 +114,23 @@ fn fractional_translation_hits_once_every_phase_is_cached() {
 	assert_eq!(masks.stats().misses, misses);
 }
 
+#[test]
+fn smooth_sub_pixel_motion_mostly_hits() {
+	let masks = GlyphMaskCache::default();
+	let evaluated = title().evaluate(0.0);
+	let layout = layout_text(&evaluated, catalog());
+	for frame in 0..60 {
+		// 0.37 px per frame horizontally, 0.21 px vertically: a slow, smooth drift that never
+		// repeats a 1/64 px phase.
+		let matrix = Affine::translate(60.0 + frame as f32 * 0.37, 100.0 + frame as f32 * 0.21);
+		render_text_layer_cached(&layout, &evaluated, &matrix, CANVAS, Some(&masks)).expect("layer");
+	}
+	let stats = masks.stats();
+	let rate = stats.hits as f32 / (stats.hits + stats.misses) as f32;
+	assert!(rate >= 0.75, "hit rate {rate}: {stats:?}");
+	const { assert!(super::PHASE_STEPS <= 4.0) };
+}
+
 fn gradient() -> FillStyle {
 	FillStyle::LinearGradient {
 		angle_deg: 30.0,
@@ -271,7 +288,7 @@ fn giant_glyphs_bypass_the_mask_cache() {
 	};
 	let glyph = &layout.glyphs[0];
 	let key = crate::cache::GlyphMaskKey {
-		outline: crate::cache::OutlineKey::new(glyph, 1.0),
+		outline: crate::cache::OutlineKey::new(glyph, 1.0, &Affine::IDENTITY),
 		linear: [0; 4],
 		style: crate::cache::MaskStyleKey::Fill { faux_bold: None },
 		phase: [0, 0],

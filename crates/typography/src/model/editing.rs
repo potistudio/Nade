@@ -25,7 +25,9 @@ impl TextDocument {
 	///
 	/// A span containing the offset, or ending at it, grows over the inserted text (typing
 	/// continues the style before the caret); spans and kerning at or after the offset move with
-	/// their characters.
+	/// their characters. At the very start of the text there is no style before the caret, so a
+	/// span starting there grows over the inserted text too (typing at index 0 of styled text
+	/// keeps its style).
 	pub fn insert_str(&mut self, byte_offset: usize, inserted: &str) -> usize {
 		let at = snap_char_boundary(&self.text, byte_offset);
 		if inserted.is_empty() {
@@ -35,7 +37,8 @@ impl TextDocument {
 		let len = inserted.len();
 		self.text.insert_str(at, inserted);
 		for span in &mut self.spans {
-			if span.start >= at {
+			let leading = at == 0 && span.start == 0;
+			if span.start >= at && !leading {
 				span.start += len;
 				span.end += len;
 			} else if at <= span.end {
@@ -218,7 +221,7 @@ impl TextDocument {
 		}
 		let before = prev_grapheme_boundary(&self.text, caret);
 		let after = next_grapheme_boundary(&self.text, caret);
-		let is_break = |slice: &str| matches!(slice, "\n" | "\r" | "\r\n");
+		let is_break = |slice: &str| matches!(slice, "\n" | "\r" | "\r\n" | "\u{2028}" | "\u{2029}");
 		(!is_break(&self.text[before..caret]) && !is_break(&self.text[caret..after])).then_some(before..caret)
 	}
 
@@ -313,6 +316,15 @@ mod tests {
 		assert_eq!(before.insert_str(0, "XY"), 2);
 		assert_eq!(before.text, "XYabcd");
 		assert_eq!(spans(&before), vec![(3, 5)]);
+
+		// Typing at index 0 of text styled from its start keeps that style.
+		let mut leading = rich("abcd", &[(0, 2, bold())]);
+		assert_eq!(leading.insert_str(0, "XY"), 2);
+		assert_eq!(leading.text, "XYabcd");
+		assert_eq!(spans(&leading), vec![(0, 4)]);
+		let mut whole = rich("ab", &[(0, 2, bold())]);
+		whole.insert_str(0, "あ");
+		assert_eq!(spans(&whole), vec![(0, 5)]);
 
 		let mut at_start = base.clone();
 		at_start.insert_str(1, "X");

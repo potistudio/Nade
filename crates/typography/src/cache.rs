@@ -7,7 +7,7 @@
 //!   colors or scrubbing a [`TextAnimator`](crate::TextAnimator) range selector never re-shapes.
 //! * [`GlyphMaskCache`] keeps decoded glyph outlines and rasterized coverage masks keyed by the
 //!   face, glyph, baked outline size, residual linear transform, variations, shape (fill /
-//!   stroke / faux bold) and 1/64 px sub-pixel phase. A layer that only translates (playback of a
+//!   stroke / faux bold) and 1/4 px sub-pixel phase. A layer that only translates (playback of a
 //!   moving title, panning) reuses its masks frame after frame.
 //!
 //! Every key compares floats by canonical bit patterns (`-0.0` → `+0.0`, every NaN → one NaN), so
@@ -31,6 +31,9 @@ use crate::rasterizer::{GlyphMask, GlyphOutline};
 
 /// Default [`TextLayoutCache`] capacity, in layouts.
 pub const DEFAULT_LAYOUT_CACHE_ENTRIES: usize = 256;
+/// Default [`TextLayoutCache`] byte budget (approximate heap size of the cached layouts): a few
+/// huge layouts (long subtitles files, big paragraphs) can never pin unbounded memory.
+pub const DEFAULT_LAYOUT_CACHE_BYTES: usize = 32 << 20;
 /// Default [`GlyphMaskCache`] capacity, in masks (and, separately, in outlines).
 pub const DEFAULT_GLYPH_MASK_ENTRIES: usize = 2048;
 /// Default [`GlyphMaskCache`] byte budget of the masks (outlines get a quarter of it on top).
@@ -609,10 +612,17 @@ impl std::fmt::Debug for TextLayoutCache {
 }
 
 impl TextLayoutCache {
-	/// A cache keeping up to `max_entries` layouts (at least one).
+	/// A cache keeping up to `max_entries` layouts (at least one) within
+	/// [`DEFAULT_LAYOUT_CACHE_BYTES`].
 	pub fn new(max_entries: usize) -> Self {
+		Self::with_budget(max_entries, DEFAULT_LAYOUT_CACHE_BYTES)
+	}
+
+	/// A cache keeping up to `max_entries` layouts (at least one) within about `max_bytes` of
+	/// layout data. A single layout bigger than `max_bytes` is returned but never kept.
+	pub fn with_budget(max_entries: usize, max_bytes: usize) -> Self {
 		Self {
-			inner: Mutex::new(Lru::new(max_entries, usize::MAX)),
+			inner: Mutex::new(Lru::new(max_entries, max_bytes)),
 		}
 	}
 
@@ -661,7 +671,7 @@ pub(crate) struct FaceKey {
 
 impl FaceKey {
 	fn address(&self) -> usize {
-		Arc::as_ptr(&self.bytes) as usize
+		self.bytes.address()
 	}
 }
 
@@ -691,17 +701,20 @@ impl std::fmt::Debug for FaceKey {
 	}
 }
 
-/// A glyph outline at one size: face, glyph, canonical `render_size` bits and variations.
+/// A glyph outline at one size through the glyph's own linear transform: face, glyph,
+/// canonical `render_size` and transform bits, and variations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct OutlineKey {
 	face: FaceKey,
 	glyph_id: u32,
 	render_size: u32,
+	/// [`LaidOutGlyph::linear_transform`] (rotation, scale, skew) baked into the outline.
+	glyph_linear: [u32; 4],
 	variations: Box<[(FontTag, u32)]>,
 }
 
 impl OutlineKey {
-	pub(crate) fn new(glyph: &LaidOutGlyph, render_size: f32) -> Self {
+	pub(crate) fn new(glyph: &LaidOutGlyph, render_size: f32, glyph_linear: &nade_core::Affine) -> Self {
 		Self {
 			face: FaceKey {
 				key: glyph.font_key.clone(),
@@ -710,6 +723,7 @@ impl OutlineKey {
 			},
 			glyph_id: glyph.glyph_id,
 			render_size: canonical_bits(render_size),
+			glyph_linear: [glyph_linear.a, glyph_linear.b, glyph_linear.c, glyph_linear.d].map(canonical_bits),
 			variations: glyph
 				.variations
 				.iter()
@@ -732,7 +746,7 @@ pub(crate) enum MaskStyleKey {
 }
 
 /// One rasterized coverage mask: the outline, the residual linear transform `[a, b, c, d]`
-/// (canonical bits), the shape and the sub-pixel phase (1/64 px steps) of its placement.
+/// (canonical bits), the shape and the sub-pixel phase (1/4 px steps) of its placement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphMaskKey {
 	pub(crate) outline: OutlineKey,
@@ -911,6 +925,37 @@ mod tests {
 		let other = FontCatalog::with_bundled_only();
 		let third = cache.get_or_layout(&text, &other);
 		assert!(!Arc::ptr_eq(&first, &third));
+	}
+
+	#[test]
+	fn layout_cache_evicts_by_byte_budget() {
+		let default = TextLayoutCache::default();
+		assert_eq!(lock(&default.inner).max_bytes, DEFAULT_LAYOUT_CACHE_BYTES);
+		const { assert!(DEFAULT_LAYOUT_CACHE_BYTES < usize::MAX) };
+
+		let one = layout_bytes(&layout_text(&evaluated("Hello 0"), catalog()));
+		// Room for about three layouts of this size, far fewer than the entry limit.
+		let cache = TextLayoutCache::with_budget(64, one * 3 + one / 2);
+		let texts: Vec<String> = (0..8).map(|index| format!("Hello {index}")).collect();
+		for text in &texts {
+			cache.get_or_layout(&evaluated(text), catalog());
+			let stats = cache.stats();
+			assert!(stats.bytes <= one * 3 + one / 2, "{stats:?}");
+		}
+		let stats = cache.stats();
+		assert!(stats.entries <= 3, "{stats:?}");
+		assert!(stats.entries >= 2, "{stats:?}");
+		// The newest layout is still cached, the oldest was evicted.
+		cache.get_or_layout(&evaluated(&texts[7]), catalog());
+		assert_eq!(cache.stats().hits, 1);
+		cache.get_or_layout(&evaluated(&texts[0]), catalog());
+		assert_eq!(cache.stats().hits, 1);
+
+		// A layout bigger than the whole budget is returned but never kept.
+		let tiny = TextLayoutCache::with_budget(64, 16);
+		let layout = tiny.get_or_layout(&evaluated("Hello"), catalog());
+		assert_eq!(layout.glyphs.len(), 5);
+		assert_eq!(tiny.stats().entries, 0);
 	}
 
 	#[test]

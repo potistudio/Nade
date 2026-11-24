@@ -115,7 +115,8 @@ impl TextStylePreset {
 	}
 
 	/// Replaces the look of `document`, keeping its text, spans, kerning overrides, source text
-	/// keys, animation curves and box geometry.
+	/// keys, animation curves (except the stroke width / color curves, whose strokes are
+	/// replaced) and box geometry.
 	///
 	/// `animators` are only replaced when the preset carries some (a plain look preset must not
 	/// wipe a layer's motion). Their ids are renumbered `0..n` so they stay unique inside the
@@ -124,6 +125,10 @@ impl TextStylePreset {
 		document.default_style = self.default_style.clone();
 		self.paragraph_style_subset.apply_to(&mut document.paragraph);
 		document.appearance = self.appearance.clone();
+		// The strokes were replaced: curves keyed by the old stroke ids would animate whatever
+		// new stroke happens to reuse an id.
+		document.animation.stroke_widths.clear();
+		document.animation.stroke_colors.clear();
 		if !self.animators.is_empty() {
 			document.animators = self.animators.clone();
 			for (id, animator) in document.animators.iter_mut().enumerate() {
@@ -409,7 +414,7 @@ mod tests {
 	use crate::font_catalog::FontCatalog;
 	use crate::layout::layout_text;
 	use crate::model::animation::SourceTextKey;
-	use crate::model::appearance::StrokePosition;
+	use crate::model::appearance::{StrokePosition, TextStroke};
 	use crate::model::paragraph::BoxMode;
 	use crate::model::rich_text::{KerningOverride, StyleSpan};
 	use crate::model::style::CharacterStylePatch;
@@ -571,6 +576,28 @@ mod tests {
 		assert_eq!(document.evaluate(0.0).text, "Hello 世界");
 		assert_eq!(document.evaluate(2.5).text, "Bye");
 		assert_eq!(document.paragraph.box_mode, BoxMode::Point);
+	}
+
+	#[test]
+	fn apply_drops_curves_of_the_replaced_strokes() {
+		let mut document = styled_document();
+		let old = document.appearance.add_stroke(TextStroke {
+			width: 3.0,
+			..TextStroke::default()
+		});
+		document.animation.stroke_width_curve_mut(old).add_key(0.0, 30.0);
+		document.animation.stroke_color_curves_mut(old)[0].add_key(0.0, 0.5);
+		let preset = variety_double_stroke_preset();
+		preset.apply_to(&mut document);
+		assert!(document.animation.stroke_widths.is_empty());
+		assert!(document.animation.stroke_colors.is_empty());
+		// The preset's strokes render as styled, not with the stale 30 px curve.
+		let evaluated = document.evaluate(0.0);
+		let widths: Vec<f32> = evaluated.appearance.strokes.iter().map(|stroke| stroke.width).collect();
+		let expected: Vec<f32> = preset.appearance.strokes.iter().map(|stroke| stroke.width).collect();
+		assert_eq!(widths, expected);
+		// Other animation tracks stay.
+		assert_eq!(document.animation.font_size, styled_document().animation.font_size);
 	}
 
 	#[test]

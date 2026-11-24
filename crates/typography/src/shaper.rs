@@ -107,6 +107,18 @@ pub struct ShapedLine {
 	pub range: Range<usize>,
 	pub runs: Vec<ShapedRun>,
 	pub missing_font: bool,
+	/// Base direction of the line's paragraph is right to left (always `false` in vertical
+	/// text).
+	pub is_rtl: bool,
+}
+
+/// The paragraph base direction of `text` is right to left (UAX #9 rules P2 / P3: the first
+/// strong character decides; `false` without one).
+pub fn paragraph_is_rtl(text: &str) -> bool {
+	BidiInfo::new(text, None)
+		.paragraphs
+		.first()
+		.is_some_and(|paragraph| paragraph.level.is_rtl())
 }
 
 /// Effective styles of `text`, one entry per style span boundary segment, plus the automatic
@@ -268,19 +280,26 @@ impl Item {
 	}
 }
 
-/// Shapes `text[range]` (which must not contain `\n`).
+/// Shapes `text[range]` (which must not contain a line break).
+///
+/// `paragraph_rtl` is the base direction of the paragraph the line belongs to: a soft-wrapped
+/// line keeps its paragraph's direction even when it starts with a character of the other one.
+/// `None` detects it from the line itself (a whole paragraph).
 pub fn shape_line(
 	evaluated: &EvaluatedText,
 	styles: &StyleTable,
 	range: Range<usize>,
+	paragraph_rtl: Option<bool>,
 	context: &mut ShapeContext<'_>,
 ) -> ShapedLine {
 	let text = &evaluated.text;
 	let vertical = evaluated.paragraph.writing_mode == WritingMode::VerticalRl;
 	let line_text = &text[range.clone()];
+	let is_rtl = !vertical && paragraph_rtl.unwrap_or_else(|| paragraph_is_rtl(line_text));
 	if line_text.is_empty() {
 		return ShapedLine {
 			range,
+			is_rtl,
 			..ShapedLine::default()
 		};
 	}
@@ -288,7 +307,8 @@ pub fn shape_line(
 	let levels = if vertical {
 		Vec::new()
 	} else {
-		BidiInfo::new(line_text, None).levels
+		let base = if is_rtl { Level::rtl() } else { Level::ltr() };
+		BidiInfo::new(line_text, Some(base)).levels
 	};
 
 	let mut items: Vec<Item> = Vec::with_capacity(line_text.len());
@@ -424,6 +444,7 @@ pub fn shape_line(
 		range,
 		runs,
 		missing_font,
+		is_rtl,
 	}
 }
 
@@ -590,7 +611,8 @@ impl FontFuncs for VerticalOriginFuncs {
 	}
 }
 
-/// Font for one grapheme: the primary font when it covers every character, the previous run's
+/// Font for one grapheme: the primary font when it can draw every character (a bitmap-only
+/// glyph does not count: see [`FontCatalog::resolve_for_char_with_primary`]), the previous run's
 /// font for whitespace / invisible characters it covers, otherwise the catalog fallback.
 /// The flag is set when no font covers the grapheme (it is drawn with the primary font's
 /// `.notdef`). Fallback lookup reuses the resolved primary face, so it never re-resolves the
@@ -612,7 +634,10 @@ fn pick_font(
 	{
 		return (previous.clone(), false);
 	}
-	if visible.iter().all(|ch| ch.is_control() || primary.data.has_glyph(*ch)) {
+	if visible
+		.iter()
+		.all(|ch| ch.is_control() || catalog.primary_can_draw(&primary.data, *ch))
+	{
 		return (primary.data.clone(), false);
 	}
 	match catalog.resolve_for_char_with_primary(first, &primary.data, fallback_families) {
@@ -856,7 +881,7 @@ mod tests {
 		let evaluated = document.evaluate(0.0);
 		let styles = StyleTable::new(&evaluated);
 		let mut context = ShapeContext::new(catalog);
-		shape_line(&evaluated, &styles, 0..evaluated.text.len(), &mut context)
+		shape_line(&evaluated, &styles, 0..evaluated.text.len(), None, &mut context)
 	}
 
 	#[test]

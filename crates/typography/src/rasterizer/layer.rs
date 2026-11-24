@@ -19,11 +19,24 @@
 //! loop paints from the **last (outermost / back)** to the **first (innermost / front)**. Every
 //! stroke is one layer: all glyphs' stroke coverage is max-unioned first and composited once,
 //! so adjacent glyphs' strokes merge cleanly. An `Outside` stroke has twice its width centered on
-//! the outline and the layer-wide fill coverage punched out (`stroke · (1 − fill)`), so it never
-//! shows inside a glyph, even under a semi-transparent fill or with `StrokeOverFill`.
+//! the outline and lives **outside** the glyph shapes only, so it never shows inside a glyph, even
+//! under a semi-transparent fill or with `StrokeOverFill`.
+//!
+//! Passes 2–4 treat every pixel as two disjoint parts: the layer-wide glyph shape (coverage `p`,
+//! un-faded) and the rest (`1 − p`). The rest gets the backdrop plus every stroke at its full
+//! coverage; the glyph part gets the backdrop, the `Center` strokes and the fill (at coverage
+//! `fill / p`), in paint order. The parts are then mixed, `rest · (1 − p) + glyph · p`, which is
+//! the additive premultiplied sum `S·s·(1 − p) + F·p` over an opaque edge: an opaque fill and
+//! an opaque `Outside` stroke meet at full alpha (no 25 % halo where a source-over of
+//! `fill` onto `stroke · (1 − fill)` would leave `1 − p·(1 − p)`), and nested `Outside` strokes
+//! stack inside the rest. Glyphs, strokes and fill are clipped together by the area clip.
+//!
+//! An `Outside` stroke with a non-zero `offset` is a **drop stroke** (hard shadow silhouette): the
+//! union of the glyph fill and the double-width stroke, moved by the offset, still only in the
+//! un-moved glyphs' rest. With a zero offset it is a plain outline around the glyphs.
 //!
 //! Glyphs are decoded once ([`PreparedGlyph`]) and rasterized one shape at a time: a whole mask
-//! at the glyph's 1/64 px sub-pixel phase, blitted (clipped to the layer rect) into the layer's
+//! at the glyph's 1/4 px sub-pixel phase, blitted (clipped to the layer rect) into the layer's
 //! coverage buffers. [`render_text_layer_cached`] keeps those outlines and masks in a
 //! [`GlyphMaskCache`] across frames; glyphs too big to cache are rasterized directly, clipped. The caller composites
 //! the finished layer onto its canvas once, with the layer opacity and blend mode.
@@ -214,6 +227,11 @@ pub fn render_text_layer_cached(
 			}
 		})
 		.collect();
+	let shrink = if layout.shrink_scale.is_finite() && layout.shrink_scale > 0.0 {
+		layout.shrink_scale.min(1.0)
+	} else {
+		1.0
+	};
 	// Back (last, outermost) to front (first, innermost). A stroke that is invisible as styled is
 	// kept when an animator can widen or tint it.
 	let strokes: Vec<StrokePass> = appearance
@@ -232,7 +250,8 @@ pub fn render_text_layer_cached(
 			StrokePass {
 				position: stroke.position,
 				color: stroke.color,
-				width: stroke.width,
+				// Shrink-to-fit text shrinks its strokes with it.
+				width: stroke.width * shrink,
 				join: stroke.join,
 				miter_limit: stroke.miter_limit,
 				shift: matrix.apply_vector(offset),
@@ -370,6 +389,14 @@ pub fn render_text_layer_cached(
 	}
 	let shape_coverage: &[u8] = if fades { &shape_coverage } else { &fill_coverage };
 
+	// Glyphs and strokes split every pixel into two disjoint parts (see the module docs): the
+	// glyph shape (`shape_coverage`, fraction `p`) and the rest. `outside` composites the rest
+	// (every stroke, at its full coverage), `inside` the glyph part (backdrop, `Center` strokes
+	// and the fill at its conditional coverage `fill / p`). They are mixed by `p` at the end, so
+	// an `Outside` stroke meets the fill edge without a seam and never shows inside a glyph.
+	let backdrop = if has_glyphs { layer.pixels.clone() } else { Vec::new() };
+	let mut outside = backdrop.clone();
+	let mut inside = backdrop.clone();
 	let passes = match appearance.paint_order {
 		PaintOrder::FillOverStroke => [Pass::Strokes, Pass::Fill],
 		PaintOrder::StrokeOverFill => [Pass::Fill, Pass::Strokes],
@@ -382,31 +409,30 @@ pub fn render_text_layer_cached(
 				for stroke in &strokes {
 					coverage.fill(0);
 					stroke_owner.fill(u32::MAX);
+					// An offset `Outside` stroke is a solid silhouette (drop stroke / hard shadow):
+					// the moved glyph fill united with its stroke.
+					let silhouette = stroke.position == StrokePosition::Outside && stroke.shift != [0.0, 0.0];
 					for (index, (glyph, prepared)) in layout.glyphs.iter().zip(&glyphs).enumerate() {
 						let Some(prepared) = prepared else {
 							continue;
 						};
 						let animated = animated(glyph);
 						let opacity = glyph_opacity(animated);
-						let shape = stroke.shape(animated);
-						let shift = stroke.shift;
-						prepared.rasterize(shape, shift, rect, rect, &mut raster, masks, |pixel, value| {
-							let value = fade(value, opacity);
-							if value > coverage[pixel] {
-								coverage[pixel] = value;
-								if animates_stroke_color {
-									stroke_owner[pixel] = index as u32;
+						let shapes = [Some(stroke.shape(animated)), silhouette.then_some(GlyphShape::Fill)];
+						for shape in shapes.into_iter().flatten() {
+							prepared.rasterize(shape, stroke.shift, rect, rect, &mut raster, masks, |pixel, value| {
+								let value = fade(value, opacity);
+								if value > coverage[pixel] {
+									coverage[pixel] = value;
+									if animates_stroke_color {
+										stroke_owner[pixel] = index as u32;
+									}
 								}
-							}
-						});
-					}
-					if stroke.position == StrokePosition::Outside {
-						for (stroke, shape) in coverage.iter_mut().zip(shape_coverage) {
-							*stroke = ((u16::from(*stroke) * u16::from(255 - *shape) + 127) / 255) as u8;
+							});
 						}
 					}
 					let color = premultiply(stroke.color);
-					paint(&mut layer, &coverage, clip, |index, _| {
+					let shade = |index: usize| {
 						let glyph = stroke_owner
 							.get(index)
 							.and_then(|owner| layout.glyphs.get(*owner as usize));
@@ -416,7 +442,19 @@ pub fn render_text_layer_cached(
 							}
 							_ => color,
 						}
-					});
+					};
+					let center = stroke.position == StrokePosition::Center;
+					for (index, value) in coverage.iter().enumerate() {
+						if *value == 0 {
+							continue;
+						}
+						let amount = f32::from(*value) / 255.0;
+						let color = shade(index);
+						blend(&mut outside[index], color, amount);
+						if center && shape_coverage[index] > 0 {
+							blend(&mut inside[index], color, amount);
+						}
+					}
 				}
 			}
 			Pass::Fill => {
@@ -434,7 +472,7 @@ pub fn render_text_layer_cached(
 						.collect(),
 					_ => Vec::new(),
 				};
-				paint(&mut layer, &fill_coverage, clip, |index, [x, y]| {
+				let shade = |index: usize, [x, y]: [i32; 2]| {
 					let glyph = owner.get(index).and_then(|owner| layout.glyphs.get(*owner as usize));
 					let animated = glyph.map_or(&GlyphEvalTransform::IDENTITY, animated);
 					if let Some(color) = glyph.and_then(|glyph| glyph.fill_color) {
@@ -467,7 +505,30 @@ pub fn render_text_layer_cached(
 					} else {
 						color
 					}
-				});
+				};
+				for (index, (value, shape)) in fill_coverage.iter().zip(shape_coverage).enumerate() {
+					if *value == 0 || *shape == 0 {
+						continue;
+					}
+					// Coverage of the fill inside the glyph part of the pixel (1 unless faded).
+					let amount = (f32::from(*value) / f32::from(*shape)).min(1.0);
+					let position = [rect[0] + (index % width) as i32, rect[1] + (index / width) as i32];
+					blend(&mut inside[index], shade(index, position), amount);
+				}
+			}
+		}
+	}
+	if has_glyphs {
+		for (index, pixel) in layer.pixels.iter_mut().enumerate() {
+			let part = f32::from(shape_coverage[index]) / 255.0;
+			let clip = clip.map_or(1.0, |clip| f32::from(clip[index]) / 255.0);
+			if clip <= 0.0 {
+				continue;
+			}
+			let (outer, inner, under) = (outside[index], inside[index], backdrop[index]);
+			for channel in 0..4 {
+				let mixed = outer[channel] * (1.0 - part) + inner[channel] * part;
+				pixel[channel] = under[channel] + (mixed - under[channel]) * clip;
 			}
 		}
 	}
@@ -507,7 +568,8 @@ struct StrokePass {
 	position: StrokePosition,
 	/// Straight RGBA.
 	color: [f32; 4],
-	/// Styled width, layer px (before animators and the `Outside` doubling).
+	/// Styled width, layer px (shrink-to-fit applied; before animators and the `Outside`
+	/// doubling).
 	width: f32,
 	join: StrokeJoin,
 	miter_limit: f32,
@@ -591,6 +653,15 @@ fn for_each_pixel(map: &ScreenMap, rect: [i32; 4], area: [i32; 4], mut visit: im
 
 fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 	[a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// Source-over of the premultiplied `color` at `amount` (`0..=1`) coverage onto `pixel`.
+#[inline]
+fn blend(pixel: &mut [f32; 4], color: [f32; 4], amount: f32) {
+	let keep = 1.0 - color[3] * amount;
+	for channel in 0..4 {
+		pixel[channel] = color[channel] * amount + pixel[channel] * keep;
+	}
 }
 
 /// Source-over of `shade(index, canvas pixel)` (premultiplied) through `coverage` (and `clip`)
@@ -1010,6 +1081,199 @@ mod tests {
 			}
 			assert!(is_close(rendered.at(edge - 4, y), RED));
 		}
+	}
+
+	/// Pixels the plain (unstroked, opaque) glyphs touch, with their fill coverage.
+	fn fill_pixels(plain: &Rendered) -> Vec<([i32; 2], f32)> {
+		let [left, top, right, bottom] = plain.layer.rect();
+		(top..bottom)
+			.flat_map(|y| (left..right).map(move |x| [x, y]))
+			.map(|[x, y]| ([x, y], plain.at(x, y)[3]))
+			.filter(|(_, coverage)| *coverage > 0.0)
+			.collect()
+	}
+
+	#[test]
+	fn outside_stroke_meets_the_fill_edge_without_a_halo() {
+		let plain = render(&document("O", 96.0, TextAppearance::default()), 240);
+		let pixels = fill_pixels(&plain);
+		let edge = pixels.iter().filter(|(_, coverage)| *coverage < 0.99).count();
+		assert!(edge > 50, "the O has anti-aliased edges: {edge}");
+		for paint_order in [PaintOrder::FillOverStroke, PaintOrder::StrokeOverFill] {
+			// Opaque fill and stroke: alpha 1 everywhere inside fill ∪ stroke, edges included.
+			let appearance = TextAppearance {
+				strokes: vec![stroke(RED, 6.0)],
+				paint_order,
+				..TextAppearance::default()
+			};
+			let rendered = render(&document("O", 96.0, appearance), 240);
+			assert_eq!(rendered.matrix, plain.matrix);
+			let dropped: Vec<_> = pixels
+				.iter()
+				.filter(|([x, y], _)| rendered.at(*x, *y)[3] < 0.99)
+				.map(|([x, y], coverage)| ([*x, *y], *coverage, rendered.at(*x, *y)))
+				.collect();
+			assert!(
+				dropped.is_empty(),
+				"{paint_order:?}: halo at {:?}",
+				&dropped[..dropped.len().min(5)]
+			);
+			// Edge pixels are exactly fill · f + stroke · (1 − f).
+			for ([x, y], coverage) in &pixels {
+				let pixel = rendered.at(*x, *y);
+				assert!(
+					(pixel[1] - coverage).abs() < 0.03,
+					"{paint_order:?}: {pixel:?} at fill {coverage}"
+				);
+			}
+
+			// Multiple strokes: the outer (blue) one never shows at the fill edge, the inner (red)
+			// one meets the fill at full alpha.
+			let appearance = TextAppearance {
+				strokes: vec![stroke(RED, 3.0), stroke(BLUE, 8.0)],
+				paint_order,
+				..TextAppearance::default()
+			};
+			let stacked = render(&document("O", 96.0, appearance), 240);
+			for ([x, y], _) in &pixels {
+				let pixel = stacked.at(*x, *y);
+				assert!(pixel[3] > 0.99, "{paint_order:?} at {x},{y}: {pixel:?}");
+				// White fill adds as much blue as green; a blue stroke would add more.
+				assert!(
+					pixel[2] <= pixel[1] + 0.01,
+					"{paint_order:?}: blue bleeds to the fill edge {pixel:?}"
+				);
+			}
+
+			// Semi-transparent fill: the edge is the disjoint sum `stroke · (1 − f) + fill · f`
+			// and the stroke never shows behind the interior.
+			let appearance = TextAppearance {
+				fill: FillStyle::Solid([0.0, 1.0, 0.0, 0.5]),
+				strokes: vec![stroke(RED, 6.0)],
+				paint_order,
+				..TextAppearance::default()
+			};
+			let translucent = render(&document("O", 96.0, appearance), 240);
+			for ([x, y], coverage) in &pixels {
+				let pixel = translucent.at(*x, *y);
+				let expected = [1.0 - coverage, 0.5 * coverage, 0.0, 1.0 - 0.5 * coverage];
+				assert!(
+					pixel
+						.iter()
+						.zip(expected)
+						.all(|(value, expected)| (value - expected).abs() < 0.03),
+					"{paint_order:?} at {x},{y} (fill {coverage}): {pixel:?} != {expected:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn offset_outside_stroke_is_a_solid_silhouette() {
+		let plain = render(&document("I", 160.0, TextAppearance::default()), 320);
+		let (y, left, right) = stem(&plain);
+		let appearance = TextAppearance {
+			strokes: vec![TextStroke {
+				offset: [12.0, 0.0],
+				..stroke(RED, 3.0)
+			}],
+			..TextAppearance::default()
+		};
+		let rendered = render(&document("I", 160.0, appearance), 320);
+		// The un-moved glyph stays pure fill: the silhouette is punched out behind it.
+		for x in left + 1..right {
+			assert!(is_close(rendered.at(x, y), WHITE), "x={x}: {:?}", rendered.at(x, y));
+		}
+		// The moved glyph is solid (fill ∪ stroke), not a hollow double ring.
+		for x in right + 1..=right + 13 {
+			assert!(is_close(rendered.at(x, y), RED), "x={x}: {:?}", rendered.at(x, y));
+		}
+		assert_eq!(rendered.at(right + 20, y), [0.0; 4]);
+		// Left of the glyph: the moved silhouette starts 12 px right of its stroke, i.e. 9 px right
+		// of the glyph's left edge, which is hidden behind the fill.
+		assert_eq!(rendered.at(left - 2, y), [0.0; 4]);
+
+		// Without an offset it is a plain outline: nothing beyond the stroke width.
+		let appearance = TextAppearance {
+			strokes: vec![stroke(RED, 3.0)],
+			..TextAppearance::default()
+		};
+		let outline = render(&document("I", 160.0, appearance), 320);
+		assert!(is_close(outline.at(right + 1, y), RED));
+		assert_eq!(outline.at(right + 6, y), [0.0; 4]);
+	}
+
+	/// Stroke pixels (red, not the white fill) met walking from `from` by `step` until the fill.
+	fn stroke_run(rendered: &Rendered, from: [i32; 2], step: [i32; 2]) -> usize {
+		let mut point = from;
+		let mut count = 0;
+		for _ in 0..400 {
+			let pixel = rendered.at(point[0], point[1]);
+			if pixel[1] > 0.5 {
+				return count;
+			}
+			if pixel[3] > 0.5 {
+				count += 1;
+			}
+			point = [point[0] + step[0], point[1] + step[1]];
+		}
+		count
+	}
+
+	#[test]
+	fn stroke_width_is_uniform_under_horizontal_scale() {
+		for horizontal_scale in [1.0, 0.5, 2.0] {
+			let mut document = document(
+				"I",
+				160.0,
+				TextAppearance {
+					strokes: vec![stroke(RED, 6.0)],
+					..TextAppearance::default()
+				},
+			);
+			document.default_style.horizontal_scale = horizontal_scale;
+			document.default_style.faux_bold = 1.0;
+			let rendered = render(&document, 400);
+			let glyph = &rendered.layout.glyphs[0];
+			let ink = crate::layout::glyph_ink_bounds(glyph).unwrap();
+			let [center_x, center_y] = rendered.canvas(ink.center());
+			let [left, top, _, _] = rendered.layer.rect();
+			let across = stroke_run(&rendered, [left, center_y], [1, 0]);
+			let down = stroke_run(&rendered, [center_x, top], [0, 1]);
+			assert!(
+				(across as i32 - down as i32).abs() <= 1 && (5..=7).contains(&across),
+				"scale {horizontal_scale}: {across} px across vs {down} px down"
+			);
+		}
+	}
+
+	#[test]
+	fn shrink_to_fit_shrinks_strokes_with_the_text() {
+		let lay = |overflow: OverflowMode| {
+			let mut document = document(
+				"I I I I I I",
+				160.0,
+				TextAppearance {
+					strokes: vec![stroke(RED, 12.0)],
+					..TextAppearance::default()
+				},
+			);
+			document.paragraph.box_mode = BoxMode::Area {
+				width: 200.0,
+				height: 200.0,
+				overflow,
+			};
+			render(&document, 400)
+		};
+		let shrunk = lay(OverflowMode::ShrinkToFit);
+		let scale = shrunk.layout.shrink_scale;
+		assert!(scale < 0.75, "{scale}");
+		let glyph = &shrunk.layout.glyphs[0];
+		let ink = crate::layout::glyph_ink_bounds(glyph).unwrap();
+		let [_, y] = shrunk.canvas(ink.center());
+		let [x, _] = shrunk.canvas([ink.min_x - 20.0, 0.0]);
+		let across = stroke_run(&shrunk, [x, y], [1, 0]) as f32;
+		assert!((across - 12.0 * scale).abs() <= 1.0, "{across} px for {}", 12.0 * scale);
 	}
 
 	#[test]
