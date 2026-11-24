@@ -3155,6 +3155,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

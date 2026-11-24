@@ -227,6 +227,17 @@ pub enum InstanceContent {
 	Composition(CompositionId),
 }
 
+/// One past the largest id in `ids`, or the lowest unused id once that would overflow `u32`.
+fn next_free_id(ids: impl Iterator<Item = u32> + Clone) -> u32 {
+	match ids.clone().max() {
+		None => 0,
+		Some(max) => max.checked_add(1).unwrap_or_else(|| {
+			let used: std::collections::HashSet<u32> = ids.collect();
+			(0..u32::MAX).find(|id| !used.contains(id)).unwrap_or(u32::MAX)
+		}),
+	}
+}
+
 /// On-disk shape of [`InstanceContent`]: identical to the serialized form except that `Text`
 /// also accepts the flat legacy layout.
 #[derive(serde::Deserialize)]
@@ -253,6 +264,18 @@ enum TextWire {
 impl TextWire {
 	const LEGACY_KEYS: [&'static str; 2] = ["font_path", "spacing"];
 	const MODERN_KEYS: [&'static str; 2] = ["default_style", "paragraph"];
+	/// Every top-level key of a serialized [`TextDocument`].
+	const DOCUMENT_KEYS: [&'static str; 9] = [
+		"text",
+		"default_style",
+		"paragraph",
+		"appearance",
+		"spans",
+		"kerning_overrides",
+		"animation",
+		"source_text",
+		"animators",
+	];
 
 	fn is_legacy(object: &serde_json::Map<String, serde_json::Value>) -> bool {
 		Self::LEGACY_KEYS.iter().any(|key| object.contains_key(*key))
@@ -266,6 +289,16 @@ impl<'de> serde::Deserialize<'de> for TextWire {
 
 		let value = serde_json::Value::deserialize(deserializer)?;
 		let legacy = value.as_object().is_some_and(Self::is_legacy);
+		// `TextDocument` defaults every field, so an empty (or wholly unrecognized) object would
+		// otherwise load as a silently blank layer instead of reporting the corrupt file.
+		if let Some(object) = value.as_object() {
+			if object.is_empty() {
+				return Err(D::Error::custom("invalid text document: empty object"));
+			}
+			if !legacy && !Self::DOCUMENT_KEYS.iter().any(|key| object.contains_key(*key)) {
+				return Err(D::Error::custom("invalid text document: no recognized text fields"));
+			}
+		}
 		if legacy {
 			serde_json::from_value(value)
 				.map(Self::Legacy)
@@ -577,7 +610,7 @@ impl Instance {
 
 	/// Append `kind` to the effect stack. Returns the new effect's id.
 	pub fn add_effect(&mut self, kind: EffectKind) -> u32 {
-		let id = self.effects.iter().map(|effect| effect.id + 1).max().unwrap_or(0);
+		let id = next_free_id(self.effects.iter().map(|effect| effect.id));
 		self.effects.push(LayerEffect::new(id, kind));
 		id
 	}
@@ -942,6 +975,38 @@ mod tests {
 		assert!(error.contains("invalid text document"), "{error}");
 		assert!(error.contains("invalid type"), "{error}");
 		assert!(!error.contains("did not match any variant"), "{error}");
+	}
+
+	#[test]
+	fn empty_or_unrecognized_text_objects_are_errors() {
+		let error = serde_json::from_str::<InstanceContent>(r#"{"Text":{}}"#)
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("empty object"), "{error}");
+
+		let error = serde_json::from_str::<InstanceContent>(r#"{"Text":{"bogus":1,"other":"x"}}"#)
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("no recognized text fields"), "{error}");
+
+		// One recognized key is enough; unknown siblings are tolerated like before.
+		let content: InstanceContent = serde_json::from_str(r#"{"Text":{"animators":[],"extra":1}}"#).unwrap();
+		assert!(content.as_text_document().is_some());
+	}
+
+	#[test]
+	fn effect_ids_do_not_overflow() {
+		let mut instance = Instance::new(InstanceId::new(0), NodeId::new(0), "Clip", 0.0, 4.0);
+		let first = instance.add_effect(EffectKind::GaussianBlur);
+		instance.effect_mut(first).unwrap().id = u32::MAX;
+		let second = instance.add_effect(EffectKind::Tint);
+		assert_eq!(second, 0);
+		let third = instance.add_effect(EffectKind::Tint);
+		assert_eq!(third, 1);
+		let mut ids: Vec<u32> = instance.effects.iter().map(|effect| effect.id).collect();
+		ids.sort_unstable();
+		ids.dedup();
+		assert_eq!(ids.len(), 3);
 	}
 
 	#[test]

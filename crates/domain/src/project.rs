@@ -345,6 +345,13 @@ impl Project {
 				format!("project format {} is newer than this version of Nade", file.format),
 			));
 		}
+		if file.nodes > MAX_PROJECT_NODES {
+			// 壊れた/悪意あるファイルの巨大なノード数で確保が爆発しないように弾く
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				format!("project node count {} exceeds limit {MAX_PROJECT_NODES}", file.nodes),
+			));
+		}
 		Ok(Self {
 			name: file.name,
 			path: Some(path),
@@ -366,6 +373,9 @@ impl Project {
 /// 2: media asset names no longer include the file extension.
 /// 3: text layers store a full `TextDocument` (the flat format 2 text still loads).
 const PROJECT_FORMAT: u32 = 3;
+
+/// Upper bound on the node count a project file may declare (each one is allocated on open).
+const MAX_PROJECT_NODES: usize = 1_000_000;
 
 /// Upgrades assets read from an older file layout.
 fn migrate_assets(format: u32, mut assets: Vec<Asset>) -> Vec<Asset> {
@@ -513,6 +523,22 @@ mod tests {
 
 	/// Format 1 stored imported names with their extension; opening strips it
 	/// from untouched names only.
+	#[test]
+	fn opening_rejects_absurd_node_counts() {
+		let dir = std::env::temp_dir().join(format!("nade-node-limit-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("Huge.nade");
+		Project::default().save_as(&path).unwrap();
+		let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+		file["nodes"] = 90_000_000_000_u64.into();
+		std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+		let error = Project::open(&path).unwrap_err();
+		assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+		assert!(error.to_string().contains("exceeds limit"));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
 	#[test]
 	fn opening_format_1_strips_extensions_from_imported_names() {
 		let dir = std::env::temp_dir().join(format!("nade-migrate-{}", std::process::id()));

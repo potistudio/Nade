@@ -346,7 +346,8 @@ pub fn load_presets_from_dir(dir: &Path) -> Vec<TextStylePreset> {
 	let mut presets: Vec<TextStylePreset> = entries
 		.flatten()
 		.map(|entry| entry.path())
-		.filter(|path| path.is_file())
+		// Regular files only: a symlink could point the scan outside the preset folder.
+		.filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
 		.filter(|path| {
 			path.extension()
 				.is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
@@ -626,6 +627,28 @@ mod tests {
 		);
 		assert_eq!(document.next_animator_id(), 2);
 		assert!(preset.to_json_pretty().unwrap().contains("Fade in"));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn preset_scan_skips_symlinks() {
+		let dir = temp_dir("symlinks");
+		let outside = temp_dir("symlinks_outside");
+		let mut real = clean_subtitle_preset();
+		real.name = "Real".into();
+		real.save_to_file(&dir.join("real.json")).unwrap();
+		let mut foreign = minimal_title_preset();
+		foreign.name = "Foreign".into();
+		foreign.save_to_file(&outside.join("foreign.json")).unwrap();
+		std::os::unix::fs::symlink(outside.join("foreign.json"), dir.join("linked.json")).unwrap();
+
+		let presets = load_presets_from_dir(&dir);
+		assert_eq!(
+			presets.iter().map(|preset| preset.name.as_str()).collect::<Vec<_>>(),
+			vec!["Real"]
+		);
+		fs::remove_dir_all(&dir).unwrap();
+		fs::remove_dir_all(&outside).unwrap();
 	}
 
 	#[test]

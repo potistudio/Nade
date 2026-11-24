@@ -54,10 +54,29 @@ impl Keyframe {
 }
 
 /// An ordered collection of scalar keyframes.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization sanitizes untrusted data: non-finite keys are dropped, keys are
+/// sorted and merged when closer than the key time tolerance, duplicate ids are
+/// reassigned and `next_id` always exceeds every key id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AnimationCurve {
 	keys: Vec<Keyframe>,
 	next_id: u64,
+}
+
+#[derive(Deserialize)]
+struct AnimationCurveWire {
+	#[serde(default)]
+	keys: Vec<Keyframe>,
+	#[serde(default)]
+	next_id: u64,
+}
+
+impl<'de> Deserialize<'de> for AnimationCurve {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let wire = AnimationCurveWire::deserialize(deserializer)?;
+		Ok(Self::sanitized(wire.keys, wire.next_id))
+	}
 }
 
 impl AnimationCurve {
@@ -66,6 +85,9 @@ impl AnimationCurve {
 		keys: Vec::new(),
 		next_id: 0,
 	};
+
+	/// Id returned by [`add_key`](Self::add_key) when the key was rejected.
+	pub const INVALID_KEY_ID: u64 = u64::MAX;
 
 	pub fn keys(&self) -> &[Keyframe] {
 		&self.keys
@@ -80,7 +102,13 @@ impl AnimationCurve {
 	}
 
 	/// Adds a key or replaces the value of an existing key at the same time.
+	///
+	/// Non-finite `time` or `value` leaves the curve untouched and returns
+	/// [`INVALID_KEY_ID`](Self::INVALID_KEY_ID), which never names a key.
 	pub fn add_key(&mut self, time: f32, value: f32) -> u64 {
+		if !time.is_finite() || !value.is_finite() {
+			return Self::INVALID_KEY_ID;
+		}
 		if let Some(key) = self
 			.keys
 			.iter_mut()
@@ -90,8 +118,7 @@ impl AnimationCurve {
 			return key.id;
 		}
 
-		let id = self.next_id;
-		self.next_id += 1;
+		let id = self.allocate_id();
 		self.keys.push(Keyframe::new(id, time.max(0.0), value));
 		self.sort_keys();
 		id
@@ -106,6 +133,9 @@ impl AnimationCurve {
 	}
 
 	pub fn set_key(&mut self, id: u64, time: f32, value: f32) -> bool {
+		if !time.is_finite() || !value.is_finite() {
+			return false;
+		}
 		let Some(index) = self.keys.iter().position(|key| key.id == id) else {
 			return false;
 		};
@@ -119,7 +149,11 @@ impl AnimationCurve {
 			.get(index + 1)
 			.map_or(f32::INFINITY, |key| key.time - KEY_TIME_EPSILON);
 		let key = &mut self.keys[index];
-		key.time = time.clamp(min_time, max_time);
+		// Neighbours closer than twice the tolerance invert the bounds; keep the
+		// current time rather than panicking like `f32::clamp` would.
+		if min_time <= max_time {
+			key.time = time.max(min_time).min(max_time);
+		}
 		key.value = value;
 		true
 	}
@@ -134,6 +168,9 @@ impl AnimationCurve {
 
 	/// Moves one Bezier handle while keeping its time inside the adjacent segment.
 	pub fn set_handle(&mut self, id: u64, side: HandleSide, time: f32, value: f32) -> bool {
+		if !time.is_finite() || !value.is_finite() {
+			return false;
+		}
 		let Some(index) = self.keys.iter().position(|key| key.id == id) else {
 			return false;
 		};
@@ -144,11 +181,11 @@ impl AnimationCurve {
 					.checked_sub(1)
 					.and_then(|previous| self.keys.get(previous))
 					.map_or(key_time, |key| key.time);
-				time.clamp(minimum, key_time)
+				time.min(key_time).max(minimum.min(key_time))
 			}
 			HandleSide::Right => {
 				let maximum = self.keys.get(index + 1).map_or(key_time, |key| key.time);
-				time.clamp(key_time, maximum)
+				time.max(key_time).min(maximum.max(key_time))
 			}
 		};
 		let offset = [constrained_time - key_time, value - self.keys[index].value];
@@ -210,6 +247,9 @@ impl AnimationCurve {
 
 	/// Move every key by `delta` seconds (the layer moved in time).
 	pub fn shift_times(&mut self, delta: f32) {
+		if !delta.is_finite() {
+			return;
+		}
 		for key in &mut self.keys {
 			key.time += delta;
 		}
@@ -245,6 +285,68 @@ impl AnimationCurve {
 			max[1] = max[1].max(key.value);
 		}
 		Some((min, max))
+	}
+
+	fn allocate_id(&mut self) -> u64 {
+		let candidate = self.next_id;
+		let taken = |id: u64| id == Self::INVALID_KEY_ID || self.keys.iter().any(|key| key.id == id);
+		let id = if taken(candidate) {
+			(0..Self::INVALID_KEY_ID)
+				.find(|&id| !taken(id))
+				.unwrap_or(Self::INVALID_KEY_ID)
+		} else {
+			candidate
+		};
+		self.next_id = self.next_id.max(id.saturating_add(1));
+		id
+	}
+
+	fn sanitized(keys: Vec<Keyframe>, next_id: u64) -> Self {
+		let mut keys: Vec<Keyframe> = keys
+			.into_iter()
+			.filter(|key| key.time.is_finite() && key.value.is_finite())
+			.map(|mut key| {
+				if !key.left_handle.iter().all(|value| value.is_finite()) {
+					key.left_handle = [-DEFAULT_HANDLE_TIME, 0.0];
+				}
+				if !key.right_handle.iter().all(|value| value.is_finite()) {
+					key.right_handle = [DEFAULT_HANDLE_TIME, 0.0];
+				}
+				key
+			})
+			.collect();
+		// Stable sort keeps file order for equal times, so "later key wins" below.
+		keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+		let mut merged: Vec<Keyframe> = Vec::with_capacity(keys.len());
+		for key in keys {
+			match merged.last_mut() {
+				Some(last) if key.time - last.time <= KEY_TIME_EPSILON => *last = key,
+				_ => merged.push(key),
+			}
+		}
+
+		let mut curve = Self {
+			keys: Vec::with_capacity(merged.len()),
+			next_id,
+		};
+		let mut seen = std::collections::HashSet::with_capacity(merged.len());
+		let mut duplicates = Vec::new();
+		for key in merged {
+			if key.id != Self::INVALID_KEY_ID && seen.insert(key.id) {
+				curve.next_id = curve.next_id.max(key.id.saturating_add(1));
+			} else {
+				duplicates.push(curve.keys.len());
+			}
+			curve.keys.push(key);
+		}
+		// Reassign after every surviving id is known so fresh ids never collide.
+		for &index in &duplicates {
+			curve.keys[index].id = Self::INVALID_KEY_ID;
+		}
+		for index in duplicates {
+			curve.keys[index].id = curve.allocate_id();
+		}
+		curve
 	}
 
 	fn sort_keys(&mut self) {
@@ -380,5 +482,131 @@ mod tests {
 		curve.shift_times(1.0);
 		assert_eq!(curve.keys()[0].time, 1.0);
 		assert_eq!(curve.evaluate(0.0, 4.0), 10.0);
+	}
+
+	fn key_json(id: u64, time: f32, value: f32) -> String {
+		format!(
+			r#"{{"id":{id},"time":{time},"value":{value},"left_handle":[-0.3,0.0],"right_handle":[0.3,0.0],"interpolation":"Bezier"}}"#
+		)
+	}
+
+	#[test]
+	fn deserialize_sorts_unsorted_keys() {
+		let json = format!(
+			r#"{{"keys":[{},{}],"next_id":2}}"#,
+			key_json(0, 2.0, 1.0),
+			key_json(1, 1.0, 0.0)
+		);
+		let curve: AnimationCurve = serde_json::from_str(&json).unwrap();
+		let times: Vec<f32> = curve.keys().iter().map(|key| key.time).collect();
+		assert_eq!(times, vec![1.0, 2.0]);
+		assert_eq!(curve.evaluate(0.0, 0.0), 0.0);
+	}
+
+	#[test]
+	fn deserialize_merges_close_keys_and_set_key_never_panics() {
+		let json = format!(
+			r#"{{"keys":[{},{},{}],"next_id":3}}"#,
+			key_json(0, 1.0, 1.0),
+			key_json(1, 1.00005, 2.0),
+			key_json(2, 2.0, 3.0)
+		);
+		let mut curve: AnimationCurve = serde_json::from_str(&json).unwrap();
+		assert_eq!(curve.keys().len(), 2);
+		assert_eq!(curve.keys()[0].value, 2.0, "later key wins a merge");
+		assert!(
+			curve
+				.keys()
+				.windows(2)
+				.all(|pair| pair[1].time - pair[0].time > KEY_TIME_EPSILON)
+		);
+		for key in curve.keys().to_vec() {
+			assert!(curve.set_key(key.id, 5.0, 1.0));
+			assert!(curve.set_key(key.id, -5.0, 1.0));
+		}
+	}
+
+	#[test]
+	fn set_key_with_inverted_neighbour_bounds_keeps_time() {
+		let mut curve = AnimationCurve {
+			keys: vec![
+				Keyframe::new(0, 1.0, 0.0),
+				Keyframe::new(1, 1.00005, 0.0),
+				Keyframe::new(2, 1.0001, 0.0),
+			],
+			next_id: 3,
+		};
+		assert!(curve.set_key(1, 9.0, 4.0));
+		let key = curve.key(1).unwrap();
+		assert_eq!(key.time, 1.00005);
+		assert_eq!(key.value, 4.0);
+	}
+
+	#[test]
+	fn non_finite_edits_are_rejected() {
+		let mut curve = AnimationCurve::default();
+		assert_eq!(curve.add_key(f32::NAN, 1.0), AnimationCurve::INVALID_KEY_ID);
+		assert_eq!(curve.add_key(1.0, f32::INFINITY), AnimationCurve::INVALID_KEY_ID);
+		assert!(curve.is_empty());
+
+		let id = curve.add_key(1.0, 1.0);
+		assert!(!curve.set_key(id, f32::NAN, 2.0));
+		assert!(!curve.set_key(id, 2.0, f32::NAN));
+		assert!(!curve.set_handle(id, HandleSide::Right, f32::NAN, 0.0));
+		curve.shift_times(f32::NAN);
+		let key = curve.key(id).unwrap();
+		assert_eq!((key.time, key.value), (1.0, 1.0));
+	}
+
+	#[test]
+	fn set_handle_never_panics_when_neighbours_overlap() {
+		let mut curve = AnimationCurve {
+			keys: vec![Keyframe::new(0, 2.0, 0.0), Keyframe::new(1, 1.0, 0.0)],
+			next_id: 2,
+		};
+		assert!(curve.set_handle(0, HandleSide::Right, 5.0, 0.0));
+		assert!(curve.set_handle(1, HandleSide::Left, -5.0, 0.0));
+	}
+
+	#[test]
+	fn deserialize_repairs_duplicate_ids_and_stale_next_id() {
+		let json = format!(
+			r#"{{"keys":[{},{},{}],"next_id":0}}"#,
+			key_json(7, 0.0, 0.0),
+			key_json(7, 1.0, 1.0),
+			key_json(u64::MAX, 2.0, 2.0)
+		);
+		let mut curve: AnimationCurve = serde_json::from_str(&json).unwrap();
+		let mut ids: Vec<u64> = curve.keys().iter().map(|key| key.id).collect();
+		ids.sort_unstable();
+		ids.dedup();
+		assert_eq!(ids.len(), 3);
+		assert!(!ids.contains(&AnimationCurve::INVALID_KEY_ID));
+		let fresh = curve.add_key(3.0, 3.0);
+		assert!(curve.keys().iter().filter(|key| key.id == fresh).count() == 1);
+	}
+
+	#[test]
+	fn deserialize_drops_non_finite_keys_and_handles() {
+		let mut bad = Keyframe::new(1, 2.0, 0.0);
+		bad.left_handle = [f32::NAN, 0.0];
+		let curve = AnimationCurve::sanitized(
+			vec![
+				Keyframe::new(0, f32::NAN, 0.0),
+				bad,
+				Keyframe::new(2, 3.0, f32::INFINITY),
+			],
+			u64::MAX,
+		);
+		assert_eq!(curve.keys().len(), 1);
+		assert_eq!(curve.keys()[0].left_handle, [-DEFAULT_HANDLE_TIME, 0.0]);
+	}
+
+	#[test]
+	fn add_key_survives_saturated_next_id() {
+		let mut curve = AnimationCurve::sanitized(vec![Keyframe::new(0, 0.0, 0.0)], u64::MAX);
+		let id = curve.add_key(1.0, 1.0);
+		assert_ne!(id, AnimationCurve::INVALID_KEY_ID);
+		assert_ne!(id, 0);
 	}
 }

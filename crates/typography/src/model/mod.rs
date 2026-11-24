@@ -10,6 +10,17 @@ pub mod preset;
 pub mod rich_text;
 pub mod style;
 
+/// One past the largest id in `ids`, or the lowest unused id once that would overflow `u32`.
+pub(crate) fn next_free_id(ids: impl Iterator<Item = u32> + Clone) -> u32 {
+	match ids.clone().max() {
+		None => 0,
+		Some(max) => max.checked_add(1).unwrap_or_else(|| {
+			let used: std::collections::HashSet<u32> = ids.collect();
+			(0..u32::MAX).find(|id| !used.contains(id)).unwrap_or(u32::MAX)
+		}),
+	}
+}
+
 pub use animation::{
 	AnchorGrouping, AnimatedStyles, AnimatorChannel, AnimatorProperties, EvaluatedAnimator,
 	EvaluatedAnimatorProperties, EvaluatedRangeSelector, KEY_TIME_EPSILON, RangeSelector, RangeShape, RangeUnit,

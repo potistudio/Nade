@@ -220,7 +220,7 @@ impl TextAppearance {
 
 	/// Appends a stroke with a fresh id and returns that id.
 	pub fn add_stroke(&mut self, mut stroke: TextStroke) -> u32 {
-		let id = self.strokes.iter().map(|stroke| stroke.id + 1).max().unwrap_or(0);
+		let id = super::next_free_id(self.strokes.iter().map(|stroke| stroke.id));
 		stroke.id = id;
 		self.strokes.push(stroke);
 		id
@@ -254,5 +254,20 @@ mod tests {
 		assert_ne!(first, second);
 		appearance.stroke_mut(second).unwrap().width = 9.0;
 		assert_eq!(appearance.stroke(second).unwrap().width, 9.0);
+	}
+
+	#[test]
+	fn stroke_ids_do_not_overflow() {
+		let mut appearance = TextAppearance::default();
+		appearance.strokes.clear();
+		appearance.strokes.push(TextStroke {
+			id: u32::MAX,
+			..TextStroke::default()
+		});
+		appearance.strokes.push(TextStroke {
+			id: 0,
+			..TextStroke::default()
+		});
+		assert_eq!(appearance.add_stroke(TextStroke::default()), 1);
 	}
 }

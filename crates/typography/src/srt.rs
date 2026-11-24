@@ -33,6 +33,12 @@ pub struct SubtitleCue {
 	pub spans: Vec<StyleSpan>,
 }
 
+/// Whether `cue` has finite, non-negative times and a positive length. Programmatic cues (not only
+/// parsed ones) reach the importers, so both of them skip anything else.
+pub fn is_valid_cue(cue: &SubtitleCue) -> bool {
+	cue.start_secs.is_finite() && cue.end_secs.is_finite() && cue.start_secs >= 0.0 && cue.end_secs > cue.start_secs
+}
+
 impl SubtitleCue {
 	/// Shown length in seconds (`0.0` for a degenerate cue).
 	pub fn duration(&self) -> f32 {
@@ -83,12 +89,12 @@ pub fn cues_to_source_text_document(
 	cues: &[SubtitleCue],
 	preset: Option<&TextStylePreset>,
 ) -> Option<(f32, f32, TextDocument)> {
-	let first = cues.iter().map(|cue| cue.start_secs).fold(f32::INFINITY, f32::min);
-	let last = cues.iter().map(|cue| cue.end_secs).fold(f32::NEG_INFINITY, f32::max);
+	let mut ordered: Vec<&SubtitleCue> = cues.iter().filter(|cue| is_valid_cue(cue)).collect();
+	let first = ordered.iter().map(|cue| cue.start_secs).fold(f32::INFINITY, f32::min);
+	let last = ordered.iter().map(|cue| cue.end_secs).fold(f32::NEG_INFINITY, f32::max);
 	if !first.is_finite() || !last.is_finite() || last <= first {
 		return None;
 	}
-	let mut ordered: Vec<&SubtitleCue> = cues.iter().collect();
 	ordered.sort_by(|a, b| {
 		a.start_secs
 			.total_cmp(&b.start_secs)
@@ -125,6 +131,7 @@ pub fn cues_to_source_text_document(
 pub fn cues_to_clips(cues: &[SubtitleCue], preset: Option<&TextStylePreset>) -> Vec<SubtitleClip> {
 	let preset = preset.cloned().unwrap_or_else(clean_subtitle_preset);
 	cues.iter()
+		.filter(|cue| is_valid_cue(cue))
 		.map(|cue| {
 			let mut document = TextDocument::new(cue.text.clone());
 			document.spans = cue.spans.clone();
@@ -742,5 +749,42 @@ mod tests {
 		let cues = parse_srt("1\n00:00:00,000 --> 00:00:01,000\nx\n");
 		let (_, _, document) = cues_to_source_text_document(&cues, None).unwrap();
 		assert_eq!(document.paragraph.writing_mode, WritingMode::HorizontalTb);
+	}
+
+	fn programmatic_cue(index: u32, start_secs: f32, end_secs: f32, text: &str) -> SubtitleCue {
+		SubtitleCue {
+			index,
+			start_secs,
+			end_secs,
+			text: text.into(),
+			spans: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn invalid_programmatic_cues_are_skipped() {
+		let cues = vec![
+			programmatic_cue(1, f32::NAN, 2.0, "nan start"),
+			programmatic_cue(2, 1.0, f32::INFINITY, "inf end"),
+			programmatic_cue(3, -1.0, 2.0, "negative"),
+			programmatic_cue(4, 5.0, 4.0, "reversed"),
+			programmatic_cue(5, 6.0, 6.0, "empty"),
+			programmatic_cue(6, 2.0, 3.0, "valid"),
+		];
+		assert!(cues.iter().filter(|cue| is_valid_cue(cue)).count() == 1);
+
+		let clips = cues_to_clips(&cues, None);
+		assert_eq!(clips.len(), 1);
+		assert_eq!(clips[0].name, "valid");
+		assert_eq!((clips[0].start_time, clips[0].duration), (2.0, 1.0));
+
+		let (start, duration, document) = cues_to_source_text_document(&cues, None).unwrap();
+		assert_eq!((start, duration), (2.0, 1.0));
+		assert_eq!(document.source_text.key_times(), vec![2.0, 3.0]);
+		assert!(document.source_text.keys.iter().all(|key| key.time.is_finite()));
+
+		let only_invalid = &cues[..5];
+		assert!(cues_to_source_text_document(only_invalid, None).is_none());
+		assert!(cues_to_clips(only_invalid, None).is_empty());
 	}
 }

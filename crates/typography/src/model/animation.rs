@@ -389,14 +389,43 @@ pub struct SourceTextKey {
 }
 
 /// Hold keyframes for the text content itself (After Effects "Source Text").
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+///
+/// Deserialization drops keys with a non-finite time, sorts the rest and merges keys closer than
+/// [`KEY_TIME_EPSILON`] (the later key in the file wins), so the sorted invariant always holds.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct SourceTextTrack {
 	/// Sorted by time.
 	pub keys: Vec<SourceTextKey>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SourceTextTrackWire {
+	keys: Vec<SourceTextKey>,
+}
+
+impl<'de> Deserialize<'de> for SourceTextTrack {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let wire = SourceTextTrackWire::deserialize(deserializer)?;
+		Ok(Self::sanitized(wire.keys))
+	}
+}
+
 impl SourceTextTrack {
+	fn sanitized(keys: Vec<SourceTextKey>) -> Self {
+		let mut keys: Vec<SourceTextKey> = keys.into_iter().filter(|key| key.time.is_finite()).collect();
+		// Stable: keys sharing a time keep their file order, so the later one replaces the earlier.
+		keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+		let mut merged: Vec<SourceTextKey> = Vec::with_capacity(keys.len());
+		for key in keys {
+			match merged.last_mut() {
+				Some(last) if key.time - last.time <= KEY_TIME_EPSILON => *last = key,
+				_ => merged.push(key),
+			}
+		}
+		Self { keys: merged }
+	}
+
 	pub fn is_empty(&self) -> bool {
 		self.keys.is_empty()
 	}
@@ -417,7 +446,12 @@ impl SourceTextTrack {
 	}
 
 	/// Adds a key, or replaces the key already at `time`. Returns its index.
+	///
+	/// A non-finite `time` is ignored (no key is added) and returns `0`.
 	pub fn add_key(&mut self, time: f32, text: impl Into<String>, spans: Vec<StyleSpan>) -> usize {
+		if !time.is_finite() {
+			return 0;
+		}
 		let text = text.into();
 		if let Some(index) = self.key_index_at(time) {
 			let key = &mut self.keys[index];
@@ -448,6 +482,9 @@ impl SourceTextTrack {
 	}
 
 	pub fn shift_times(&mut self, delta: f32) {
+		if !delta.is_finite() {
+			return;
+		}
 		for key in &mut self.keys {
 			key.time += delta;
 		}
@@ -1664,5 +1701,56 @@ mod tests {
 		assert_eq!(animator.value_at(AnimatorChannel::Opacity, 0.0), Some(1.0));
 		assert!(animator.set_value_at(AnimatorChannel::Opacity, 1.0, -1.0));
 		assert_eq!(animator.properties.opacity_curve.key_at(1.0).unwrap().value, 0.0);
+	}
+
+	#[test]
+	fn source_text_deserialize_sorts_merges_and_drops_non_finite() {
+		let json = r#"{"keys":[
+			{"time":3.0,"text":"c"},
+			{"time":1.0,"text":"a"},
+			{"time":1.00005,"text":"a2"},
+			{"time":2.0,"text":"b"},
+			{"time":2.0,"text":"b2"}
+		]}"#;
+		let mut track: SourceTextTrack = serde_json::from_str(json).unwrap();
+		assert_eq!(texts(&track), vec!["a2", "b2", "c"]);
+		assert!(track.keys.windows(2).all(|pair| pair[0].time < pair[1].time));
+		// Indices from the sanitized order stay valid while dragging.
+		assert!(track.move_key(1, 10.0));
+		assert!(track.keys[1].time < track.keys[2].time);
+		assert!(track.move_key(1, -10.0));
+		assert!(track.keys[0].time < track.keys[1].time);
+
+		let track = SourceTextTrack::sanitized(vec![
+			SourceTextKey {
+				time: f32::NAN,
+				text: "nan".into(),
+				spans: Vec::new(),
+			},
+			SourceTextKey {
+				time: f32::INFINITY,
+				text: "inf".into(),
+				spans: Vec::new(),
+			},
+			SourceTextKey {
+				time: 0.5,
+				text: "ok".into(),
+				spans: Vec::new(),
+			},
+		]);
+		assert_eq!(texts(&track), vec!["ok"]);
+		let empty: SourceTextTrack = serde_json::from_str("{}").unwrap();
+		assert!(empty.is_empty());
+	}
+
+	#[test]
+	fn source_text_rejects_non_finite_edits() {
+		let mut track = SourceTextTrack::default();
+		assert_eq!(track.add_key(f32::NAN, "x", Vec::new()), 0);
+		assert!(track.is_empty());
+		track.add_key(1.0, "a", Vec::new());
+		track.shift_times(f32::NAN);
+		track.shift_times(f32::INFINITY);
+		assert_eq!(track.key_times(), vec![1.0]);
 	}
 }

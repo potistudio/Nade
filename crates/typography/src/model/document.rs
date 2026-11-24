@@ -93,7 +93,7 @@ impl TextDocument {
 
 	/// Next free animator id.
 	pub fn next_animator_id(&self) -> u32 {
-		self.animators.iter().map(|animator| animator.id + 1).max().unwrap_or(0)
+		super::next_free_id(self.animators.iter().map(|animator| animator.id))
 	}
 
 	/// Appends an animator with a fresh id and returns that id.
@@ -702,5 +702,17 @@ mod tests {
 		document.animators.retain(|animator| animator.id != first);
 		let third = document.add_animator(TextAnimator::default());
 		assert!(third != second);
+	}
+
+	#[test]
+	fn animator_ids_do_not_overflow() {
+		let mut document = TextDocument::new("A");
+		let mut animator = TextAnimator::new(0, "A");
+		animator.id = u32::MAX;
+		document.animators.push(animator);
+		assert_eq!(document.next_animator_id(), 0);
+		let id = document.add_animator(TextAnimator::new(0, "B"));
+		assert_eq!(id, 0);
+		assert_eq!(document.next_animator_id(), 1);
 	}
 }
