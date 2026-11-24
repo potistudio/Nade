@@ -214,11 +214,16 @@ pub struct StyleTable {
 impl StyleTable {
 	pub fn new(evaluated: &EvaluatedText) -> Self {
 		let boundaries = style_boundaries(&evaluated.text, &evaluated.spans);
-		let segments = boundaries
-			.windows(2)
-			.filter(|pair| pair[0] < pair[1])
-			.map(|pair| (pair[0]..pair[1], evaluated.style_at(pair[0])))
-			.collect();
+		// Segments that differ only in their effects lay out as one, so an effect span never
+		// splits a shaping run (kerning and ligatures stay across its edges).
+		let mut segments: Vec<(Range<usize>, CharacterStyle)> = Vec::new();
+		for pair in boundaries.windows(2).filter(|pair| pair[0] < pair[1]) {
+			let style = evaluated.style_at(pair[0]);
+			match segments.last_mut() {
+				Some((range, last)) if last.same_layout(&style) => range.end = pair[1],
+				_ => segments.push((pair[0]..pair[1], style)),
+			}
+		}
 		let mut table = Self {
 			segments,
 			default_style: evaluated.default_style.clone(),

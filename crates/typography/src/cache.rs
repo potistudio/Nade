@@ -219,6 +219,9 @@ impl KeyWriter {
 			tate_chu_yoko,
 			decoration,
 			fill_color,
+			// Effects run on painted pixels, never on the layout.
+			effects: _,
+			effect_scope: _,
 		} = style;
 		self.font(font);
 		for value in [
@@ -268,6 +271,8 @@ impl KeyWriter {
 			decoration_color,
 			decoration_thickness,
 			fill_color,
+			effects: _,
+			effect_scope: _,
 		} = patch;
 		self.option(font_family.as_ref(), |writer, family| writer.str(family));
 		self.option(font_weight.as_ref(), |writer, weight| writer.u16(*weight));

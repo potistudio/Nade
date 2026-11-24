@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use nade_effect_model::EffectStack;
 use serde::{Deserialize, Serialize};
 
 use super::font::{FontSpec, FontVariationAxisValue, OpenTypeFeatures};
@@ -50,6 +51,32 @@ impl TextDecoration {
 	}
 }
 
+/// How the characters sharing an effect stack are split into paint nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TextEffectScope {
+	/// Every character with the same stack is one node: the effects see the span as a whole
+	/// (one blur, one drop shadow around the word).
+	#[default]
+	Span,
+	/// Every character is its own node: the effects run on each glyph separately.
+	Glyph,
+}
+
+impl TextEffectScope {
+	pub const ALL: [Self; 2] = [Self::Span, Self::Glyph];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Span => "Text Span",
+			Self::Glyph => "Glyph",
+		}
+	}
+
+	fn is_default(&self) -> bool {
+		*self == Self::default()
+	}
+}
+
 /// Every per-character style property.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +104,13 @@ pub struct CharacterStyle {
 	pub decoration: TextDecoration,
 	/// Solid fill override. `None` uses `TextAppearance::fill`.
 	pub fill_color: Option<[f32; 4]>,
+	/// Effects run on the painted characters (after fill and strokes, before the layer's own
+	/// effects). Never affects layout.
+	#[serde(skip_serializing_if = "EffectStack::is_empty")]
+	pub effects: EffectStack,
+	/// Whether [`Self::effects`] run on the span as a whole or on every glyph.
+	#[serde(skip_serializing_if = "TextEffectScope::is_default")]
+	pub effect_scope: TextEffectScope,
 }
 
 impl Default for CharacterStyle {
@@ -96,6 +130,8 @@ impl Default for CharacterStyle {
 			tate_chu_yoko: false,
 			decoration: TextDecoration::default(),
 			fill_color: None,
+			effects: EffectStack::new(),
+			effect_scope: TextEffectScope::Span,
 		}
 	}
 }
@@ -104,6 +140,16 @@ impl CharacterStyle {
 	/// Tracking converted to pixels at this style's font size.
 	pub fn tracking_px(&self) -> f32 {
 		self.tracking * self.font_size / 1000.0
+	}
+
+	/// Whether both styles lay out identically (equal except for their effects).
+	pub fn same_layout(&self, other: &Self) -> bool {
+		let strip = |style: &Self| Self {
+			effects: EffectStack::new(),
+			effect_scope: TextEffectScope::Span,
+			..style.clone()
+		};
+		strip(self) == strip(other)
 	}
 }
 
@@ -167,6 +213,10 @@ pub struct CharacterStylePatch {
 	pub decoration_thickness: Option<f32>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub fill_color: Option<[f32; 4]>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub effects: Option<EffectStack>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub effect_scope: Option<TextEffectScope>,
 }
 
 /// Copies every `Some` field of `$from` into `$into`.
@@ -217,6 +267,8 @@ impl CharacterStylePatch {
 			decoration_color,
 			decoration_thickness,
 			fill_color,
+			effects,
+			effect_scope,
 		);
 		// Same as applying both in turn: a new family without a path drops the older path.
 		if other.font_family.is_some() && other.font_custom_path.is_none() {
@@ -269,6 +321,10 @@ impl CharacterStylePatch {
 		if let Some(color) = self.fill_color {
 			style.fill_color = Some(color);
 		}
+		if let Some(effects) = &self.effects {
+			style.effects.clone_from(effects);
+		}
+		set(&mut style.effect_scope, self.effect_scope);
 	}
 
 	/// `base` with this patch applied.
@@ -327,6 +383,8 @@ impl CharacterStylePatch {
 		patch.decoration_color = to.color.filter(|_| from.color != to.color);
 		patch.decoration_thickness = changed(&from.thickness, &to.thickness);
 		patch.fill_color = target.fill_color.filter(|_| base.fill_color != target.fill_color);
+		patch.effects = changed(&base.effects, &target.effects);
+		patch.effect_scope = changed(&base.effect_scope, &target.effect_scope);
 		patch
 	}
 }
@@ -431,8 +489,11 @@ mod tests {
 		target.tate_chu_yoko = true;
 		target.decoration.underline = true;
 		target.fill_color = Some([1.0, 0.0, 0.0, 1.0]);
+		target.effects.add(nade_effect_model::EffectKind::Glow);
+		target.effect_scope = TextEffectScope::Glyph;
 		let patch = CharacterStylePatch::diff(&base, &target);
 		assert_eq!(patch.font_family.as_deref(), Some("Inter"));
+		assert_eq!(patch.effects.as_ref().map(|effects| effects.len()), Some(1));
 		assert_eq!(patch.font_custom_path, None);
 		assert_eq!(patch.tracking, None);
 		assert_eq!(patch.applied(&base), target);
@@ -448,5 +509,25 @@ mod tests {
 	#[test]
 	fn empty_patch_serializes_compactly() {
 		assert_eq!(serde_json::to_string(&CharacterStylePatch::default()).unwrap(), "{}");
+	}
+
+	#[test]
+	fn effects_never_change_the_layout_and_serialize_only_when_set() {
+		let plain = CharacterStyle::default();
+		let mut effected = plain.clone();
+		effected.effects.add(nade_effect_model::EffectKind::GaussianBlur);
+		effected.effect_scope = TextEffectScope::Glyph;
+		assert!(plain.same_layout(&effected));
+		assert_ne!(plain, effected);
+		let mut bigger = plain.clone();
+		bigger.font_size += 1.0;
+		assert!(!plain.same_layout(&bigger));
+
+		let json = serde_json::to_string(&plain).unwrap();
+		assert!(!json.contains("effect"), "{json}");
+		// Styles written before effects existed read back with an empty stack.
+		assert_eq!(serde_json::from_str::<CharacterStyle>(&json).unwrap(), plain);
+		let round: CharacterStyle = serde_json::from_str(&serde_json::to_string(&effected).unwrap()).unwrap();
+		assert_eq!(round, effected);
 	}
 }

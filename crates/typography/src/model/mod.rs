@@ -50,5 +50,6 @@ pub use rich_text::{
 	prev_grapheme_boundary, prev_word_boundary, snap_char_boundary, style_at, style_boundaries,
 };
 pub use style::{
-	CharacterStyle, CharacterStylePatch, DEFAULT_FONT_SIZE, TextDecoration, TextOrientation, TextTransform,
+	CharacterStyle, CharacterStylePatch, DEFAULT_FONT_SIZE, TextDecoration, TextEffectScope, TextOrientation,
+	TextTransform,
 };

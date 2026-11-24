@@ -45,6 +45,10 @@ impl EffectStack {
 		Self { effects: Vec::new() }
 	}
 
+	pub fn is_empty(&self) -> bool {
+		self.effects.is_empty()
+	}
+
 	/// Appends `kind` with its default values. Returns the new effect's id.
 	pub fn add(&mut self, kind: EffectKind) -> u32 {
 		let id = next_free_id(self.effects.iter().map(|effect| effect.id));
