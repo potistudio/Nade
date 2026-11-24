@@ -1,6 +1,6 @@
 # タイポグラフィシステム設計仕様
 
-本ドキュメントは、Nade におけるプロダクション品質のタイポグラフィ・テキストアニメーション基盤の全体アーキテクチャおよび実装仕様を定義する（branch `feat/typography` / commit `37e1f91` 時点の実装と同期済み）。
+本ドキュメントは、Nade におけるプロダクション品質のタイポグラフィ・テキストアニメーション基盤の全体アーキテクチャおよび実装仕様を定義する（branch `feat/typography` / commit `91a5fa3` 時点の実装と同期済み）。
 日本語縦書き組版、リッチテキスト、モーショングラフィックス向けアニメーター、多重袋文字・座布団などのアピアランス合成、およびビューア上での直接編集を一貫したパイプラインで統合する。
 
 ---
@@ -56,7 +56,7 @@ flowchart TD
 | `nade_viewer_panel` | `InlineTextOverlay` 描画（点線編集枠、エリアリサイズハンドル、選択ハイライト、IME プリエディット下線、キャレット）、`InputMethodArea`（`CaretGeometry` により `requests_ime` 時のみ `shell.request_input_method` を呼出し） |
 | `nade_inspector_panel` | 文字・段落・スパン・アピアランス・アニメーター・プリセット UI（`view/sections/{text, text_appearance, text_animators}.rs`, `presets.rs`）、`NumberField` による `Event::InputMethod` 捕捉・全角数値変換、スパン/カーニング保持 `SetText` |
 | `nade_timeline_panel` / `nade_curve_editor_panel` | **実装済み**: `nade_timeline_panel` は `Instance::key_times()` 経由でテキストカーブ・`SourceTextTrack`・`TextAnimator` の全キーをひし形表示し、`InstanceKey::Text(TextKeyRef)` でドラッグ移動可能。<br/>**将来スコープ**: `nade_curve_editor_panel` のテキストチャンネル別ベジェカーブ編集 UI（現在は `TransformProperty` のみ対応）、およびタイムライン上の Hold キー専用四角アイコン表示 |
-| `nade` | `InlineTextEdit` (`crates/nade/src/inline_text.rs`) によるキーマップ・BiDi アフィニティ・パネルフォーカス (`PanelSystem::focus_content`, `viewer_focused && !ime_suspended`, `route_input_method`) 連動 IME 合成・グローバルショートカット抑止、`History::checkpoint_coalesced` による 600ms 窓での Undo 結合（無変化バースト破棄・`EditorAction` 分断） |
+| `nade` | `InlineTextEdit` (`crates/nade/src/inline_text.rs`) によるキーマップ・BiDi アフィニティ・パネルフォーカス (`PanelSystem::focus_content`, `viewer_focused && !ime_suspended`, `route_input_method`, `handle_key_press` の非ショートカット限定 `ime_suspended` 解除 & `(edit.caret(), edit.anchor)` 移動検出) 連動 IME 合成・グローバルショートカット抑止、`History::checkpoint_coalesced` による 600ms 窓での Undo 結合（無変化バースト破棄・`EditorAction` 分断） |
 
 > [!NOTE]
 > ルート `Cargo.toml` の `[profile.dev.package]` において、`nade_renderer` / `nade_media` / `nade_effects` と同様に `nade_typography` へも `opt-level = 3` を指定しており、デバッグビルドでも再生プレビュー時のシェーピング・ラスタライズを実時間性能で実行できる。
@@ -91,7 +91,7 @@ flowchart LR
   Layout["TextLayout<br/>(lines, clusters, glyphs,<br/>layout_bounds, clip_rect)"]
   AnimEval["evaluate_animators /<br/>evaluate_cluster_animators /<br/>animate_layout"]
   UI["Viewer / InlineTextEdit<br/>(hit_test_caret, caret_segment_for,<br/>selection_rects, move_caret, InputMethodArea)"]
-  Raster["nade_typography::rasterizer<br/>render_text_layer_cached<br/>(GlyphMaskCache + 高速パス/Disjoint 5パス合成)"]
+  Raster["nade_typography::rasterizer<br/>render_text_layer_cached<br/>(GlyphMaskCache + 高速パス/3領域 5パス合成)"]
   Adapter["nade_renderer::text::draw_text<br/>(blend_onto → Compositor)"]
 
   Doc --> Eval --> EvText
@@ -151,7 +151,7 @@ VerticalRl (縦書き: 上→下, 行送り 右→左)
 #### シェーピングパイプライン (`shaper::shape_line`)
 
 1. **ラン分割 (Itemization)**:
-   ハード改行で分割された各段落をまず **`ParagraphBidi::new`** で段落単位に UAX #9 解決（`levels`, `classes`, `base_level`）し、折り返し後の各行に対して `ParagraphBidi::line_levels` で行単位の UAX #9 ルール L1（行末・段落区切りおよびその前の空白・分離制御文字を `base_level` へ戻す）を適用してから視覚順並び替えとラン分割を行う。これにより、ソフトラップをまたぐ埋め込み・上書き・分離（RLO/PDF, RLI/PDI）や中立文字の方向コンテキストが折り返し行にも引き継がれる。書記素クラスタ走査時は以下の属性境界で `ShapedRun` に分割する。
+   ハード改行で分割された各段落をまず **`ParagraphBidi::new`** で段落単位に UAX #9 解決（`levels`, `classes`, `base_level`。`U+001C..=U+001E` や `U+0085` 等で `info.paragraphs.len() > 1` となった場合は `BidiInfo::new(text, Some(base_level))` を再実行して段落全体で一貫した `base_level` を維持）し、折り返し後の各行に対して `ParagraphBidi::line_levels` で行単位の UAX #9 ルール L1（行末・段落区切りおよびその前の空白・分離制御文字を `base_level` へ戻す）を適用してから視覚順並び替えとラン分割を行う。これにより、ソフトラップをまたぐ埋め込み・上書き・分離（RLO/PDF, RLI/PDI）や中立文字の方向コンテキストが折り返し行にも引き継がれる。書記素クラスタ走査時は以下の属性境界で `ShapedRun` に分割する。
    - `StyleTable` 上のスタイルセグメント（`style` インデックス）
    - 解決済み `ResolvedFontData`（フォントフォールバックの切り替わり）
    - `unicode-bidi` による BiDi 埋め込みレベル（`level`、縦書き時は常に `0`）
@@ -180,8 +180,8 @@ VerticalRl (縦書き: 上→下, 行送り 右→左)
 
 #### `FontCatalog`（安全な `memmap2` ゼロコピー & ビットマップ専用絵文字除外）
 
-- **メモリマップ (`FontBytes::from_file`)**: 実行中のファイル切詰め/上書きによる未定義動作を防ぐため、`memmap2::Mmap` による読み取り専用マップは **OS 管理の読み取り専用システムフォントディレクトリ**（`is_system_readonly_font_path`: macOS `/System/Library/Fonts`・`/System/Library/AssetsV2`、Linux `/usr/share/fonts`・`/usr/local/share/fonts`、Windows `%SystemRoot%\Fonts`）かつ **ファイルサイズ `>= MIN_MAPPED_FONT_BYTES`（`16 MiB`）** のみに限定される。カスタムフォント（`custom_path`）・ユーザー書き込み可能ディレクトリのフォント・16 MiB 未満のファイルはすべて `std::fs::read` でヒープへ読み込まれる。バンドル 3 フォント（`Rubik/Rubik_regular.ttf`, `Inter/Inter_regular.otf`, `JetBrainsMono/JetBrainsMono-Regular.ttf`）は `include_bytes!` による静的バイナリ共有ビュー（`EMBEDDED_FONTS`）として常に利用可能。
-- **描画可能輪郭検査 (`ResolvedFontData::can_draw` / `FontCatalog::primary_can_draw`)**: `font_has_bitmap_or_color_tables` で `sbix` / `CBDT` / `EBDT` / `COLR` / `SVG ` テーブルの有無を判定する。これらのテーブルを持たない純粋なモノクロベクタフォントでは、マップ済みグリフすべて（`U+2800` Braille Pattern Blank 等の意図的な空グリフを含む）を描画可能として受け入れる。一方、ビットマップ/カラーテーブルを持つフォントでは `is_inkless(ch)` または `glyph_has_outline`（`skrifa::outline_glyphs` 上で `line_to` / `quad_to` / `curve_to` を持つこと）を要求し、輪郭を持たないビットマップ専用カラー絵文字（Apple Color Emoji、Noto Color Emoji 等）をスキップして `TextLayout::has_missing_font` を立てる。判定結果は `FontBytes::address()`（共有バイト列のアドレス）ベースの `drawable_cache` (`(address, face_index, ch)`) および `color_table_cache` (`(address, face_index)`) でキャッシュする。
+- **メモリマップ (`FontBytes::from_file`)**: ファイルを 1 回だけオープンし、`canonicalize`（失敗時は元パスにフォールバック）でパスを判定する。実行中のファイル切詰め/上書きによる未定義動作を防ぐため、長寿命の `memmap2::Mmap` 読み取り専用マップは **OS 管理の読み取り専用システムフォントディレクトリ**（`is_system_readonly_font_path`: macOS `/System/Library/Fonts`・`/System/Library/AssetsV2`、Linux `/usr/share/fonts`・`/usr/local/share/fonts`、Windows `%SystemRoot%\Fonts`）かつ **ファイルサイズ `>= MIN_MAPPED_FONT_BYTES`（`16 MiB`）** のみに限定される（`fontdb::Database::with_face_data` はフォールバック charmap 検査時に一時的なマップのみを使用）。カスタムフォント（`custom_path`）・ユーザー書き込み可能ディレクトリのフォント・16 MiB 未満のファイルおよびマップ失敗時はすべて `read_whole_file`（初期予約上限 `MAX_RESERVE = 256 MiB`）でヒープへ読み込まれる。バンドル 3 フォント（`Rubik/Rubik_regular.ttf`, `Inter/Inter_regular.otf`, `JetBrainsMono/JetBrainsMono-Regular.ttf`）は `include_bytes!` による静的バイナリ共有ビュー（`EMBEDDED_FONTS`）として常に利用可能。
+- **描画可能輪郭検査 (`ResolvedFontData::can_draw` / `FontCatalog::primary_can_draw`)**: `font_has_bitmap_or_color_tables` で `sbix` / `CBDT` / `EBDT` / `COLR` / `SVG ` テーブルの有無を判定する。これらのテーブルを持たない純粋なモノクロベクタフォントでは、マップ済みグリフすべて（`U+2800` Braille Pattern Blank 等の意図的な空グリフを含む）を描画可能として受け入れる。一方、ビットマップ/カラーテーブルを持つフォントでは `is_inkless(ch)` または `glyph_has_outline`（`skrifa::outline_glyphs` 上で `line_to` / `quad_to` / `curve_to` を持つこと）を要求し、輪郭を持たないビットマップ専用カラー絵文字（Apple Color Emoji、Noto Color Emoji 等）をスキップして `TextLayout::has_missing_font` を立てる。判定結果は `FontBytes::address()`（共有バイト列のアドレス）ベースの `drawable_cache` (`(address, face_index, ch)`) および `color_table_cache` (`(address, face_index)`) でキャッシュするため、`primary_can_draw` の `primary` は `FontCatalog` が生涯保持する `FontBytes` 由来のフェイスであることが前提となる。
 
 ### 2.3 `TextOrientation` と縦中横（Tate-Chu-Yoko）
 
@@ -262,8 +262,8 @@ pub struct ParagraphStyle {
 ```
 
 - **ハード改行 (`line_ranges`)**: `\n`, `\r\n`, 単独の `\r`, `\u{2028}` (Line Separator), `\u{2029}` (Paragraph Separator) で段落を分割する。
-- **段落単位 BiDi 解決 (`ParagraphBidi` / `LaidOutLine::is_rtl`)**: 横書き時、各段落を `ParagraphBidi` で 1 回解決して最初の強方向文字（UAX #9 P2/P3）で段落方向を決定し、折り返し後の各行へ UAX #9 ルール L1（`ParagraphBidi::line_levels`）を適用した上で視覚順へ並び替える（縦書き時は常に `false`）。`TextAlign::Start` / `End` はこの段落方向に従う。
-- **混在方向行のトラッキングと手動カーニング (`layout::place_line`)**: 均一トラッキングは視覚順で隣接するクラスタ間（行の視覚的末尾を除く各クラスタの `+inline` 側 `space_after`）に 1 回ずつ挿入されるため、LTR/RTL 境界でも隙間が重複・欠落しない。一方、手動 `KerningOverride` は論理順のペアを開く（LTR クラスタは `space_after`、RTL クラスタは左側 `space_before` に加算し、論理末尾クラスタ後には置かない）。
+- **段落単位 BiDi 解決 (`ParagraphBidi` / `LaidOutLine::is_rtl`)**: 横書き時、各段落を `ParagraphBidi::new` で 1 回解決して最初の強方向文字（UAX #9 P2/P3）で段落方向を決定（`U+001C..=U+001E` や `U+0085` により `info.paragraphs.len() > 1` となった場合は `Some(base_level)` で再実行して全セグメントの基準レベルを統一）し、折り返し後の各行へ UAX #9 ルール L1（`ParagraphBidi::line_levels`）を適用した上で視覚順へ並び替える（縦書き時は常に `false`）。`TextAlign::Start` / `End` はこの段落方向に従う。
+- **混在方向行のトラッキング・手動カーニングと RTL エリア折り返し幅 (`layout::place_line`, `wrap_paragraph`)**: 均一トラッキングは視覚順で隣接するクラスタ間（行の視覚的末尾を除く各クラスタの `+inline` 側 `space_after`）に 1 回ずつ挿入されるため、LTR/RTL 境界でも隙間が重複・欠落しない。一方、手動 `KerningOverride` は論理順のペアを開く（LTR クラスタは `space_after`、RTL クラスタは左側 `space_before` に加算し、論理末尾クラスタ後には置かない）。`PendingCluster` は視覚順に依存しない `tracking_gap` と `manual_kerning` を保持しており、`wrap_paragraph` は各クラスタの純粋な送り幅 `inline_advance - space_before - space_after` に論理隣接ペア間のギャップ（行の論理末尾後は除く）を加算して適合幅を計測する。これにより LTR/RTL を問わず折り返し幅が一致し、RTL 段落での 1 行目オーバーフローや早すぎる折り返しを防ぐ。
 - **`OverflowMode::ShrinkToFit`**: 最小スケール定数 **`MIN_SHRINK_SCALE = 0.1`**、12 段階の二分探索（`SHRINK_ITERATIONS = 12`）により、単語途中改行なし・ブロック高さ以内に収まる最大スケールを探索する（フォントサイズ・ベースラインシフト・疑似太字・装飾線太さ・固定行送り・段落間隔を縮小し、`TextLayout::shrink_scale` に記録。ラスタライザ側の `StrokePass` でもオフセットおよびアニメーター適用後のストローク幅 `effective_width` へ `shrink_scale` を乗算する）。
 - **UAX #14 禁則処理 (`wrap_paragraph`)**:
   - `LineBreakMode::Normal` では `unicode-linebreak` の改行機会から、行頭禁則文字（`KINSOKU_START`）と行末禁則文字（`KINSOKU_END`）の境界を除外して **追い出し（Push-out）** を行う。
@@ -496,42 +496,42 @@ pub enum InstanceContent {
 
 ## 4. アピアランス・合成パイプライン
 
-### 4.1 オフスクリーン多パス合成と 2 領域合成の原理
+### 4.1 オフスクリーン多パス合成と 3 領域合成の原理
 
-1 文字ずつキャンバスへ直接塗る方式では、負のトラッキングや合字で隣接文字のストロークが前の文字の塗りを侵食し、半透明文字・半透明ストロークでは重複部が濃く変色する。これを根本解決するため、`nade_typography::rasterizer::render_text_layer`（および `render_text_layer_cached`）は、レイヤーが触れ得る最小キャンバス領域（クリップ適用後）の **Premultiplied RGBA (`Vec<[f32; 4]>`) オフスクリーンバッファ `TextLayer`** 上で以下の 5 パス合成を実行する。なお、グリフおよびストロークの全作業バッファは背景ボックス余白を含まない **最小インク部分矩形 `glyph_rect`（`GlyphTarget`）** に限定され、**ストローク無し（`!with_strokes`）時は `backdrop` / `outside` / `inside` バッファを確保せず `layer.pixels` へ直接塗りを合成する高速パス** を通る。
+1 文字ずつキャンバスへ直接塗る方式では、負のトラッキングや合字で隣接文字のストロークが前の文字の塗りを侵食し、半透明文字・半透明ストロークでは重複部が濃く変色する。これを根本解決するため、`nade_typography::rasterizer::render_text_layer`（および `render_text_layer_cached`）は、レイヤーが触れ得る最小キャンバス領域（クリップ適用後）の **Premultiplied RGBA (`Vec<[f32; 4]>`) オフスクリーンバッファ `TextLayer`** 上で以下の 5 パス合成を実行する。なお、グリフおよびストロークの全作業バッファは背景ボックス余白を含まない **最小インク部分矩形 `glyph_rect`（`GlyphTarget`、`GlyphTarget::for_each` で除算/剰余なしの行優先走査）** に限定され、`backdrop` 退避バッファは一切確保しない。**ストローク無し（`self.strokes.is_empty()`）時は `outside` / `inside` バッファも確保せず `layer.pixels` へ直接塗りを合成する高速パス** を通る。
 
 ```mermaid
 flowchart TD
   Start["LayerBounds 計算 + Premultiplied RGBA<br/>TextLayer バッファ確保 ([0, 0, 0, 0])"]
   Pass1["Pass 1: 座布団 (TextBackground)<br/>Block / PerLine 矩形を n=4 超楕円角丸 +<br/>内側枠線で max 統合合成 (clip_rect 非適用)"]
-  Fast{"with_strokes?"}
-  FastFill["高速パス: 塗りを layer.pixels へ直接合成<br/>(backdrop/outside/inside 確保なし)"]
+  Fast{"self.strokes.is_empty()?"}
+  FastFill["高速パス: 塗りを layer.pixels へ直接合成<br/>(outside/inside 確保なし)"]
   Branches{"appearance.paint_order<br/>(glyph_rect 領域のみ)"}
-  Split["ピクセルを 2 領域へ分離して評価<br/>outside (layer.pixels をインプレース流用 + 全ストローク)<br/>inside (backdrop + Center ストローク + 塗り)<br/>※クリップ時のみ backdrop 保持"]
-  Mix["disjoint 混合: outside * (1 - p) + inside * p<br/>(p = max_g(o_g * m_g))<br/>Area Clip 時は clip マスクで AA クリップ"]
+  Split["3 領域へ分離して透明 [0; 4] 上へ評価<br/>outside (O): 全ストローク (q 領域)<br/>inside (I): Center ストローク + 塗り (p 領域)<br/>※layer.pixels は背景 D として未変更保持 (backdrop 確保なし)"]
+  Mix["3 領域混合: p*I + q*O + (1 - p*I_a - q*O_a).max(0)*D<br/>(p = max_g(o_g*m_g), q = 1-p または shared_q)<br/>Area Clip 時は D + (mixed - D) * clip"]
   Pass5["Pass 5: 装飾線 (Underline / Strikethrough)<br/>連続クラスタを統合した矩形を合成<br/>(Area Clip 適用)"]
   Comp["nade_renderer::text::draw_text<br/>TextLayer を layer.opacity & BlendMode で<br/>メインキャンバスへ 1 回だけ合成"]
 
   Start --> Pass1 --> Fast
-  Fast -->|false| FastFill --> Pass5
-  Fast -->|true| Branches
+  Fast -->|true| FastFill --> Pass5
+  Fast -->|false| Branches
   Branches -->|FillOverStroke / StrokeOverFill| Split --> Mix --> Pass5 --> Comp
 ```
 
-#### 半透明境界のハロ（edge halo）とフェード時抜落ちを防ぐ Disjoint 合成
+#### 半透明境界のハロ（edge halo）とフェード時抜落ち・滲みを防ぐ 3 領域合成 `(p, q, 1 - p - q)`
 
 従来の「ストロークから塗りを差し引く `S * (1 - F)` の上から塗りを `SourceOver` する」単純法では、完全不透明の塗りと完全不透明の `Outside` ストロークの境界（半カバーピクセル `p = 0.5`）においてアルファが `1 - p(1 - p) = 0.75` に落ち込み、25% の暗い/薄い縁ハロが発生していた。
-実装（`crates/typography/src/rasterizer/layer.rs`）ではこれを完全に解消するため、各ピクセルを **グリフ内部領域（割合 `p = max_g(o_g * m_g)`：全グリフのフェード済み塗りカバレッジの max 統合、`fill_p`）** と **グリフ外部領域（割合 `1 - p`）** の排反な 2 部分として並列評価し、最後に線形混合している。
+実装（`crates/typography/src/rasterizer/layer.rs`）ではこれを完全に解消し、さらに背景 `backdrop` バッファのコピーも不要にするため、各ピクセルを不透明度で重み付けした **3 つの排反部分 `(p, q, 1 - p - q)`**――**グリフ部 `p = part[i] = max_g(o_g * m_g)`**、**ストローク部 `q <= 1 - p`**、**背景部 `1 - p - q`**――として扱い、`outside` (`O`) と `inside` (`I`) の双方を透明 `[0.0; 4]` 上に合成して、最後に未変更の `layer.pixels`（背景 `D`）と混合している（文字ごとの `GlyphFillMask` / `fill_masks` および `StrokeLayer` 列挙型は廃止され、`StrokeBuffers` が `faded: bool` で単一管理する）。
 
-1. 全グリフのフェード済み塗りカバレッジを `p = max_g(o_g * m_g)`（静的パスは `fill_coverage`、フェードを含む場合は各グリフの未フェードマスク `GlyphFillMask` と `fill_p` を保持）へ max 統合する。
-2. `outside` 領域は Pass 1 完了時点の **`layer.pixels` をインプレースでそのまま使用** して追加確保を省き、`inside` を同内容で初期化する（`backdrop` 退避バッファは `clip` 指定時のみ保持する）。
+1. 全グリフのフェード済み塗りカバレッジを `p = part[i] = max_g(o_g * m_g)` へ max 統合する。
+2. `outside` (`O`) と `inside` (`I`) はともに透明 `[0.0; 4]` で確保し、Pass 1 完了時点の `layer.pixels` は背景 `D` として最後の合成まで手を加えず保持する（`backdrop` 退避バッファは不要）。
 3. **`Pass::Strokes`** と **`Pass::Fill`** を `appearance.paint_order` に従い `glyph_rect` 上で実行：
    - `PaintOrder::FillOverStroke`（デフォルト）：ストローク群 → 塗り
    - `PaintOrder::StrokeOverFill`：塗り → ストローク群
-   - **フェード文字を含まない場合 (`StrokeLayer::Static`)**：各 `TextStroke` を `outside` へ全カバレッジで、`StrokePosition::Center` は `inside` へも `p > 0` でブレンドする。
-   - **フェード文字を含む場合 (`StrokeLayer::Faded`, `tracks_masks = fades && with_strokes`)**：各グリフ `g`（不透明度 `o_g`）が自身のストロークカバレッジ `s`（ドロップシルエット含む）を **自身の未フェード塗りマスク `m_g` で分割** し、`o_g * s * (1 - m_g)` を `outside_cov` へ、`Center` ストローク時は `o_g * s * m_g` を `inside_cov` へ max 統合してから、それぞれ `/(1 - p)`（`outside`）と `/p`（`inside`）の条件付きカバレッジでブレンドする。これにより、フェード中もグループ不透明度が厳密に保たれて `Center` ストロークが自身の半透明塗りの下へ透けず、かつほぼ透明な隣接グリフが他グリフの `Outside` ストロークやドロップシルエットに穴を開けることがない。
-   - `Pass::Fill` は `inside` へ条件付きカバレッジ `1.0` でブレンドする（不透明度 `o_g` は既に `p` に含まれるため）。
-4. 最後に **`mixed = outside * (1.0 - p) + inside * p`** で合成する（`OverflowMode::Clip` 時は `clip` マスクで `backdrop + (mixed - backdrop) * clip` としてアンチエイリアスクリップ）。これにより、不透明な塗りと不透明な `Outside` ストロークの境界でもアルファは常に `1.0` となりハロが出ず、半透明塗りや `StrokeOverFill`、アニメーターのフェード時にも破綻しない。
+   - **フェード文字を含まない場合 (`!fades`)**：`q = (1.0 - p).max(0.0)` とし、各 `TextStroke` を `O` へカバレッジ `s` で、`StrokePosition::Center` は `I` へも `p > 0` でブレンドする。
+   - **フェード文字を含む場合 (`fades`)**：各グリフ `g`（不透明度 `o_g`）が自身の未フェードストロークカバレッジ `s_g`（ドロップシルエット含む）をピクセルの `p` で分割し、`outside_g = s_g * (o_g - p).max(0.0)` を `outside_cov` へ、`Center` ストローク時は `inside_g = s_g * o_g.min(p)` を `inside_cov` へ max 統合する。単一ストローク時は `q = (1.0 - p).max(0.0)`、複数ストローク時（`strokes.len() > 1`）は全ストローク層を事前計算して画素ごとに `shared_q` へ `q = max_{k,g: s_{k,g} > 0}((o_g - p).max(0.0)).min(1.0 - p)` を算出し、それぞれ `StrokeBuffers::amounts` で `/ q`（`O`）と `/ p`（`I`、`PART_EPSILON = 1e-6` ガード付き）の条件付きカバレッジでブレンドする。これにより、均一フェード時の隣接ストローク滲み出しと非対称フェード時の隣接穴抜きの双方を防ぎつつ、多重ストローク時も外側ストロークが内側フェードストローク越しに透けない。
+   - `Pass::Fill` は `I` へ条件付きカバレッジ `1.0` でブレンドする（不透明度 `o_g` は既に `p` に含まれるため）。
+4. 最後に **`mixed = p * I + q * O + (1.0 - p * I_a - q * O_a).max(0.0) * D`** で合成する（`OverflowMode::Clip` 時は `clip` マスクで `D + (mixed - D) * clip` としてアンチエイリアスクリップ）。これにより、不透明な塗りと不透明な `Outside` ストロークの境界でもアルファは常に `1.0` となりハロが出ず、半透明塗りや `StrokeOverFill`、アニメーターのフェード・多重袋文字時にも破綻しない。
 
 ### 4.2 多重ストローク (`TextStroke`) と均一幅ラスタライズ
 
@@ -573,7 +573,7 @@ pub struct TextStroke {
 ```
 
 - **積層順**: `TextAppearance::strokes` は先頭が最前面（内側）、末尾が最背面（外側）。描画ループは `.rev()` で末尾（外側・背面）から先頭（内側・前面）へ順に合成する。
-- **`Outside` ストロークと `ShrinkToFit` / ゼロ幅スキップ**: `StrokePass::effective_width` はアニメーター適用後の幅へ `layout.shrink_scale` を乗算し、`offset` も `shrink_scale` で縮小する。`Outside` ストロークは `2.0 * effective_width` の太さで輪郭中心に展開したカバレッジを渡し、上記の Disjoint 合成により内側半分を抜き去る。`effective_width <= 0.0`（`!StrokePass::draws`）となったグリフは `glyph_ink` バウンディング拡張およびドロップシルエット描画の双方をスキップする。
+- **`Outside` ストロークと `ShrinkToFit` / ゼロ幅スキップ**: `StrokePass::effective_width` はアニメーター適用後の幅へ `layout.shrink_scale` を乗算し、`offset` も `shrink_scale` で縮小する。`Outside` ストロークは `2.0 * effective_width` の太さで輪郭中心に展開したカバレッジを渡し、上記の 3 領域合成により内側半分を抜き去る。`effective_width <= 0.0`（`!StrokePass::draws`）となったグリフは `glyph_ink` バウンディング拡張およびドロップシルエット描画の双方をスキップする。
 - **ドロップストローク（非ゼロ `offset`）**: `StrokePosition::Outside` かつ `offset != [0.0, 0.0]` の場合、単なる輪郭移動ではなく **「移動先におけるグリフ塗り (`GlyphShape::Fill`) と 2 倍幅ストローク (`GlyphShape::Stroke`) の和集合シルエット（ハードシャドウ）」** を `outside` へ描画し、元の位置の文字背後に隠す。`StrokePosition::Center` の場合はストローク輪郭のみが `offset` 移動する。
 - **異方性スケール・傾斜下での均一ストローク幅 (`PreparedGlyph::placed`)**:
   グリフ固有の線形変換（`LaidOutGlyph::linear_transform`：横転回転、`horizontal_scale`/`vertical_scale`・縦中横水平圧縮、`faux_italic` シアー）を **ストローク・疑似太字の展開前にアウトライン座標へ直接焼き込む**。そのうえで、残余の変換（レイヤー行列 × アニメーター行列 × `own.inverse()`）の最大スケール `bake` を `render_size = font_size * bake` に焼き込み、残差 `residual` のみを `zeno` へ渡す。これにより、長体・平体・縦中横圧縮・疑似斜体がかかった文字でも全方向に均一な幅の袋文字が得られ、かつレイヤー拡大やアニメーター拡大に追従したシャープなアウトライン（screen-door 隙間なし）で描画される。
@@ -645,7 +645,7 @@ pub enum FillStyle {
 - **レイヤー単位チャンネル (`TextPropertyChannel`)**:
   `FontSize`, `Tracking`, `LineHeight`, `FillColor(0..4)`, `StrokeWidth(stroke_id)`, `StrokeColor(stroke_id, 0..4)`, `Variation(FontTag)`。
 - **`SourceTextTrack`（コンポジション時刻・秒）**:
-  `SourceTextKey { time: f32, text: String, spans: Vec<StyleSpan> }` を時刻昇順に保持する（常に離散 Hold 扱い）。`Deserialize` 時は `SourceTextTrack::sanitized` により非有限時刻キーを除去し、`f32::total_cmp` でソートして `KEY_TIME_EPSILON` 以内をマージする（`add_key` / `shift_times` / `move_key` も非有限入力を無視・拒否）。
+  `SourceTextKey { time: f32, text: String, spans: Vec<StyleSpan> }` を時刻昇順に保持する（常に離散 Hold 扱い）。`Deserialize` 時は `SourceTextTrack::sanitized` により非有限時刻キーを除去し、`f32::total_cmp` でソートして `KEY_TIME_EPSILON` 以内をマージする（`add_key` / `shift_times` / `move_key` も非有限入力を無視・拒否し、`move_key` は `AnimationCurve::set_key` と対称な `min_time <= max_time` の反転境界ガードで密集キー間のクランプ安全性を保つ）。
   `evaluate_at(time, fallback_text, fallback_spans)` は `key.time <= time + KEY_TIME_EPSILON`（`KEY_TIME_EPSILON = 0.0001`）を満たす最後のキーを返し、**最初のキーより前の時刻（またはキーが空のとき）はフォールバック（`document.text` と `document.spans`）を返す**。キー時刻の基準は他の `AnimationCurve` や `TextAnimator` と同じ **コンポジション時刻（秒）** である。
 
 ### 5.2 `TextAnimator`（文字・単語・行アニメーション）
@@ -760,10 +760,10 @@ pub struct TextAnimator {
 
 1. **BiDi アフィニティ付きヒットテスト & オーバーレイ幾何 (`nade_typography::interactive`)**:
    - **`Caret { offset, affinity: CaretAffinity }`**: `CaretAffinity`（`Downstream` / `Upstream`）により、混在方向行内の方向境界で 1 つのバイトオフセットが持つ 2 つの視覚位置（直前アイテムの終端側か直後アイテムの開始側か）を区別する（ソフトラップ行末は常に次行先頭の下流アフィニティ）。
-   - `TextLayout::hit_test_caret(local: [f32; 2]) -> Caret` / `TextLayout::caret_segment_for(caret: Caret) -> ([f32; 2], [f32; 2])` / `TextLayout::move_caret(text, caret: Caret, CursorMove) -> Caret`: レイヤーローカル座標から最近接行と最近接書記素クラスタ境界（`TCY_EDGE_BAND = 0.25` の縦中横内部含む）を判定し、`CaretAffinity` を保持して視覚順の `←`/`→` で混在方向行内の全エッジを漏れなく走査する（後方互換のオフセット専用 API `hit_test` / `caret_segment` / `move_cursor` も `Downstream` 基準で維持）。
+   - `TextLayout::hit_test_caret(local: [f32; 2]) -> Caret` / `TextLayout::caret_segment_for(caret: Caret) -> ([f32; 2], [f32; 2])` / `TextLayout::move_caret(text, caret: Caret, CursorMove) -> Caret`: レイヤーローカル座標から最近接行と最近接書記素クラスタ境界（`TCY_EDGE_BAND = 0.25` の縦中横内部含む）を判定し、`CaretAffinity` を保持して視覚順の `←`/`→` で混在方向行内の全エッジを漏れなく走査する（方向境界では 2 つの視覚エッジが同一の論理オフセットを共有し `CaretAffinity` で区別されるため、BiDi 境界を跨ぐ視覚ステップでは論理オフセットが 1 書記素ずつではなく論理ランを跨いで遷移し得る。後方互換のオフセット専用 API `hit_test` / `caret_segment` / `move_cursor` も `Downstream` 基準で維持）。
    - `TextLayout::selection_rects(range: Range<usize>) -> Vec<Rect>`: 選択範囲の行ごとのハイライト矩形（空行は行厚の `EMPTY_LINE_SELECTION_RATIO = 0.35` 幅の帯）。
 2. **編集セッション・パネルフォーカス連動 IME ゲーティング (`InlineTextEdit`, `PanelSystem`, `NumberField`)**:
-   - `crates/nade/src/inline_text.rs` の `InlineTextEdit` が `{ composition, instance, cursor, affinity, anchor, preedit, preedit_selection, ime_suspended }` を管理し、`hit_test_caret`・`move_caret`・`caret_segment_for` を統合して `preview_document` で IME 未確定文字列をリアルタイム合成する（文字入力やプリエディット時は `affinity` を `Downstream` に戻す）。
+   - `crates/nade/src/inline_text.rs` の `InlineTextEdit` が `{ composition, instance, cursor, affinity, anchor, preedit, preedit_selection, ime_suspended }` を管理し、`hit_test_caret`・`move_caret`・`caret_segment_for` を統合して `preview_document` で IME 未確定文字列をリアルタイム合成する（文字入力やプリエディット時は `affinity` を `Downstream` に戻す）。また `NadeApp::handle_key_press` は非 `KeyOutcome::Shortcut` キー時のみ `ime_suspended` を解除し（ショートカット抑止を維持）、`(edit.caret(), edit.anchor)` を比較してアフィニティのみの移動（1 文字 RTL 境界等）もキャレット移動として検出する。
    - **パネルフォーカス IME ゲーティング**: `PanelSystem::focus_content(PanelContent::MainPreview)`（表示中のエリア優先、背景タブはアクティブ化してフォーカス）および `NadeApp::viewer_focused()` により、ビューアがフォーカスを持ちかつ別入力欄で抑止されていない間（`InlineTextEdit::accepts_ime(viewer_focused)` = `viewer_focused && !ime_suspended`）のみ `InlineTextOverlay::requests_ime` を有効化し、`InlineTextEdit::route_input_method` が IME イベントを受理する（非フォーカス時や `ime_suspended` 中は IME イベントで `ime_suspended` を解除せず、キャンバスへの誤確定・選択削除を防止）。
    - `crates/viewer_panel/src/widgets/viewer_overlay/text_edit.rs` の `InlineTextOverlay` を `ViewerOverlay::draw_text_edit` が描画し、`InputMethodArea` が `requests_ime` 時のみ `shell.request_input_method` を呼び出して OS の IME 候補ウィンドウをキャレットへ追従させる。
    - `crates/inspector_panel/src/draggable_number.rs` の `NumberField` は編集中に `Event::InputMethod` を捕捉し、`Commit` 時に全角数字・記号（`０..９`, `．`, `－`, `＋`）を ASCII へ畳み込み（`type_numeric` / `numeric_char`）、未捕捉の IME イベントがキャンバスのテキストへ漏れるのを防ぐ。
@@ -791,8 +791,8 @@ pub struct TextAnimator {
 ```
 
 1. **L1 `FontCatalog` (`nade_typography::font_catalog`)**:
-   - システムフォント・`assets/fonts` バンドルフォント・組み込みバイナリ（`EMBEDDED_FONTS`）を `fontdb::Database` とファミリ/パス索引で管理し、`FontBytes`（OS 管理読み取り専用システムフォント領域かつ `>= MIN_MAPPED_FONT_BYTES` (16 MiB) のみ `memmap2::Mmap`、その他は `std::fs::read` によるヒープコピー）を共有する。
-   - `char_cache`・`drawable_cache`・`color_table_cache`（後者 2 つは `FontBytes::address()` と `face_index` でキー付け）・`scan_cache` で文字単位のフォールバック解決と描画可能輪郭検査（純粋ベクタフォントは空輪郭を含む全マップ済みグリフ可、ビットマップ/カラーテーブル保有フォントは `is_inkless` または非空輪郭必須）をキャッシュする。
+   - システムフォント・`assets/fonts` バンドルフォント・組み込みバイナリ（`EMBEDDED_FONTS`）を `fontdb::Database` とファミリ/パス索引で管理し、`FontBytes`（1 回オープン後に `canonicalize` フォールバックで判定し、OS 管理読み取り専用システムフォント領域かつ `>= MIN_MAPPED_FONT_BYTES` (16 MiB) のみ長寿命 `memmap2::Mmap`、その他は `read_whole_file` による最大 256 MiB 初期予約でのヒープコピー。`fontdb::Database::with_face_data` は一時マップのみ使用）を共有する。
+   - `char_cache`・`drawable_cache`・`color_table_cache`（後者 2 つはカタログ生涯保持の `FontBytes::address()` と `face_index` でキー付け）・`scan_cache` で文字単位のフォールバック解決と描画可能輪郭検査（純粋ベクタフォントは空輪郭を含む全マップ済みグリフ可、ビットマップ/カラーテーブル保有フォントは `is_inkless` または非空輪郭必須）をキャッシュする。
 2. **L2 `TextLayoutCache` (`nade_typography::cache`)**:
    - **キャッシュキー (`LayoutCacheKey`)**: `catalog.id()` と `EvaluatedText` のレイアウト影響フィールド（`text`, `default_style`, `spans`, `kerning_overrides`, `paragraph`）の正規化バイト列（浮動小数は `-0.0` → `+0.0` および NaN を単一ビット列へ正規化する `canonical_bits` で厳密比較）。
    - `time`, `appearance`（グラデーション/ストローク/座布団）, `animators` をキーに含めないため、レイヤー移動・回転・不透明度変更・ストローク色アニメーション・テキストアニメーター再生中も **L2 キャッシュがヒットし再シェーピングしない**。
@@ -831,8 +831,8 @@ pub struct TextAnimator {
 | マイルストーン | 状態 | スコープと実装成果物 |
 | --- | --- | --- |
 | **M1: クレート基盤 & 横書きシェーピング統合** | **実装済み** | `nade_typography` 新設、`FontCatalog`（安全限定 `memmap2` + 純粋ベクタ `can_draw` + 組み込みフォント）、`TextDocument` モデル、横書き `ParagraphBidi` + `harfrust` + `skrifa` + `zeno` パイプライン、`swash` 撤去、`InstanceContent::Text(Box<TextDocument>)` 移行、v2→v3 `TextWire` 厳格ロード、`MAX_PROJECT_NODES` 検証 |
-| **M2: 日本語縦書き組版コア** | **実装済み** | 論理軸 `(inline, block)` 統一レイアウト、`WritingMode::VerticalRl`、`vert`/`vrt2`/`vpal`/`vkrn`、`VORG`/`vmtx`/`vhea` + フォールバック原点 (`VerticalOriginFuncs`)、`TextOrientation` (`Mixed`/`Upright`/`Sideways`)、縦中横（スパン + `auto_tate_chu_yoko_digits` + 圧縮下限 `0.4`）、混在方向トラッキング分離、UAX #14 禁則処理（追い出し・ぶら下げ、`Clip` 時ぶら下げ抑止）、`ShrinkToFit` (`MIN_SHRINK_SCALE = 0.1`, ストローク追従縮小) |
-| **M3: アピアランス・合成パイプライン** | **実装済み** | オフスクリーン 5 パス Premultiplied RGBA 合成＋ストローク無し高速パス、`glyph_rect` 作業領域最小化、フェード対応 Disjoint 合成 (`p = max_g(o_g * m_g)` + per-glyph ストローク分割)、多重 `TextStroke`（`Outside`/`Center`, `Round`/`Miter`/`Bevel`, `PaintOrder`, ドロップストロークシルエット、ゼロ幅スキップ）、線形変換前焼き込みによる均一ストローク幅、`TextBackground`（`Block`/`PerLine`, `n = 4` 超楕円角丸, 枠線, 画面空間 AA）、Premultiplied LUT 線形/放射グラデーション、`TextDecoration` |
+| **M2: 日本語縦書き組版コア** | **実装済み** | 論理軸 `(inline, block)` 統一レイアウト、`WritingMode::VerticalRl`、`vert`/`vrt2`/`vpal`/`vkrn`、`VORG`/`vmtx`/`vhea` + フォールバック原点 (`VerticalOriginFuncs`)、`TextOrientation` (`Mixed`/`Upright`/`Sideways`)、縦中横（スパン + `auto_tate_chu_yoko_digits` + 圧縮下限 `0.4`）、混在方向トラッキング分離 & RTL 折り返し幅一貫計測 (`tracking_gap` / `manual_kerning`)、UAX #14 禁則処理（追い出し・ぶら下げ、`Clip` 時ぶら下げ抑止）、`ShrinkToFit` (`MIN_SHRINK_SCALE = 0.1`, ストローク追従縮小) |
+| **M3: アピアランス・合成パイプライン** | **実装済み** | オフスクリーン 5 パス Premultiplied RGBA 合成＋ストローク無し高速パス、`backdrop` 確保なしの `glyph_rect` 作業領域（行優先 `GlyphTarget::for_each`）、3 領域不透明度重み付け合成 `(p, q, 1 - p - q)` & 多重フェードストローク用 `shared_q`、多重 `TextStroke`（`Outside`/`Center`, `Round`/`Miter`/`Bevel`, `PaintOrder`, ドロップストロークシルエット、ゼロ幅スキップ）、線形変換前焼き込みによる均一ストローク幅、`TextBackground`（`Block`/`PerLine`, `n = 4` 超楕円角丸, 枠線, 画面空間 AA）、Premultiplied LUT 線形/放射グラデーション、`TextDecoration` |
 | **M4: モーショングラフィックス & キーフレーム** | **実装済み**（一部 UI は将来拡張） | `AnimationCurve` / `SourceTextTrack` 正規化デシリアライズ＆非有限ガード、`TextAnimation` チャンネル評価、`TextAnimator`（`RangeSelector`, `AnchorGrouping`, `grouping_alignment`, `TargetBlend`, 4 組み込みアニメータープリセット）、`next_free_id`、キー長計上付き `TextLayoutCache` / `GlyphMaskCache` / アウトラインキャッシュ、`InstanceKey::Text(TextKeyRef)` によるタイムラインひし形表示・ドラッグ・Easy Ease 連携（※ `nade_curve_editor_panel` のテキストカーブ表示・編集は今後実装予定） |
 | **M5: リッチテキスト & ビューア直接編集** | **実装済み** | `TextDocument` の書記素クラスタ安全編集 API、`TextLayout::{hit_test_caret, caret_segment_for, selection_rects, move_caret}`（BiDi `Caret`/`CaretAffinity` + 後方互換 API）、`InlineTextEdit` + `InlineTextOverlay` + `InputMethodArea`（`PanelSystem::focus_content` / `viewer_focused` && `!ime_suspended` 連動 IME ゲーティング、`NumberField` 全角 IME 捕捉）、ショートカット抑止、600ms 無変化破棄付き Undo 結合、`nade_inspector_panel` 拡張（スパン保持 `SetText`、`set_animator_color`、クランプ、`KeyState`・レイヤーキー維持） |
 | **M6: ワークフロー・プリセット & SRT** | **実装済み** | `TextStylePreset`（4 組み込みプリセット + シンボリックリンク/大小文字衝突/シャドウイング防止付きユーザー JSON ライブラリ）、`nade_typography::srt`（堅牢パーサ + `is_valid_cue` フィルタ付き `cues_to_clips` / `cues_to_source_text_document` の 2 モード変換）、キャッシュ上限（256 レイアウト / 32 MiB、2048 マスク / 32 MiB + 8 MiB アウトライン、256 KiB 単一マスク閾値）と実時間検証 |
