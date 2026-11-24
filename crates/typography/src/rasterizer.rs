@@ -718,4 +718,61 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn vertical_text_with_tate_chu_yoko_renders() {
+		use crate::layout::GlyphOrientation;
+		use crate::model::paragraph::WritingMode;
+		let catalog = FontCatalog::with_bundled_only();
+		let mut document = TextDocument::new("ab 12 cd");
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		let evaluated = document.evaluate(0.0);
+		let layout = layout_text(&evaluated, &catalog);
+		let tcy: Vec<&LaidOutGlyph> = layout
+			.glyphs
+			.iter()
+			.filter(|glyph| glyph.orientation == GlyphOrientation::TateChuYoko)
+			.collect();
+		assert_eq!(tcy.len(), 2);
+
+		// Each tate-chu-yoko digit has upright ink inside its own cluster slice.
+		let axis = -layout.lines[0].baseline_or_center;
+		let mut unit: Option<Rect> = None;
+		for glyph in &tcy {
+			let mask = rasterize_glyph_mask(glyph, &Affine::IDENTITY, MaskStyle::Fill).unwrap();
+			assert!(mask.total_coverage() > 0);
+			assert_solid(&mask);
+			let cluster = &layout.clusters[glyph.cluster_index];
+			let slice = cluster.bounds.expand(2.0);
+			assert!(
+				slice.contains(mask.bounds().center()),
+				"{:?} outside {slice:?}",
+				mask.bounds()
+			);
+			unit = Some(unit.map_or(mask.bounds(), |unit| unit.union(&mask.bounds())));
+		}
+		let unit = unit.unwrap();
+		assert!((unit.center()[0] - axis).abs() < 3.0, "ink centered on the column axis");
+		// Compressed into one em (plus anti-aliasing).
+		assert!(unit.width() < 48.0 + 2.0);
+
+		// The whole layout renders into a buffer with ink.
+		let [width, height] = [96_u32, 320_u32];
+		let center = layout.layout_bounds.center();
+		let matrix = Affine::translate(width as f32 * 0.5 - center[0], height as f32 * 0.5 - center[1]);
+		let pixels = rasterize_text_to_rgba(&layout, &evaluated, &matrix, width, height);
+		let ink = pixels.chunks(4).filter(|pixel| pixel[3] > 0).count();
+		assert!(ink > 200, "{ink} ink pixels");
+		// Ink near the unit's slot in the buffer.
+		let slot = layout.clusters[tcy[0].cluster_index].bounds;
+		let row_ink = |y: i32| {
+			let y = (y as f32 + matrix.ty) as usize;
+			(0..width as usize)
+				.filter(|x| pixels[(y * width as usize + x) * 4 + 3] > 0)
+				.count()
+		};
+		let middle = ((slot.min_y + slot.max_y) * 0.5) as i32;
+		assert!(row_ink(middle) > 0);
+	}
 }

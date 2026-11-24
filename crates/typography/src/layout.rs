@@ -15,6 +15,13 @@
 //! Japanese kinsoku (禁則) rules, with push-out (追い出し) and hanging punctuation (ぶら下げ), or
 //! at any grapheme boundary for [`LineBreakMode::Anywhere`]. A word wider than the box is broken
 //! at grapheme boundaries, so every line holds at least one cluster.
+//!
+//! In vertical text a tate-chu-yoko (縦中横) unit is shaped horizontally and set upright inside
+//! one em of the column (`font_size · vertical_scale` along the line): centered on the line
+//! axis, its ascent / descent centered in the slot, compressed horizontally (down to
+//! [`MIN_TATE_CHU_YOKO_COMPRESS`]) when wider than `font_size · horizontal_scale`. A unit is never
+//! split by line wrapping. Each of its clusters keeps its own byte range and a horizontal slice
+//! of the slot as bounds.
 
 use std::ops::Range;
 
@@ -37,6 +44,8 @@ use crate::shaper::{
 	ShapeContext, ShapedLine, StyleTable, effective_variations, sanitize_size, shape_line, skrifa_location,
 };
 
+/// Smallest horizontal compression applied to fit a tate-chu-yoko unit into one em.
+pub const MIN_TATE_CHU_YOKO_COMPRESS: f32 = 0.4;
 /// Smallest uniform scale [`OverflowMode::ShrinkToFit`] applies.
 pub const MIN_SHRINK_SCALE: f32 = 0.1;
 /// Binary search steps of [`OverflowMode::ShrinkToFit`] (precision ≈ 0.9 / 2¹²).
@@ -141,11 +150,15 @@ pub struct LaidOutGlyph {
 	pub variations: Vec<FontVariationAxisValue>,
 	pub x: f32,
 	pub y: f32,
-	/// Advance along the line's inline axis, px (scales applied, tracking excluded).
+	/// Advance along the line's inline axis, px (scales applied, tracking excluded). For
+	/// tate-chu-yoko glyphs: the (compressed) horizontal advance inside the unit.
 	pub advance: f32,
 	/// Clockwise, degrees. `90.0` for sideways glyphs in vertical text.
 	pub rotation_deg: f32,
-	/// `[horizontal_scale, vertical_scale]` in the glyph's own (unrotated) frame.
+	/// How the glyph stands in its line.
+	pub orientation: GlyphOrientation,
+	/// `[horizontal_scale, vertical_scale]` in the glyph's own (unrotated) frame. The
+	/// horizontal factor includes the compression of a tate-chu-yoko unit.
 	pub scale_xy: [f32; 2],
 	/// Outline expansion, px.
 	pub faux_bold: f32,
@@ -158,7 +171,8 @@ pub struct LaidOutGlyph {
 	/// Placed with a vertical origin (upright glyph in vertical text).
 	pub is_vertical_origin: bool,
 	/// Offset already added to `x`, `y` from the glyph's pen point on the line's center axis
-	/// (vertical text). `[0, 0]` in horizontal text.
+	/// (vertical text; for tate-chu-yoko glyphs the pen point is the start of the unit's slot).
+	/// `[0, 0]` in horizontal text.
 	pub vertical_origin_offset: [f32; 2],
 }
 
@@ -176,6 +190,7 @@ impl std::fmt::Debug for LaidOutGlyph {
 			.field("y", &self.y)
 			.field("advance", &self.advance)
 			.field("rotation_deg", &self.rotation_deg)
+			.field("orientation", &self.orientation)
 			.field("scale_xy", &self.scale_xy)
 			.field("faux_bold", &self.faux_bold)
 			.field("faux_italic", &self.faux_italic)
@@ -222,17 +237,30 @@ pub struct LaidOutCluster {
 	pub word_index: usize,
 	pub line_index: usize,
 	pub is_whitespace: bool,
+	/// Orientation of the cluster's glyphs.
+	pub orientation: GlyphOrientation,
 	/// Line box slice of the cluster (inline advance × line ascent/descent, grown by the
-	/// cluster's baseline shift), layer px.
+	/// cluster's baseline shift), layer px. Tate-chu-yoko clusters: their horizontal slice of the
+	/// unit × the unit's one-em slot.
 	pub bounds: Rect,
 	/// Middle of the advance on the baseline (horizontal) / center axis (vertical), layer px.
+	/// Tate-chu-yoko clusters: center of `bounds`.
 	pub anchor_point: [f32; 2],
 	/// Indices into [`TextLayout::glyphs`].
 	pub glyph_range: Range<usize>,
-	/// Start along the inline axis, relative to the line start.
+	/// Start along the inline axis, relative to the line start. Every cluster of a
+	/// tate-chu-yoko unit starts at the unit's slot.
 	pub inline_pos: f32,
 	/// Advance including tracking, manual kerning and justification space after the cluster.
+	/// In a tate-chu-yoko unit the first cluster carries the slot, the others only what follows
+	/// the unit (last cluster) or nothing.
 	pub inline_advance: f32,
+}
+
+impl LaidOutCluster {
+	pub fn is_tate_chu_yoko(&self) -> bool {
+		self.orientation == GlyphOrientation::TateChuYoko
+	}
 }
 
 /// One line: a `\n`-delimited paragraph, or a soft-wrapped part of one (area text).
@@ -314,8 +342,23 @@ struct PendingGlyph {
 	cross: f32,
 	advance: f32,
 	rotation_deg: f32,
+	orientation: GlyphOrientation,
+	/// Tate-chu-yoko horizontal compression (`1.0` otherwise).
+	compress: f32,
 	vertical_origin_offset: [f32; 2],
 	cluster: usize,
+}
+
+/// Tate-chu-yoko part of a [`PendingCluster`].
+#[derive(Debug, Clone, Copy)]
+struct TcySlice {
+	/// Horizontal extent of the cluster relative to the line axis (+X right), baseline shift
+	/// excluded.
+	cross: (f32, f32),
+	/// Inline length of the unit's slot (starting at the cluster's `inline_pos`).
+	slot: f32,
+	/// Last cluster of its unit (a line may break after it).
+	unit_end: bool,
 }
 
 struct PendingCluster {
@@ -333,9 +376,17 @@ struct PendingCluster {
 	shift: f32,
 	/// Style font size, for `LineHeightMode::Auto`.
 	font_size: f32,
+	orientation: GlyphOrientation,
+	tcy: Option<TcySlice>,
 }
 
 impl PendingCluster {
+	/// No line break, tracking or justification space may follow the cluster: it is inside a
+	/// tate-chu-yoko unit.
+	fn continues_unit(&self) -> bool {
+		self.tcy.is_some_and(|tcy| !tcy.unit_end)
+	}
+
 	/// Block extents `(towards start, towards end)` including the baseline shift.
 	fn shifted_extents(&self) -> (f32, f32) {
 		(self.ascent + self.shift, self.descent - self.shift)
@@ -627,8 +678,9 @@ fn build_layout(
 					y,
 					advance: pending_glyph.advance,
 					rotation_deg: pending_glyph.rotation_deg,
+					orientation: pending_glyph.orientation,
 					scale_xy: [
-						sanitize_scale(style.horizontal_scale),
+						sanitize_scale(style.horizontal_scale) * pending_glyph.compress,
 						sanitize_scale(style.vertical_scale),
 					],
 					faux_bold: glyph_bold,
@@ -642,9 +694,24 @@ fn build_layout(
 				debug_assert_eq!(pending_glyph.cluster, pending_cluster.byte_range.start);
 			}
 			let inline = inline_start + pending_cluster.inline_pos;
-			let (ascent, descent) = pending_cluster.shifted_extents();
-			let cluster_block = baseline - line.ascent.max(ascent)..baseline + line.descent.max(descent);
-			let bounds = logical_rect(inline..inline + pending_cluster.inline_advance, cluster_block);
+			let (bounds, anchor_point) = match pending_cluster.tcy {
+				Some(tcy) => {
+					// Vertical text only: block axis = -x.
+					let axis = -baseline + pending_cluster.shift;
+					let (left, right) = tcy.cross;
+					let bounds = Rect::new(axis + left, inline, axis + right, inline + tcy.slot);
+					(bounds, bounds.center())
+				}
+				None => {
+					let (ascent, descent) = pending_cluster.shifted_extents();
+					let cluster_block = baseline - line.ascent.max(ascent)..baseline + line.descent.max(descent);
+					let bounds = logical_rect(inline..inline + pending_cluster.inline_advance, cluster_block);
+					(
+						bounds,
+						physical(inline + pending_cluster.inline_advance * 0.5, baseline),
+					)
+				}
+			};
 			line_bounds = line_bounds.union(&bounds);
 			if !pending_cluster.is_whitespace && !pending_cluster.glyphs.is_empty() {
 				let ink = bounds.expand(faux_bold);
@@ -657,8 +724,9 @@ fn build_layout(
 				word_index: index.word_index(byte),
 				line_index,
 				is_whitespace: pending_cluster.is_whitespace,
+				orientation: pending_cluster.orientation,
 				bounds,
-				anchor_point: physical(inline + pending_cluster.inline_advance * 0.5, baseline),
+				anchor_point,
 				glyph_range: first_glyph..glyphs.len(),
 				inline_pos: pending_cluster.inline_pos,
 				inline_advance: pending_cluster.inline_advance,
@@ -753,18 +821,23 @@ fn justify_line(line: &mut PendingLine, hang_from: usize, target: f32, text: &st
 	let first_visible = content.iter().find(visible).copied();
 	let last_visible = content.iter().rev().find(visible).copied();
 	let mut expand = vec![false; line.clusters.len()];
+	// Never open a gap inside a tate-chu-yoko unit.
+	let can_expand = |index: usize| !line.clusters[index].continues_unit();
 	if let (Some(first), Some(last)) = (first_visible, last_visible) {
 		for index in content.iter().copied().filter(|index| (first..last).contains(index)) {
 			let cluster = &line.clusters[index];
-			if is_word_space(&text[cluster.byte_range.clone()]) {
+			if can_expand(index) && is_word_space(&text[cluster.byte_range.clone()]) {
 				expand[index] = true;
 			}
 		}
 	}
 	if !expand.contains(&true) {
 		for index in &content[..content.len() - 1] {
-			expand[*index] = true;
+			expand[*index] = can_expand(*index);
 		}
+	}
+	if !expand.contains(&true) {
+		return;
 	}
 	let per_gap = remaining / expand.iter().filter(|flag| **flag).count() as f32;
 	let mut shift = 0.0_f32;
@@ -847,6 +920,14 @@ fn wrap_paragraph(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreak
 			allowed[k] = opportunity && kinsoku_ok[k];
 		}
 	}
+	// A tate-chu-yoko unit is indivisible.
+	let inside_unit = |k: usize| k > 0 && k < count && clusters[k - 1].continues_unit();
+	for k in 1..count {
+		if inside_unit(k) {
+			allowed[k] = false;
+			kinsoku_ok[k] = false;
+		}
+	}
 
 	let byte_at = |k: usize| {
 		if k == 0 {
@@ -903,12 +984,15 @@ fn wrap_paragraph(text: &str, paragraph: &Paragraph, limit: f32, mode: LineBreak
 			// Nothing breakable fits: break inside the word, still keeping prohibited characters
 			// off the line edges when possible (inside the prefix, else overflowing by up to
 			// two clusters), and always taking at least one cluster.
-			let end = (start + 1..=fit_end)
+			let mut end = (start + 1..=fit_end)
 				.rev()
 				.find(|k| kinsoku_ok[*k])
 				.or_else(|| (fit_end + 1..=(fit_end + 2).min(count)).find(|k| kinsoku_ok[*k]))
 				.unwrap_or(fit_end)
 				.max(start + 1);
+			while inside_unit(end) {
+				end += 1;
+			}
 			(end, None, true)
 		};
 
@@ -1060,7 +1144,33 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 	let mut font_size = 0.0_f32;
 	let mut pen = 0.0_f32;
 
-	for (run_index, run) in shaped.runs.iter().enumerate() {
+	let mut run_index = 0;
+	while run_index < shaped.runs.len() {
+		let run = &shaped.runs[run_index];
+		if let Some(unit) = run.tcy_unit {
+			let mut unit_end = run_index + 1;
+			while shaped
+				.runs
+				.get(unit_end)
+				.is_some_and(|next| next.tcy_unit == Some(unit))
+			{
+				unit_end += 1;
+			}
+			let mut sink = LineSink {
+				glyphs: &mut glyphs,
+				clusters: &mut clusters,
+				cluster_runs: &mut cluster_runs,
+			};
+			let extents = place_tate_chu_yoko(&shaped, run_index..unit_end, text, pen, &mut sink);
+			if let Some((slot, half_block, style_size)) = extents {
+				pen += slot;
+				ascent = ascent.max(half_block);
+				descent = descent.max(half_block);
+				font_size = font_size.max(style_size);
+			}
+			run_index = unit_end;
+			continue;
+		}
 		let style = &run.style;
 		let [h_scale, v_scale] = [
 			sanitize_scale(style.horizontal_scale),
@@ -1137,6 +1247,8 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 					cross,
 					advance,
 					rotation_deg: rotation,
+					orientation: run.orientation,
+					compress: 1.0,
 					vertical_origin_offset: origin_offset,
 					cluster,
 				});
@@ -1158,9 +1270,12 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				descent: run_descent,
 				shift,
 				font_size: style_size,
+				orientation: run.orientation,
+				tcy: None,
 			});
 			cluster_runs.push(run_index);
 		}
+		run_index += 1;
 	}
 
 	// Tracking and manual kerning go between clusters, never after the last one of the line.
@@ -1173,7 +1288,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 		for glyph in &mut glyphs[cluster.glyphs.clone()] {
 			glyph.inline += shift;
 		}
-		if index + 1 < cluster_count {
+		if index + 1 < cluster_count && !cluster.continues_unit() {
 			let run = &shaped.runs[cluster_runs[index]];
 			let first = kerning.partition_point(|kerning| kerning.byte_offset < cluster.byte_range.start);
 			let manual: f32 = kerning[first..]
@@ -1199,6 +1314,146 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 		descent,
 		font_size,
 	}
+}
+
+/// Output buffers of [`place_line`].
+struct LineSink<'a> {
+	glyphs: &'a mut Vec<PendingGlyph>,
+	clusters: &'a mut Vec<PendingCluster>,
+	cluster_runs: &'a mut Vec<usize>,
+}
+
+/// Places the tate-chu-yoko unit made of `shaped.runs[runs]` (horizontally shaped) in a one-em
+/// slot starting at `pen` on the inline axis (vertical text, physical +Y down; cross axis +X
+/// right of the line axis).
+///
+/// The unit is compressed horizontally to fit `font_size · horizontal_scale` (not below
+/// [`MIN_TATE_CHU_YOKO_COMPRESS`]), centered on the line axis, and its ascent / descent are
+/// centered in the slot of `font_size · vertical_scale`: with `+Y` down and the slot starting at
+/// `0`, the baseline sits at `(slot + ascent - descent) / 2`. Size, scales and baseline shift
+/// come from the unit's first run.
+///
+/// Returns `(slot, half block extent, style font size)`, `None` when the unit has no glyph.
+fn place_tate_chu_yoko(
+	shaped: &ShapedLine,
+	runs: Range<usize>,
+	text: &str,
+	pen: f32,
+	sink: &mut LineSink<'_>,
+) -> Option<(f32, f32, f32)> {
+	let unit_runs = &shaped.runs[runs.clone()];
+	if unit_runs.iter().all(|run| run.glyphs.is_empty()) {
+		return None;
+	}
+	let first = &unit_runs[0];
+	let style = &first.style;
+	let [h_scale, v_scale] = [
+		sanitize_scale(style.horizontal_scale),
+		sanitize_scale(style.vertical_scale),
+	];
+	let shift = finite_or(style.baseline_shift, 0.0);
+	let em = sanitize_size(style.font_size);
+	let slot = em * v_scale.abs();
+	let em_width = em * h_scale.abs();
+
+	let run_scales = |run: &crate::shaper::ShapedRun| {
+		[
+			sanitize_scale(run.style.horizontal_scale),
+			sanitize_scale(run.style.vertical_scale),
+		]
+	};
+	let width: f32 = unit_runs
+		.iter()
+		.map(|run| {
+			let [run_h, _] = run_scales(run);
+			run.glyphs.iter().map(|glyph| glyph.x_advance * run_h).sum::<f32>()
+		})
+		.sum();
+	let compress = if width.abs() > em_width && width.abs() > 0.0 {
+		(em_width / width.abs()).max(MIN_TATE_CHU_YOKO_COMPRESS)
+	} else {
+		1.0
+	};
+	let fitted = width * compress;
+	let (run_ascent, run_descent) = unit_runs.iter().fold((0.0_f32, 0.0_f32), |(ascent, descent), run| {
+		let [_, run_v] = run_scales(run);
+		(
+			ascent.max(run.ascent * run_v.abs()),
+			descent.max(run.descent * run_v.abs()),
+		)
+	});
+	let baseline = (slot + run_ascent - run_descent) * 0.5;
+	let half_block = em_width.max(fitted.abs()) * 0.5;
+	let left = -fitted * 0.5;
+
+	let mut pen_x = 0.0_f32;
+	let unit_start = sink.clusters.len();
+	for (offset, run) in unit_runs.iter().enumerate() {
+		let run_index = runs.start + offset;
+		let [run_h, run_v] = run_scales(run);
+		let mut starts: Vec<usize> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
+		starts.sort_unstable();
+		starts.dedup();
+		let cluster_end = |start: usize| {
+			let next = starts.partition_point(|candidate| *candidate <= start);
+			starts.get(next).copied().unwrap_or(run.range.end)
+		};
+		let mut glyph_index = 0;
+		while glyph_index < run.glyphs.len() {
+			let cluster = run.glyphs[glyph_index].cluster;
+			let first_glyph = sink.glyphs.len();
+			let cluster_x = pen_x;
+			while glyph_index < run.glyphs.len() && run.glyphs[glyph_index].cluster == cluster {
+				let glyph = &run.glyphs[glyph_index];
+				let cross = left + (pen_x + glyph.x_offset * run_h) * compress;
+				let inline = baseline - glyph.y_offset * run_v;
+				let advance = glyph.x_advance * run_h * compress;
+				sink.glyphs.push(PendingGlyph {
+					run: run_index,
+					glyph_id: glyph.glyph_id,
+					inline: pen + inline,
+					cross: cross + shift,
+					advance,
+					rotation_deg: 0.0,
+					orientation: GlyphOrientation::TateChuYoko,
+					compress,
+					vertical_origin_offset: [cross, inline],
+					cluster,
+				});
+				pen_x += glyph.x_advance * run_h;
+				glyph_index += 1;
+			}
+			let byte_range = cluster..cluster_end(cluster).max(cluster);
+			let is_whitespace = text
+				.get(byte_range.clone())
+				.is_some_and(|slice| !slice.is_empty() && slice.chars().all(char::is_whitespace));
+			let (start_x, end_x) = (left + cluster_x * compress, left + pen_x * compress);
+			let is_first = sink.clusters.len() == unit_start;
+			sink.clusters.push(PendingCluster {
+				byte_range,
+				glyphs: first_glyph..sink.glyphs.len(),
+				inline_pos: pen,
+				inline_advance: if is_first { slot } else { 0.0 },
+				tracking_after: 0.0,
+				is_whitespace,
+				ascent: half_block,
+				descent: half_block,
+				shift,
+				font_size: em,
+				orientation: GlyphOrientation::TateChuYoko,
+				tcy: Some(TcySlice {
+					cross: (start_x.min(end_x), start_x.max(end_x)),
+					slot,
+					unit_end: false,
+				}),
+			});
+			sink.cluster_runs.push(run_index);
+		}
+	}
+	if let Some(tcy) = sink.clusters.last_mut().and_then(|cluster| cluster.tcy.as_mut()) {
+		tcy.unit_end = true;
+	}
+	Some((slot, half_block, em))
 }
 
 /// `value`, or `fallback` when it is NaN / infinite.
@@ -2216,5 +2471,374 @@ mod tests {
 		assert!(OUTLINE_READS.with(std::cell::Cell::get) > 0);
 		// The cheap bounds contain the exact ink of plain upright text.
 		assert!(ink.min_x >= result.visual_bounds.min_x - 1.0 && ink.max_x <= result.visual_bounds.max_x + 1.0);
+	}
+
+	fn tate_chu_yoko_span(document: &mut TextDocument, range: Range<usize>) {
+		document.spans.push(crate::model::rich_text::StyleSpan::new(
+			range.start,
+			range.end,
+			crate::model::style::CharacterStylePatch {
+				tate_chu_yoko: Some(true),
+				..Default::default()
+			},
+		));
+	}
+
+	fn tcy_clusters(result: &TextLayout) -> Vec<&LaidOutCluster> {
+		result
+			.clusters
+			.iter()
+			.filter(|cluster| cluster.is_tate_chu_yoko())
+			.collect()
+	}
+
+	fn tcy_glyphs(result: &TextLayout) -> Vec<&LaidOutGlyph> {
+		result
+			.glyphs
+			.iter()
+			.filter(|glyph| glyph.orientation == GlyphOrientation::TateChuYoko)
+			.collect()
+	}
+
+	fn union(clusters: &[&LaidOutCluster]) -> Rect {
+		clusters
+			.iter()
+			.map(|cluster| cluster.bounds)
+			.reduce(|a, b| a.union(&b))
+			.unwrap()
+	}
+
+	const EM: f32 = crate::model::style::DEFAULT_FONT_SIZE;
+
+	#[test]
+	fn manual_tate_chu_yoko_sets_a_horizontal_run_in_one_em() {
+		let catalog = bundled();
+		let mut document = vertical("あ12い");
+		tate_chu_yoko_span(&mut document, 3..5);
+		let result = layout(&document, &catalog);
+
+		let glyphs = tcy_glyphs(&result);
+		assert_eq!(glyphs.len(), 2);
+		assert!(
+			glyphs
+				.iter()
+				.all(|glyph| glyph.rotation_deg == 0.0 && !glyph.is_vertical_origin)
+		);
+		assert!(close(glyphs[0].y, glyphs[1].y), "shared baseline");
+		assert!(glyphs[1].x > glyphs[0].x, "advances horizontally");
+
+		// One cluster per grapheme, side by side inside the unit's slot.
+		let clusters = tcy_clusters(&result);
+		let ranges: Vec<_> = clusters.iter().map(|cluster| cluster.byte_range.clone()).collect();
+		assert_eq!(ranges, vec![3..4, 4..5]);
+		assert!(close(clusters[0].bounds.max_x, clusters[1].bounds.min_x));
+		assert!(clusters[0].bounds.width() > 0.0 && clusters[1].bounds.width() > 0.0);
+		assert!(
+			clusters
+				.iter()
+				.all(|cluster| close(cluster.inline_pos, clusters[0].inline_pos))
+		);
+		for cluster in &clusters {
+			assert!(close(cluster.anchor_point[0], cluster.bounds.center()[0]));
+			assert!(cluster.bounds.contains(cluster.anchor_point));
+		}
+		let unit = union(&clusters);
+		let axis = -result.lines[0].baseline_or_center;
+		assert!(close(unit.center()[0], axis), "centered on the column axis");
+		assert!(unit.width() <= EM + 1e-3);
+		assert!(close(unit.height(), EM));
+
+		// The ascent / descent box is centered in the slot (+Y down).
+		let metrics = layout(&horizontal("1"), &catalog).lines[0].clone();
+		let expected = unit.min_y + (EM + metrics.ascent - metrics.descent) * 0.5;
+		assert!(close(glyphs[0].y, expected), "{} vs {expected}", glyphs[0].y);
+
+		// The unit occupies exactly one em along the column.
+		let before = &result.clusters[0];
+		let after = result
+			.clusters
+			.iter()
+			.find(|cluster| cluster.byte_range == (5..8))
+			.unwrap();
+		assert!(close(clusters[0].inline_pos, before.inline_pos + before.inline_advance));
+		assert!(close(after.inline_pos - clusters[0].inline_pos, EM));
+		assert!(after.bounds.min_y >= unit.max_y - 1e-3);
+		assert_eq!(after.orientation, GlyphOrientation::Upright);
+	}
+
+	#[test]
+	fn wide_tate_chu_yoko_is_compressed_into_one_em() {
+		let catalog = bundled();
+		let plain_width = layout(&horizontal("1234"), &catalog).lines[0].inline_length;
+		assert!(plain_width > EM * 1.5, "the probe text must be wider than 1em");
+		let mut document = vertical("1234");
+		document.default_style.tate_chu_yoko = true;
+		let result = layout(&document, &catalog);
+		let glyphs = tcy_glyphs(&result);
+		assert_eq!(glyphs.len(), 4);
+		let compress = (EM / plain_width).max(MIN_TATE_CHU_YOKO_COMPRESS);
+		for glyph in &glyphs {
+			assert!(glyph.scale_xy[0] < 1.0);
+			assert!(close(glyph.scale_xy[0], compress));
+			assert!(close(glyph.scale_xy[1], 1.0));
+		}
+		let unit = union(&tcy_clusters(&result));
+		assert!(unit.width() <= EM + 1e-3, "{}", unit.width());
+		assert!(close(result.lines[0].inline_length, EM));
+		let ink = result.compute_ink_bounds();
+		assert!(ink.width() <= EM * 1.1, "ink {ink:?}");
+	}
+
+	#[test]
+	fn automatic_tate_chu_yoko_digits() {
+		let catalog = bundled();
+		let text = "2026年12月3日A2年";
+		let mut document = vertical(text);
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		let result = layout(&document, &catalog);
+		let ranges: Vec<_> = tcy_clusters(&result)
+			.iter()
+			.map(|cluster| cluster.byte_range.clone())
+			.collect();
+		assert_eq!(ranges, vec![7..8, 8..9, 12..13]);
+		for cluster in &result.clusters {
+			let slice = &text[cluster.byte_range.clone()];
+			let glyphs = &result.glyphs[cluster.glyph_range.clone()];
+			if matches!(slice, "2" | "0" | "6" | "A") && !cluster.is_tate_chu_yoko() {
+				assert_eq!(cluster.orientation, GlyphOrientation::Sideways, "{slice}");
+				assert!(glyphs.iter().all(|glyph| glyph.rotation_deg == 90.0));
+			}
+		}
+		// "2026" and "A2" stay sideways.
+		let sideways: String = result
+			.clusters
+			.iter()
+			.filter(|cluster| cluster.orientation == GlyphOrientation::Sideways)
+			.map(|cluster| &text[cluster.byte_range.clone()])
+			.collect();
+		assert_eq!(sideways, "2026A2");
+		// Two units of one em each, the "3" unit narrower than the "12" unit.
+		let clusters = tcy_clusters(&result);
+		let twelve = union(&clusters[..2]);
+		let three = clusters[2].bounds;
+		assert!(close(twelve.height(), EM) && close(three.height(), EM));
+		assert!(three.width() < twelve.width());
+		let axis = -result.lines[0].baseline_or_center;
+		assert!(close(three.center()[0], axis) && close(twelve.center()[0], axis));
+
+		// Disabled by default.
+		let result = layout(&vertical(text), &catalog);
+		assert!(tcy_clusters(&result).is_empty());
+		// Explicit orientation opts out of the automatic detection.
+		document.default_style.text_orientation = TextOrientation::Upright;
+		assert!(tcy_clusters(&layout(&document, &catalog)).is_empty());
+	}
+
+	/// Every tate-chu-yoko unit (consecutive tate-chu-yoko clusters) sits on one line.
+	fn assert_units_on_one_line(result: &TextLayout) {
+		for pair in result.clusters.windows(2) {
+			if pair[0].is_tate_chu_yoko()
+				&& pair[1].is_tate_chu_yoko()
+				&& pair[0].byte_range.end == pair[1].byte_range.start
+			{
+				assert_eq!(pair[0].line_index, pair[1].line_index, "unit split: {pair:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn wrapping_never_splits_a_tate_chu_yoko_unit() {
+		let catalog = bundled();
+		let advance = layout(&vertical("あ"), &catalog).lines[0].inline_length;
+
+		// Normal breaking: "12" does not fit after "あい" and moves to the next column whole.
+		let text = "あい12う";
+		let mut document = area(text, 400.0, advance * 2.0 + EM * 0.5, OverflowMode::Visible);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		tate_chu_yoko_span(&mut document, 6..8);
+		let result = layout(&document, &catalog);
+		assert!(result.lines.len() >= 2);
+		assert_units_on_one_line(&result);
+		assert_eq!(line_text(&result, text, 0), "あい");
+		assert!(line_text(&result, text, 1).starts_with("12"));
+
+		// Break anywhere, column shorter than the unit: the unit still stays together.
+		let text = "1234あ";
+		let mut document = area(text, 400.0, EM * 0.5, OverflowMode::Visible);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.line_break = LineBreakMode::Anywhere;
+		tate_chu_yoko_span(&mut document, 0..4);
+		let result = layout(&document, &catalog);
+		assert_units_on_one_line(&result);
+		assert_eq!(line_text(&result, text, 0), "1234");
+
+		// Automatic units behave the same, and justification never opens gaps inside them.
+		let text = "あ12いう34え56お";
+		let mut document = area(text, 400.0, advance * 2.0 + EM * 1.2, OverflowMode::Visible);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		document.paragraph.alignment = TextAlign::Justify;
+		let result = layout(&document, &catalog);
+		assert!(result.lines.len() >= 2);
+		assert_units_on_one_line(&result);
+		for pair in tcy_clusters(&result).windows(2) {
+			if pair[0].byte_range.end == pair[1].byte_range.start {
+				assert!(close(pair[0].inline_pos, pair[1].inline_pos));
+				assert!(close(pair[0].bounds.max_x, pair[1].bounds.min_x));
+			}
+		}
+	}
+
+	#[test]
+	fn tate_chu_yoko_shrinks_to_fit_with_its_slot() {
+		let catalog = bundled();
+		let mut document = area("あ12いう34えお56かき78くけ", 100.0, 200.0, OverflowMode::ShrinkToFit);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		document.default_style.text_transform = crate::model::style::TextTransform::Uppercase;
+		let result = layout(&document, &catalog);
+		assert!(result.shrink_scale < 1.0);
+		assert_units_on_one_line(&result);
+		let size = EM * result.shrink_scale;
+		let clusters = tcy_clusters(&result);
+		assert_eq!(clusters.len(), 8);
+		for cluster in &clusters {
+			assert!(close(cluster.bounds.height(), size));
+			assert!(cluster.bounds.max_y <= result.layout_bounds.max_y + 0.05);
+			assert!(cluster.bounds.min_x >= result.layout_bounds.min_x - 0.05);
+		}
+	}
+
+	#[test]
+	fn tate_chu_yoko_is_a_no_op_in_horizontal_text() {
+		let catalog = bundled();
+		let plain = layout(&horizontal("a12b 3"), &catalog);
+		let mut document = horizontal("a12b 3");
+		tate_chu_yoko_span(&mut document, 1..3);
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		let result = layout(&document, &catalog);
+		assert!(tcy_clusters(&result).is_empty());
+		assert_eq!(result.glyphs.len(), plain.glyphs.len());
+		for (glyph, expected) in result.glyphs.iter().zip(&plain.glyphs) {
+			assert_eq!(glyph.orientation, GlyphOrientation::Upright);
+			assert_eq!(glyph.glyph_id, expected.glyph_id);
+			assert!(close(glyph.x, expected.x) && close(glyph.y, expected.y));
+			assert_eq!(glyph.scale_xy, [1.0, 1.0]);
+		}
+		assert_eq!(result.clusters, plain.clusters);
+	}
+
+	#[test]
+	fn character_scales_in_vertical_text() {
+		let catalog = bundled();
+		let scaled = |text: &str, h: f32, v: f32| {
+			let mut document = vertical(text);
+			document.default_style.horizontal_scale = h;
+			document.default_style.vertical_scale = v;
+			layout(&document, &catalog)
+		};
+		let extent = |result: &TextLayout| result.lines[0].ascent + result.lines[0].descent;
+
+		// Upright: vertical scale stretches along the column, horizontal across it.
+		let plain = scaled("あい", 1.0, 1.0);
+		let tall = scaled("あい", 1.0, 2.0);
+		assert!(close(tall.lines[0].inline_length, plain.lines[0].inline_length * 2.0));
+		assert!(close(
+			tall.clusters[1].bounds.height(),
+			plain.clusters[1].bounds.height() * 2.0
+		));
+		assert!(close(extent(&tall), extent(&plain)));
+		let wide = scaled("あい", 2.0, 1.0);
+		assert!(close(wide.lines[0].inline_length, plain.lines[0].inline_length));
+		assert!(close(extent(&wide), extent(&plain) * 2.0));
+		assert!(close(
+			wide.clusters[0].bounds.width(),
+			plain.clusters[0].bounds.width() * 2.0
+		));
+
+		// Sideways: the glyph's own x runs down the column.
+		let plain = scaled("ab", 1.0, 1.0);
+		let wide = scaled("ab", 2.0, 1.0);
+		assert!(close(wide.lines[0].inline_length, plain.lines[0].inline_length * 2.0));
+		assert!(close(extent(&wide), extent(&plain)));
+		let tall = scaled("ab", 1.0, 2.0);
+		assert!(close(tall.lines[0].inline_length, plain.lines[0].inline_length));
+		assert!(close(extent(&tall), extent(&plain) * 2.0));
+		assert!(tall.glyphs.iter().all(|glyph| glyph.scale_xy == [1.0, 2.0]));
+		for (tall, plain) in tall.glyphs.iter().zip(&plain.glyphs) {
+			assert!(close(tall.y, plain.y));
+		}
+
+		// Tate-chu-yoko: the slot follows the vertical scale, the fit width the horizontal one.
+		let mut document = vertical("12");
+		document.default_style.tate_chu_yoko = true;
+		document.default_style.vertical_scale = 2.0;
+		let tall = layout(&document, &catalog);
+		assert!(close(union(&tcy_clusters(&tall)).height(), EM * 2.0));
+		assert!(close(tall.lines[0].inline_length, EM * 2.0));
+		document.default_style.vertical_scale = 1.0;
+		document.default_style.horizontal_scale = 0.5;
+		let narrow = layout(&document, &catalog);
+		assert!(union(&tcy_clusters(&narrow)).width() <= EM * 0.5 + 1e-3);
+		assert!(narrow.glyphs.iter().all(|glyph| glyph.scale_xy[0] < 0.5));
+	}
+
+	#[test]
+	fn baseline_shift_moves_vertical_glyphs_across_the_column() {
+		let catalog = bundled();
+		let mut plain = vertical("あb12");
+		plain.paragraph.auto_tate_chu_yoko_digits = 2;
+		let mut shifted = plain.clone();
+		shifted.default_style.baseline_shift = 10.0;
+		let plain = layout(&plain, &catalog);
+		let shifted = layout(&shifted, &catalog);
+		assert_eq!(plain.glyphs.len(), shifted.glyphs.len());
+		// +X (right, towards the block start) for upright, sideways and tate-chu-yoko glyphs.
+		for (shifted, plain) in shifted.glyphs.iter().zip(&plain.glyphs) {
+			assert!(close(shifted.x, plain.x + 10.0), "{:?}", shifted.orientation);
+			assert!(close(shifted.y, plain.y));
+		}
+		for (shifted, plain) in shifted.clusters.iter().zip(&plain.clusters) {
+			if shifted.is_tate_chu_yoko() {
+				assert!(close(shifted.bounds.min_x, plain.bounds.min_x + 10.0));
+				assert!(close(shifted.bounds.max_x, plain.bounds.max_x + 10.0));
+			} else {
+				assert!(shifted.bounds.max_x > plain.bounds.max_x);
+			}
+		}
+	}
+
+	#[test]
+	fn character_transforms_apply_in_vertical_text() {
+		let catalog = bundled();
+		let mut document = vertical("ab 12");
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		document.default_style.text_transform = crate::model::style::TextTransform::Uppercase;
+		document.default_style.faux_bold = 2.0;
+		document.default_style.faux_italic = 12.0;
+		let result = layout(&document, &catalog);
+		let mut upper = vertical("AB 12");
+		upper.paragraph.auto_tate_chu_yoko_digits = 2;
+		let upper = layout(&upper, &catalog);
+		let ids = |result: &TextLayout| result.glyphs.iter().map(|glyph| glyph.glyph_id).collect::<Vec<_>>();
+		assert_eq!(ids(&result), ids(&upper));
+		for glyph in &result.glyphs {
+			assert_eq!(glyph.faux_bold, 2.0);
+			assert_eq!(glyph.faux_italic, 12.0);
+		}
+		assert!(!tcy_glyphs(&result).is_empty());
+		// Faux bold grows the cheap visual bounds.
+		assert!(result.visual_bounds.width() > upper.visual_bounds.width());
+
+		// Synthetic small caps in a sideways run stay centered on the column axis.
+		let mut document = vertical("Ab");
+		document.default_style.text_transform = crate::model::style::TextTransform::SmallCaps;
+		let result = layout(&document, &catalog);
+		let axis = -result.lines[0].baseline_or_center;
+		for glyph in &result.glyphs {
+			assert_eq!(glyph.rotation_deg, 90.0);
+			let ink = glyph_ink_bounds(glyph).unwrap();
+			assert!(ink.min_x < axis && ink.max_x > axis);
+		}
 	}
 }

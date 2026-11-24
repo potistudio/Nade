@@ -1,13 +1,17 @@
 //! Run itemization and OpenType shaping with `harfrust`.
 //!
 //! A line (text between explicit newlines) is split into runs wherever the style span, the
-//! resolved (fallback) font, the BiDi embedding level, the vertical glyph orientation or the
-//! synthetic small-caps scale changes. Each run is shaped on its own:
+//! resolved (fallback) font, the BiDi embedding level, the vertical glyph orientation, the
+//! tate-chu-yoko unit or the synthetic small-caps scale changes. Each run is shaped on its own:
 //!
 //! * horizontal text: `LeftToRight` / `RightToLeft` (from `unicode-bidi`), runs returned in
 //!   visual order;
 //! * vertical upright runs: `TopToBottom` with `vert` / `vrt2` (and `vpal` / `vkrn`);
-//! * vertical sideways runs: `LeftToRight`, rotated 90° clockwise by the layout.
+//! * vertical sideways runs: `LeftToRight`, rotated 90° clockwise by the layout;
+//! * tate-chu-yoko (縦中横) runs in vertical text: `LeftToRight` without `vert` / `vrt2`, set
+//!   upright and horizontally inside a one-em slot of the column by the layout. A unit is a
+//!   contiguous `CharacterStyle::tate_chu_yoko` range, or a short run of ASCII digits found by
+//!   [`ParagraphStyle::auto_tate_chu_yoko_digits`](crate::model::paragraph::ParagraphStyle).
 //!
 //! Positions are returned in px with harfrust's sign convention (+Y up); per-style scales,
 //! tracking and manual kerning are applied by [`crate::layout`].
@@ -19,6 +23,7 @@ use harfrust::font::{BuiltinFontFuncs, FontFuncs};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation};
 use skrifa::instance::{Location, Size};
 use skrifa::raw::TableProvider;
+use skrifa::raw::tables::layout::LangSys;
 use skrifa::{FontRef, MetadataProvider};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
@@ -41,6 +46,8 @@ pub enum GlyphOrientation {
 	Upright,
 	/// Rotated 90° clockwise inside vertical text (Latin, digits, …).
 	Sideways,
+	/// Upright, laid out horizontally inside a one-em slot of a vertical line (縦中横).
+	TateChuYoko,
 }
 
 /// One shaped glyph. Values are px at the run's font size, harfrust convention (+Y up).
@@ -72,6 +79,10 @@ pub struct ShapedRun {
 	/// BiDi embedding level (always `0` in vertical text).
 	pub level: u8,
 	pub orientation: GlyphOrientation,
+	/// Tate-chu-yoko unit of the run (numbered per line), set exactly when `orientation` is
+	/// [`GlyphOrientation::TateChuYoko`]. Consecutive runs with the same unit (a font fallback
+	/// or style change inside the unit) are laid out as one indivisible slot.
+	pub tcy_unit: Option<u32>,
 	/// Shaped `TopToBottom` (vertical upright run).
 	pub vertical: bool,
 	/// Font ascent in px (positive, above the baseline).
@@ -98,11 +109,14 @@ pub struct ShapedLine {
 	pub missing_font: bool,
 }
 
-/// Effective styles of `text`, one entry per style span boundary segment.
+/// Effective styles of `text`, one entry per style span boundary segment, plus the automatic
+/// tate-chu-yoko digit runs (they depend on the whole text, not on one line).
 #[derive(Debug, Clone)]
 pub struct StyleTable {
 	segments: Vec<(Range<usize>, CharacterStyle)>,
 	default_style: CharacterStyle,
+	/// Byte ranges set tate-chu-yoko by `ParagraphStyle::auto_tate_chu_yoko_digits`, sorted.
+	auto_tate_chu_yoko: Vec<Range<usize>>,
 }
 
 impl StyleTable {
@@ -113,10 +127,34 @@ impl StyleTable {
 			.filter(|pair| pair[0] < pair[1])
 			.map(|pair| (pair[0]..pair[1], evaluated.style_at(pair[0])))
 			.collect();
-		Self {
+		let mut table = Self {
 			segments,
 			default_style: evaluated.default_style.clone(),
+			auto_tate_chu_yoko: Vec::new(),
+		};
+		let paragraph = &evaluated.paragraph;
+		if paragraph.writing_mode == WritingMode::VerticalRl && paragraph.auto_tate_chu_yoko_digits > 0 {
+			table.auto_tate_chu_yoko = auto_tate_chu_yoko_runs(&evaluated.text, paragraph.auto_tate_chu_yoko_digits)
+				.into_iter()
+				.filter(|range| {
+					// Manual tate-chu-yoko wins; explicit Upright / Sideways orientation opts out.
+					(range.start..range.end).all(|byte| {
+						let style = table.style_at(byte);
+						!style.tate_chu_yoko && style.text_orientation == TextOrientation::Mixed
+					})
+				})
+				.collect();
 		}
+		table
+	}
+
+	/// Automatic tate-chu-yoko range containing `byte`.
+	pub fn auto_tate_chu_yoko_at(&self, byte: usize) -> Option<Range<usize>> {
+		let index = self.auto_tate_chu_yoko.partition_point(|range| range.end <= byte);
+		self.auto_tate_chu_yoko
+			.get(index)
+			.filter(|range| range.start <= byte)
+			.cloned()
 	}
 
 	/// Segment index of `byte`; `None` past the end (or for empty text).
@@ -143,7 +181,7 @@ impl StyleTable {
 pub struct ShapeContext<'a> {
 	catalog: &'a FontCatalog,
 	resolved: HashMap<FontSpecKey, ResolvedFont>,
-	smcp: HashMap<(FontKey, u32), bool>,
+	smcp: HashMap<(FontKey, u32, [u8; 4]), bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -189,11 +227,15 @@ impl<'a> ShapeContext<'a> {
 			.clone()
 	}
 
-	fn has_smcp(&mut self, font: &ResolvedFontData) -> bool {
+	/// The font has `smcp` for `script` (an OpenType script tag).
+	fn has_smcp(&mut self, font: &ResolvedFontData, script: [u8; 4]) -> bool {
 		*self
 			.smcp
-			.entry((font.key.clone(), font.face_index))
-			.or_insert_with(|| font.font_ref().is_some_and(|font| has_gsub_feature(&font, *b"smcp")))
+			.entry((font.key.clone(), font.face_index, script))
+			.or_insert_with(|| {
+				font.font_ref()
+					.is_some_and(|font| has_gsub_feature(&font, script, *b"smcp"))
+			})
 	}
 }
 
@@ -208,6 +250,7 @@ struct Item {
 	missing: bool,
 	level: u8,
 	orientation: GlyphOrientation,
+	tcy_unit: Option<u32>,
 	size_scale: f32,
 	/// Request `smcp` from the font (small caps the font supports natively).
 	smcp: bool,
@@ -219,6 +262,7 @@ impl Item {
 			&& self.font == other.font
 			&& self.level == other.level
 			&& self.orientation == other.orientation
+			&& self.tcy_unit == other.tcy_unit
 			&& self.size_scale.to_bits() == other.size_scale.to_bits()
 			&& self.smcp == other.smcp
 	}
@@ -249,6 +293,12 @@ pub fn shape_line(
 
 	let mut items: Vec<Item> = Vec::with_capacity(line_text.len());
 	let mut previous_font: Option<ResolvedFontData> = None;
+	// Script the small-caps decision is made for; uncased graphemes keep the previous one so
+	// spaces and digits do not split runs.
+	let mut small_caps_script = *b"latn";
+	// Tate-chu-yoko unit tracking: `(key, unit)` of the previous grapheme.
+	let mut previous_tcy: Option<(TcyKey, u32)> = None;
+	let mut tcy_units = 0_u32;
 	// Primary font of the current style segment, resolved once per segment (not per grapheme).
 	let mut segment_font: Option<(usize, ResolvedFont)> = None;
 	for (offset, grapheme) in line_text.grapheme_indices(true) {
@@ -281,9 +331,32 @@ pub fn shape_line(
 		previous_font = Some(font.clone());
 
 		let wants_small_caps = style.text_transform == TextTransform::SmallCaps;
-		let native_small_caps = wants_small_caps && context.has_smcp(&font);
+		if let Some(script) = grapheme.chars().find_map(small_caps_script_tag) {
+			small_caps_script = script;
+		}
+		let native_small_caps = wants_small_caps && context.has_smcp(&font, small_caps_script);
 		let level = levels.get(offset).map_or(0, |level: &Level| level.number());
-		let orientation = if vertical {
+
+		let tcy_key = if !vertical {
+			None
+		} else if style.tate_chu_yoko {
+			Some(TcyKey::Manual)
+		} else {
+			styles
+				.auto_tate_chu_yoko_at(start)
+				.map(|range| TcyKey::Auto(range.start))
+		};
+		let tcy_unit = tcy_key.map(|key| match previous_tcy {
+			Some((previous, unit)) if previous == key => unit,
+			_ => {
+				tcy_units += 1;
+				tcy_units - 1
+			}
+		});
+		previous_tcy = tcy_key.zip(tcy_unit);
+		let orientation = if tcy_unit.is_some() {
+			GlyphOrientation::TateChuYoko
+		} else if vertical {
 			vertical_orientation(grapheme.chars().next().unwrap_or(' '), style.text_orientation)
 		} else {
 			GlyphOrientation::Upright
@@ -311,6 +384,7 @@ pub fn shape_line(
 					missing,
 					level,
 					orientation,
+					tcy_unit,
 					size_scale,
 					smcp: native_small_caps,
 				});
@@ -365,6 +439,7 @@ fn shape_run(items: &[Item], style: &CharacterStyle, range: Range<usize>, vertic
 		variations: Vec::new(),
 		level: first.level,
 		orientation: first.orientation,
+		tcy_unit: first.tcy_unit,
 		vertical,
 		ascent: 0.0,
 		descent: 0.0,
@@ -562,6 +637,80 @@ fn case_transform(ch: char, transform: TextTransform) -> Vec<char> {
 	}
 }
 
+/// Identity of the tate-chu-yoko unit a grapheme belongs to: contiguous manual graphemes form
+/// one unit, every automatic digit run (keyed by its start byte) is its own unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcyKey {
+	Manual,
+	Auto(usize),
+}
+
+/// Byte ranges of the maximal ASCII digit runs of `text` with `1..=max_digits` digits that are
+/// not attached to an ASCII letter or digit, nor to a decimal / thousands separator (`.` `,`)
+/// continuing the number: `12月` qualifies, `2026年` (with `max_digits = 2`), `A2`, `2b` and
+/// `1.5` do not. Works on grapheme clusters, so a digit carrying a combining mark or a keycap
+/// sequence (`1️⃣`) is not a plain digit.
+pub fn auto_tate_chu_yoko_runs(text: &str, max_digits: u8) -> Vec<Range<usize>> {
+	let mut runs = Vec::new();
+	if max_digits == 0 {
+		return runs;
+	}
+	let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
+	let is_digit = |index: usize| {
+		graphemes
+			.get(index)
+			.is_some_and(|(_, grapheme)| grapheme.len() == 1 && grapheme.as_bytes()[0].is_ascii_digit())
+	};
+	let is_alphanumeric = |index: usize| {
+		graphemes
+			.get(index)
+			.and_then(|(_, grapheme)| grapheme.chars().next())
+			.is_some_and(|ch| ch.is_ascii_alphanumeric())
+	};
+	let is_separator = |index: usize| {
+		graphemes
+			.get(index)
+			.is_some_and(|(_, grapheme)| matches!(*grapheme, "." | ","))
+	};
+	// `outward` steps away from the run (`-1` before it, `+1` after it).
+	let attached = |neighbor: Option<usize>, outward: isize| {
+		neighbor.is_some_and(|index| {
+			is_alphanumeric(index) || (is_separator(index) && index.checked_add_signed(outward).is_some_and(is_digit))
+		})
+	};
+	let mut index = 0;
+	while index < graphemes.len() {
+		if !is_digit(index) {
+			index += 1;
+			continue;
+		}
+		let first = index;
+		while is_digit(index) {
+			index += 1;
+		}
+		let count = index - first;
+		if count <= usize::from(max_digits) && !attached(first.checked_sub(1), -1) && !attached(Some(index), 1) {
+			let (start, _) = graphemes[first];
+			let (last_start, last) = graphemes[index - 1];
+			runs.push(start..last_start + last.len());
+		}
+	}
+	runs
+}
+
+/// OpenType script tag the small-caps lookup is made for, `None` for uncased characters.
+fn small_caps_script_tag(ch: char) -> Option<[u8; 4]> {
+	if !(ch.is_lowercase() || ch.is_uppercase()) {
+		return None;
+	}
+	Some(match u32::from(ch) {
+		0x0370..=0x03FF | 0x1F00..=0x1FFF => *b"grek",
+		0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => *b"cyrl",
+		0x0530..=0x058F => *b"armn",
+		_ => *b"latn",
+	})
+}
+
 /// Effective orientation of `ch` in vertical text.
 pub fn vertical_orientation(ch: char, orientation: TextOrientation) -> GlyphOrientation {
 	match orientation {
@@ -645,17 +794,50 @@ pub fn is_vertical_upright(ch: char) -> bool {
 	)
 }
 
-fn has_gsub_feature(font: &FontRef<'_>, tag: [u8; 4]) -> bool {
+/// The GSUB feature `tag` is reachable for text in `script` the way the shaper selects it: the
+/// script's own table, else `DFLT` / `dflt`, else `latn` (HarfBuzz script fallback), through its
+/// default language system (or, without one, any of its language systems). A feature that only
+/// some unrelated script references does not count.
+fn has_gsub_feature(font: &FontRef<'_>, script: [u8; 4], tag: [u8; 4]) -> bool {
 	let Ok(gsub) = font.gsub() else {
 		return false;
 	};
-	let Ok(features) = gsub.feature_list() else {
+	let (Ok(scripts), Ok(features)) = (gsub.script_list(), gsub.feature_list()) else {
 		return false;
 	};
-	features
-		.feature_records()
-		.iter()
-		.any(|record| record.feature_tag().to_be_bytes() == tag)
+	let records = scripts.script_records();
+	let Some(record) = [script, *b"DFLT", *b"dflt", *b"latn"].iter().find_map(|wanted| {
+		records
+			.iter()
+			.find(|record| record.script_tag().to_be_bytes() == *wanted)
+	}) else {
+		return false;
+	};
+	let Ok(script_table) = record.script(scripts.offset_data()) else {
+		return false;
+	};
+	let feature_records = features.feature_records();
+	let has_tag = |lang_sys: &LangSys<'_>| {
+		let required = lang_sys.required_feature_index();
+		lang_sys
+			.feature_indices()
+			.iter()
+			.map(|index| index.get())
+			.chain((required != 0xFFFF).then_some(required))
+			.any(|index| {
+				feature_records
+					.get(usize::from(index))
+					.is_some_and(|record| record.feature_tag().to_be_bytes() == tag)
+			})
+	};
+	match script_table.default_lang_sys() {
+		Some(Ok(lang_sys)) => has_tag(&lang_sys),
+		_ => script_table.lang_sys_records().iter().any(|record| {
+			record
+				.lang_sys(script_table.offset_data())
+				.is_ok_and(|lang_sys| has_tag(&lang_sys))
+		}),
+	}
 }
 
 /// Non-finite or negative sizes shape as zero (no advance, nothing drawn).
@@ -730,7 +912,9 @@ mod tests {
 		document.default_style.text_transform = TextTransform::SmallCaps;
 		let line = shape(&document, &catalog);
 		let font = &line.runs[0].font;
-		let native = font.font_ref().is_some_and(|font| has_gsub_feature(&font, *b"smcp"));
+		let native = font
+			.font_ref()
+			.is_some_and(|font| has_gsub_feature(&font, *b"latn", *b"smcp"));
 		if native {
 			assert_eq!(line.runs.len(), 1);
 		} else {
@@ -763,5 +947,121 @@ mod tests {
 		let horizontal = shaping_features(&CharacterStyle::default(), false, true);
 		let tags: Vec<[u8; 4]> = horizontal.iter().map(|feature| feature.tag.to_be_bytes()).collect();
 		assert!(tags.contains(b"kern") && tags.contains(b"smcp") && !tags.contains(b"vert"));
+	}
+
+	#[test]
+	fn vertical_orientation_covers_japanese_and_keeps_latin_sideways() {
+		for ch in [
+			'あ', 'ア', 'ー', '漢', '々', '、', '。', '「', '」', '『', '〜', '・', '　', '！', 'Ａ', '１', '～', '（',
+			'）', '【', '〔',
+		] {
+			assert!(is_vertical_upright(ch), "{ch:?} should be upright");
+		}
+		for ch in ['A', 'z', '0', '9', '!', '?', '-', '(', ')', ',', '.', ' ', 'é'] {
+			assert!(!is_vertical_upright(ch), "{ch:?} should be sideways");
+			assert_eq!(
+				vertical_orientation(ch, TextOrientation::Mixed),
+				GlyphOrientation::Sideways
+			);
+		}
+	}
+
+	#[test]
+	fn auto_tate_chu_yoko_finds_short_isolated_digit_runs() {
+		assert_eq!(auto_tate_chu_yoko_runs("2026年12月3日", 2), vec![7..9, 12..13]);
+		assert_eq!(auto_tate_chu_yoko_runs("2026年12月3日", 4), vec![0..4, 7..9, 12..13]);
+		assert!(auto_tate_chu_yoko_runs("A2 b3c 12x", 2).is_empty());
+		assert!(auto_tate_chu_yoko_runs("1.5 と 1,000", 2).is_empty());
+		assert_eq!(auto_tate_chu_yoko_runs("第3章。", 2), vec![3..4]);
+		assert_eq!(auto_tate_chu_yoko_runs("12.", 2), vec![0..2]);
+		assert!(auto_tate_chu_yoko_runs("12月", 0).is_empty());
+		// A keycap is not a plain digit (and its own digit attaches to the next one).
+		assert!(auto_tate_chu_yoko_runs("1\u{FE0F}\u{20E3}", 2).is_empty());
+	}
+
+	#[test]
+	fn tate_chu_yoko_units_shape_horizontally_in_their_own_runs() {
+		let catalog = FontCatalog::with_bundled_only();
+		let mut document = TextDocument::new("ab12cd 3");
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.auto_tate_chu_yoko_digits = 2;
+		document.spans.push(StyleSpan::new(
+			0,
+			2,
+			CharacterStylePatch {
+				tate_chu_yoko: Some(true),
+				..CharacterStylePatch::default()
+			},
+		));
+		let line = shape(&document, &catalog);
+		let summary: Vec<_> = line
+			.runs
+			.iter()
+			.map(|run| (run.range.clone(), run.orientation, run.tcy_unit, run.vertical))
+			.collect();
+		// "12" is attached to "b" / "c" and stays sideways; " 3" is isolated.
+		assert_eq!(
+			summary,
+			vec![
+				(0..2, GlyphOrientation::TateChuYoko, Some(0), false),
+				(2..7, GlyphOrientation::Sideways, None, false),
+				(7..8, GlyphOrientation::TateChuYoko, Some(1), false),
+			]
+		);
+		// Shaped left to right: positive horizontal advances, no vertical advance.
+		for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+			assert!(glyph.x_advance > 0.0 && glyph.y_advance == 0.0);
+		}
+
+		// Horizontal text ignores both.
+		document.paragraph.writing_mode = WritingMode::HorizontalTb;
+		let line = shape(&document, &catalog);
+		assert!(line.runs.iter().all(|run| run.tcy_unit.is_none()));
+		assert!(line.runs.iter().all(|run| run.orientation == GlyphOrientation::Upright));
+	}
+
+	#[test]
+	fn small_caps_lookup_is_script_aware() {
+		let catalog = FontCatalog::with_bundled_only();
+		let font = catalog.resolve_font(&FontSpec::default());
+		let font = font.data.font_ref().unwrap();
+		let any_smcp = font
+			.gsub()
+			.ok()
+			.and_then(|gsub| gsub.feature_list().ok())
+			.is_some_and(|list| {
+				list.feature_records()
+					.iter()
+					.any(|record| record.feature_tag().to_be_bytes() == *b"smcp")
+			});
+		// Script-aware lookup never finds a feature the font does not have at all, and an
+		// unknown script falls back to DFLT / latn like the shaper.
+		let latin = has_gsub_feature(&font, *b"latn", *b"smcp");
+		assert!(any_smcp || !latin);
+		let fallback = [*b"DFLT", *b"dflt"]
+			.into_iter()
+			.find(|script| font_has_script(&font, *script))
+			.unwrap_or(*b"latn");
+		assert_eq!(
+			has_gsub_feature(&font, *b"zzzz", *b"smcp"),
+			has_gsub_feature(&font, fallback, *b"smcp")
+		);
+		assert!(!has_gsub_feature(&font, *b"latn", *b"zzzz"));
+		assert_eq!(small_caps_script_tag('a'), Some(*b"latn"));
+		assert_eq!(small_caps_script_tag('α'), Some(*b"grek"));
+		assert_eq!(small_caps_script_tag('д'), Some(*b"cyrl"));
+		assert_eq!(small_caps_script_tag('1'), None);
+		assert_eq!(small_caps_script_tag('あ'), None);
+	}
+
+	fn font_has_script(font: &FontRef<'_>, script: [u8; 4]) -> bool {
+		font.gsub()
+			.ok()
+			.and_then(|gsub| gsub.script_list().ok())
+			.is_some_and(|list| {
+				list.script_records()
+					.iter()
+					.any(|record| record.script_tag().to_be_bytes() == script)
+			})
 	}
 }
