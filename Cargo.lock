@@ -3287,6 +3287,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nade_typography"
+version = "0.0.1"
+dependencies = [
+ "fontdb",
+ "log",
+ "nade_core",
+ "serde",
+ "serde_json",
+ "skrifa 0.44.0",
+]
+
+[[package]]
 name = "nade_viewer_panel"
 version = "0.0.1"
 dependencies = [

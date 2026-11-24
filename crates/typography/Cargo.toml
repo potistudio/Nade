@@ -1,0 +1,20 @@
+[package]
+name = "nade_typography"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fontdb = "0.23.0"
+log.workspace = true
+nade_core.workspace = true
+serde.workspace = true
+skrifa = "0.44.0"
+
+[dev-dependencies]
+serde_json = "1.0.149"
