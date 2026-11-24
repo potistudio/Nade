@@ -2,8 +2,10 @@
 //! composited onto the canvas.
 
 use image::RgbaImage;
-use nade_text_render::{GlyphMaskCache, TextLayer, render_text_layer_cached};
-use nade_typography::{EvaluatedText, FontCatalog, Rect, TextDocument, TextLayoutCache, WHITE};
+use nade_core::BlendMode;
+use nade_effects::{EffectContext, Surface};
+use nade_text_render::{GlyphMaskCache, TextLayer, render_text_coverage, render_text_layer_cached};
+use nade_typography::{EvaluatedText, FontCatalog, Rect, TextDocument, TextLayoutCache, TextPaintList, WHITE};
 use rayon::prelude::*;
 
 use crate::compositor::{self, Paint};
@@ -35,11 +37,16 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 
 /// Draws a text layer; `paint.matrix` maps layer px to canvas px.
 ///
-/// [`nade_text_render::render_text_layer`] paints the background box, strokes, fill and decorations into one
-/// tight premultiplied offscreen covering just the visible part of the text, which is then
-/// blended onto the canvas once with `paint.opacity` and `paint.blend`. Overlapping glyphs,
-/// strokes and boxes therefore never darken each other when the layer is semi-transparent or
-/// uses a blend mode.
+/// The text is drawn as its [`TextPaintList`]. A text that is one plain node (no span or
+/// glyph effects) takes the fast path: [`nade_text_render::render_text_layer`] paints the
+/// background box, strokes, fill and decorations into one tight premultiplied offscreen
+/// covering just the visible part of the text, which is then blended onto the canvas once with
+/// `paint.opacity` and `paint.blend`. Overlapping glyphs, strokes and boxes therefore never
+/// darken each other when the layer is semi-transparent or uses a blend mode.
+///
+/// Otherwise every node's coverage is rendered on its own, run through the node's effects
+/// (`effect_scale` and `time` as for layer effects) and composited into a canvas sized group,
+/// which is then blended onto the canvas like the fast path's offscreen.
 ///
 /// The layout comes from `layouts` and glyph outlines / masks from `masks`, so a layer that
 /// only moves, fades or changes its appearance is neither re-shaped nor re-rasterized.
@@ -49,6 +56,8 @@ pub(crate) fn draw_text(
 	paint: &Paint,
 	layouts: &TextLayoutCache,
 	masks: &GlyphMaskCache,
+	effect_scale: f32,
+	time: f32,
 ) {
 	let opacity = paint.opacity.clamp(0.0, 1.0);
 	if opacity <= 0.0 {
@@ -60,14 +69,110 @@ pub(crate) fn draw_text(
 	}
 	let layout = layouts.get_or_layout(evaluated, FontCatalog::global());
 	let canvas = [image.width(), image.height()];
-	let Some(layer) = render_text_layer_cached(&layout, evaluated, &paint.matrix, canvas, Some(masks)) else {
+	let list = TextPaintList::new(&layout, evaluated);
+	if list.is_single_plain() {
+		let Some(layer) = render_text_layer_cached(&layout, evaluated, &paint.matrix, canvas, Some(masks)) else {
+			return;
+		};
+		blend_onto(image, &layer, opacity, paint.blend);
 		return;
+	}
+	let ctx = EffectContext {
+		scale: effect_scale,
+		time,
+		width: canvas[0] as usize,
+		height: canvas[1] as usize,
 	};
-	blend_onto(image, &layer, opacity, paint.blend);
+	let mut group = Surface::new(ctx.width, ctx.height);
+	for node in &list.nodes {
+		let matrix = paint.matrix.then_apply(node.transform);
+		let Some(layer) = render_text_coverage(&layout, evaluated, &node.coverage, &matrix, canvas, Some(masks)) else {
+			continue;
+		};
+		if node.effects.is_empty() {
+			blend_layer(&mut group, &layer, node.opacity, node.blend);
+			continue;
+		}
+		let mut surface = Surface::new(ctx.width, ctx.height);
+		place(&mut surface, &layer);
+		nade_effects::apply_stack(&mut surface, &node.effects, &ctx);
+		blend_surface(&mut group, &surface, node.opacity, node.blend);
+	}
+	compositor::composite_surface(image, &group, paint);
+}
+
+/// Copies the offscreen into its place on a canvas sized surface.
+fn place(surface: &mut Surface, layer: &TextLayer) {
+	let width = surface.width;
+	surface
+		.pixels
+		.par_chunks_mut(width.max(1))
+		.enumerate()
+		.for_each(|(y, row)| {
+			for (x, pixel) in row.iter_mut().enumerate() {
+				*pixel = layer.pixel(x as i32, y as i32);
+			}
+		});
+}
+
+/// Blends a node's offscreen into the group.
+fn blend_layer(group: &mut Surface, layer: &TextLayer, opacity: f32, blend: BlendMode) {
+	let opacity = opacity.clamp(0.0, 1.0);
+	let width = group.width;
+	group
+		.pixels
+		.par_chunks_mut(width.max(1))
+		.enumerate()
+		.for_each(|(y, row)| {
+			for (x, pixel) in row.iter_mut().enumerate() {
+				blend_pixel(pixel, layer.pixel(x as i32, y as i32).map(|c| c * opacity), blend);
+			}
+		});
+}
+
+/// Blends a node's (effected) surface into the group.
+fn blend_surface(group: &mut Surface, surface: &Surface, opacity: f32, blend: BlendMode) {
+	let opacity = opacity.clamp(0.0, 1.0);
+	group
+		.pixels
+		.par_iter_mut()
+		.zip(surface.pixels.par_iter())
+		.for_each(|(pixel, source)| {
+			let alpha = source[3].clamp(0.0, 1.0);
+			let source = [
+				source[0].clamp(0.0, alpha),
+				source[1].clamp(0.0, alpha),
+				source[2].clamp(0.0, alpha),
+				alpha,
+			];
+			blend_pixel(pixel, source.map(|c| c * opacity), blend);
+		});
+}
+
+/// [`compositor::composite`] on premultiplied float pixels.
+fn blend_pixel(pixel: &mut [f32; 4], source: [f32; 4], blend: BlendMode) {
+	let sa = source[3].clamp(0.0, 1.0);
+	if sa <= 0.0 {
+		return;
+	}
+	let ba = pixel[3];
+	let keep = 1.0 - sa;
+	for channel in 0..3 {
+		let (cs, cb) = (source[channel], pixel[channel]);
+		pixel[channel] = match blend {
+			BlendMode::Normal => cs + cb * keep,
+			mode => {
+				let straight_b = if ba > 0.0 { (cb / ba).min(1.0) } else { 0.0 };
+				let straight_s = (cs / sa).min(1.0);
+				cs * (1.0 - ba) + cb * keep + sa * ba * mode.channel(straight_b, straight_s)
+			}
+		};
+	}
+	pixel[3] = sa + ba * keep;
 }
 
 /// Blends the offscreen onto the canvas with the layer opacity and blend mode.
-fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: nade_core::BlendMode) {
+fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: BlendMode) {
 	if layer.left < 0 || layer.top < 0 || layer.width == 0 {
 		return;
 	}

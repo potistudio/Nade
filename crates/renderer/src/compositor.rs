@@ -95,7 +95,15 @@ impl Compositor {
 	fn draw_content(&mut self, image: &mut RgbaImage, layer: &SceneLayer, paint: &Paint) {
 		let paint = *paint;
 		match &layer.kind {
-			LayerKind::Text(text) => crate::draw_text(image, text, &paint, &self.text_layouts, &self.glyph_masks),
+			LayerKind::Text(text) => crate::draw_text(
+				image,
+				text,
+				&paint,
+				&self.text_layouts,
+				&self.glyph_masks,
+				layer.effect_scale,
+				layer.time,
+			),
 			LayerKind::Solid { size, color } => draw_solid(image, &paint, *size, *color),
 			LayerKind::Still { path, size } => {
 				if let Some(picture) = self.media.still(path, layer.matrix.max_scale()) {
@@ -159,7 +167,7 @@ pub(crate) fn composite(pixel: &mut [u8], source: [f32; 4], blend: BlendMode) {
 }
 
 /// Blend a canvas-sized effect result onto the canvas.
-fn composite_surface(image: &mut RgbaImage, surface: &Surface, paint: &Paint) {
+pub(crate) fn composite_surface(image: &mut RgbaImage, surface: &Surface, paint: &Paint) {
 	let opacity = paint.opacity.clamp(0.0, 1.0);
 	if opacity <= 0.0 {
 		return;

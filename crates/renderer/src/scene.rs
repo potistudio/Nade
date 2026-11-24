@@ -60,7 +60,9 @@ pub enum LayerKind {
 	Nested { scene: Box<Scene>, size: [f32; 2] },
 }
 
-/// One drawable layer, already evaluated at the frame time.
+/// One drawable layer, already evaluated at the frame time: the layer node of the render graph.
+/// Its content is drawn (a text through its own paint nodes and their effects), then its
+/// `effects` stack runs on the result before it composites with `opacity` and `blend`.
 #[derive(Debug, Clone)]
 pub struct SceneLayer {
 	/// Layer space (origin at the layer center, layer pixels) → output pixels.
