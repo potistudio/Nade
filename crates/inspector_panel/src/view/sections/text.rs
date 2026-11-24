@@ -12,7 +12,7 @@ use nade_constants::style::{
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
-	BlockAlign, BoxMode, CharacterStyle, LineBreakMode, LineHeightMode, OverflowMode, TextAlign, TextDocument,
+	BlockAlign, BoxMode, CharacterStyle, FontTag, LineBreakMode, LineHeightMode, OverflowMode, TextAlign, TextDocument,
 	TextOrientation, TextPropertyChannel, TextStylePreset, TextTransform, VariableAxisInfo, WritingMode,
 };
 use std::fmt;
@@ -89,7 +89,7 @@ pub(crate) fn text_rows<'a>(
 		groups[0].push(selection_row(document, range.clone()));
 	}
 	groups.extend([
-		font_rows(style, ui),
+		font_rows(document, style, time, keyframed, ui),
 		metric_rows(document, style, time, keyframed),
 		layout_rows(document, style),
 		character_rows(style),
@@ -487,10 +487,16 @@ fn selection_row<'a>(document: &TextDocument, range: Range<usize>) -> Element<'a
 }
 
 // ---------------------------------------------------------------------------
-// Font family / style
+// Font family / weight / italic
 // ---------------------------------------------------------------------------
 
-fn font_rows<'a>(style: &CharacterStyle, ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
+fn font_rows<'a>(
+	document: &TextDocument,
+	style: &CharacterStyle,
+	time: f32,
+	keyframed: bool,
+	ui: &'a InspectorUi,
+) -> Vec<Element<'a, InspectorMessage>> {
 	let spec = &style.font;
 	let info = ui.font_info(spec);
 
@@ -506,31 +512,6 @@ fn font_rows<'a>(style: &CharacterStyle, ui: &'a InspectorUi) -> Vec<Element<'a,
 	.style(widgets::pick_list)
 	.menu_style(widgets::menu);
 
-	let mut family_row = row![family].spacing(SPACE_2).align_y(Alignment::Center);
-	if info.is_missing {
-		family_row = family_row.push(missing_badge());
-	}
-
-	let search = text_input("Filter fonts…", &ui.font_search)
-		.on_input(|search| msg(TextEdit::SetFontSearch(search)))
-		.size(FONT_UI)
-		.line_height(control_line_height())
-		.padding([SPACE_1, 8.0])
-		.width(Length::Fill)
-		.style(widgets::search_input);
-	let count = ui_label(format!("{}", families.len()), FONT_TINY).color(TEXT_MUTED_COLOR);
-	let search_row = row![search, count].spacing(SPACE_2).align_y(Alignment::Center);
-
-	let weights: Vec<WeightChoice> = info.weights.iter().copied().map(WeightChoice).collect();
-	let weight = pick_list(weights, Some(WeightChoice(spec.clamped_weight())), |choice| {
-		msg(TextEdit::SetFontWeight(choice.0))
-	})
-	.text_size(FONT_UI)
-	.text_line_height(control_line_height())
-	.padding([SPACE_1, 8.0])
-	.width(Length::Fill)
-	.style(widgets::pick_list)
-	.menu_style(widgets::menu);
 	let italic_label = ui_label("I", FONT_UI + 1.0).font(Font {
 		style: font::Style::Italic,
 		weight: font::Weight::Semibold,
@@ -547,13 +528,77 @@ fn font_rows<'a>(style: &CharacterStyle, ui: &'a InspectorUi) -> Vec<Element<'a,
 		tooltip::Position::Top,
 	);
 
+	let mut family_row = row![family, italic].spacing(SPACE_2).align_y(Alignment::Center);
+	if info.is_missing {
+		family_row = family_row.push(missing_badge());
+	}
+
+	let search = text_input("Filter fonts…", &ui.font_search)
+		.on_input(|search| msg(TextEdit::SetFontSearch(search)))
+		.size(FONT_UI)
+		.line_height(control_line_height())
+		.padding([SPACE_1, 8.0])
+		.width(Length::Fill)
+		.style(widgets::search_input);
+	let count = ui_label(format!("{}", families.len()), FONT_TINY).color(TEXT_MUTED_COLOR);
+	let search_row = row![search, count].spacing(SPACE_2).align_y(Alignment::Center);
+
+	// Weight is one concept: static faces pick a named weight, variable faces drag `wght`.
+	// Either way the key cluster keys the same axis, and the Variable group never repeats it.
+	let weight_row = match &info.weight_axis {
+		Some(axis) => {
+			let (value, key_state) = axis_readout(document, axis, style, time, keyframed);
+			let wide = axis.max_value - axis.min_value > 50.0;
+			let (step, precision) = if wide { (1.0, 0) } else { (0.1, 1) };
+			let rail = slider(axis.min_value..=axis.max_value, value, |value| {
+				msg(TextEdit::SetVariationAxis {
+					tag: FontTag::WEIGHT,
+					value,
+				})
+			})
+			.step(step)
+			.height(CONTROL_CONTENT_HEIGHT)
+			.width(Length::Fill)
+			.style(widgets::slider);
+			let field = number_field(value, |value| {
+				msg(TextEdit::SetVariationAxis {
+					tag: FontTag::WEIGHT,
+					value,
+				})
+			})
+			.default_value(axis.default_value)
+			.step(step)
+			.precision(precision)
+			.width(AXIS_FIELD_WIDTH)
+			.key_state(key_state);
+			property_row(
+				document,
+				TextPropertyKeyGroup::Variation(FontTag::WEIGHT),
+				time,
+				keyframed,
+				"Weight",
+				row![rail, field].spacing(SPACE_2).align_y(Alignment::Center).into(),
+			)
+		}
+		None => {
+			let weights: Vec<WeightChoice> = info.weights.iter().copied().map(WeightChoice).collect();
+			let weight = pick_list(weights, Some(WeightChoice(spec.clamped_weight())), |choice| {
+				msg(TextEdit::SetFontWeight(choice.0))
+			})
+			.text_size(FONT_UI)
+			.text_line_height(control_line_height())
+			.padding([SPACE_1, 8.0])
+			.width(Length::Fill)
+			.style(widgets::pick_list)
+			.menu_style(widgets::menu);
+			labelled("Weight", weight.into())
+		}
+	};
+
 	vec![
 		labelled("Font", family_row.into()),
 		labelled("", search_row.into()),
-		labelled(
-			"Style",
-			row![weight, italic].spacing(SPACE_2).align_y(Alignment::Center).into(),
-		),
+		weight_row,
 	]
 }
 

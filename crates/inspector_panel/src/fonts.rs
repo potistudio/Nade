@@ -14,8 +14,11 @@ pub(crate) struct FontFaceInfo {
 	pub is_missing: bool,
 	/// Weights offered by the weight picker, ascending.
 	pub weights: Vec<u16>,
-	/// User-facing variable axes (hidden axes are dropped).
+	/// User-facing variable axes other than `wght` (hidden axes are dropped): the weight row
+	/// edits the weight axis itself, so listing it here would duplicate the control.
 	pub axes: Vec<VariableAxisInfo>,
+	/// The `wght` axis when the face is variable; the weight row shows a slider for it.
+	pub weight_axis: Option<VariableAxisInfo>,
 }
 
 impl FontFaceInfo {
@@ -28,33 +31,29 @@ impl FontFaceInfo {
 		} else {
 			catalog.variants_for_family(&spec.family)
 		};
-		let axes: Vec<VariableAxisInfo> = catalog
+		let mut axes: Vec<VariableAxisInfo> = catalog
 			.variable_axes(spec)
 			.into_iter()
 			.filter(|axis| !axis.hidden && axis.max_value > axis.min_value)
 			.collect();
-		let weight_axis = axes.iter().find(|axis| axis.tag == FontTag::WEIGHT);
+		let weight_axis = axes
+			.iter()
+			.position(|axis| axis.tag == FontTag::WEIGHT)
+			.map(|index| axes.remove(index));
 		Self {
 			is_missing: resolved.is_missing,
-			weights: weight_options(&variants, weight_axis, spec.clamped_weight()),
+			weights: weight_options(&variants, spec.clamped_weight()),
 			axes,
+			weight_axis,
 		}
 	}
 }
 
-/// Weights for the picker: the family's faces, the standard CSS steps for variable or unknown
-/// families, always including `current` so the picker shows the selection.
-pub(crate) fn weight_options(
-	variants: &[FontVariantInfo],
-	weight_axis: Option<&VariableAxisInfo>,
-	current: u16,
-) -> Vec<u16> {
-	let mut weights: Vec<u16> = match weight_axis {
-		Some(axis) => standard_weights()
-			.filter(|weight| (axis.min_value..=axis.max_value).contains(&f32::from(*weight)))
-			.collect(),
-		None => variants.iter().map(|variant| variant.weight).collect(),
-	};
+/// Weights for the picker: the family's faces, the standard CSS steps for unknown families,
+/// always including `current` so the picker shows the selection. Variable faces use the weight
+/// slider instead, so only static faces reach this list.
+pub(crate) fn weight_options(variants: &[FontVariantInfo], current: u16) -> Vec<u16> {
+	let mut weights: Vec<u16> = variants.iter().map(|variant| variant.weight).collect();
 	if weights.is_empty() {
 		weights = standard_weights().collect();
 	}
@@ -220,24 +219,11 @@ mod tests {
 	}
 
 	#[test]
-	fn weight_options_cover_faces_axes_and_current() {
+	fn weight_options_cover_faces_and_current() {
 		let faces = [variant(400, false), variant(700, false), variant(700, true)];
-		assert_eq!(weight_options(&faces, None, 400), vec![400, 700]);
-		assert_eq!(weight_options(&faces, None, 550), vec![400, 550, 700]);
-		assert_eq!(weight_options(&[], None, 400).len(), 9);
-
-		let axis = VariableAxisInfo {
-			tag: FontTag::WEIGHT,
-			name: "Weight".to_string(),
-			min_value: 300.0,
-			default_value: 400.0,
-			max_value: 800.0,
-			hidden: false,
-		};
-		assert_eq!(
-			weight_options(&faces, Some(&axis), 400),
-			vec![300, 400, 500, 600, 700, 800]
-		);
+		assert_eq!(weight_options(&faces, 400), vec![400, 700]);
+		assert_eq!(weight_options(&faces, 550), vec![400, 550, 700]);
+		assert_eq!(weight_options(&[], 400).len(), 9);
 	}
 
 	#[test]
