@@ -2,9 +2,9 @@
 
 ## 状態
 
-設計合意済み（実装前）。本文書は、テキストのペイントとエフェクトの責務を分離し、
-グリフ単位・スパン単位の任意エフェクトを可能にするための目標構造を定義する。
-現行の `nade_typography::rasterizer` は移行完了までの暫定配置とする。
+実装済み（Phase 1〜5）。本文書は、テキストのペイントとエフェクトの責務を分離し、
+グリフ単位・スパン単位の任意エフェクトを可能にするための構造を定義する。
+実装で確定した事項は [8. 実装メモ](#8-実装メモ) にまとめる。
 
 ## 1. 背景
 
@@ -81,17 +81,18 @@ Renderer:
 
 ```text
 nade_core
-  ├─ nade_effect_model   EffectKind / EffectStack / EvaluatedEffect
-  ├─ nade_typography     TextDocument / EvaluatedText / TextLayout / TextPaintList
-  │    └─ nade_domain    Project / Instance / LayerEffect
-  ├─ nade_effects        Surface に対するエフェクト実行
-  └─ nade_renderer       Coverage ラスタライズ / Paint / Effects / 合成
+  ├─ nade_effect_model   EffectKind / LayerEffect / EffectStack / EvaluatedEffect
+  │    ├─ nade_effects   Surface に対するエフェクト実行
+  │    └─ nade_typography  TextDocument / EvaluatedText / TextLayout / TextPaintList
+  │         ├─ nade_domain       Project / Instance（EffectStack を保持）
+  │         └─ nade_text_render  Coverage ラスタライズ / Paint / TextLayer / GlyphMaskCache
+  └─ nade_renderer       PaintNode ごとの描画 / Effects / 合成
 ```
 
 ### 3.2 変更点
 
 - `nade_typography::rasterizer`、`TextLayer`、`GlyphMaskCache` を
-  `nade_renderer`（または `nade_text_render`）へ移す。
+  `nade_text_render` へ移す（`nade_renderer` が利用する）。
 - `EffectKind` / `EffectStack` / `EvaluatedEffect` を `nade_domain` から
   下位の `nade_effect_model` へ移す。
 - `nade_effects` は Surface 処理専用とし、テキストやドメインに依存しない。
@@ -147,3 +148,61 @@ nade_core
   テキストラスタライザを兼ねることになる。Coverage の所有は Renderer に置く。
 - **レイヤーエフェクトの延長でテキストエフェクトを表現する**: エフェクト対象がレイヤー単位に
   固定され、グリフ / スパン単位の自由度を提供できない。
+
+## 8. 実装メモ
+
+### 8.1 クレート
+
+- ラスタライザは新設の `nade_text_render` に置いた。ピクセルテストが大きいため
+  `nade_renderer` から独立させ、`nade_renderer` はそれを呼ぶ合成側に徹する。
+- 汎用 LRU は `nade_typography::lru` として公開し、`TextLayoutCache` と
+  `nade_text_render::GlyphMaskCache` が共有する。
+- `nade_effect_model` は `EffectStack`（ID 採番・並べ替え・評価）を持つ。
+  `Instance::effects` も `EffectStack` で、`Vec<LayerEffect>` と同じ形でシリアライズする。
+  `nade_domain` は互換のため型を再エクスポートする。
+
+### 8.2 レンダーノード
+
+- `PaintNode` は `coverage: TextCoverage`（クラスタ選択＋背景ボックスを描くか）、
+  `effects`、`transform`、`opacity`、`blend` を持つ。Paint は独立フィールドにせず、
+  `EvaluatedText` の `TextAppearance`（スパン上書き・アニメーター込み）を参照する。
+- Coverage の GlyphRun / ExpandedOutline / Line は選択クラスタのグリフ・ストローク・装飾、
+  Box は背景ボックスに対応する。グラデーションはテキスト全体基準のままなので、
+  ノードを跨いでも連続する。
+- レイヤーノードは `nade_renderer::SceneLayer` で、その `effects` がレイヤーエフェクト。
+
+### 8.3 バッチ規則（6 章「バッチ粒度」の決定）
+
+`TextPaintList::new` はクラスタを有効なエフェクトスタックで分ける。
+
+- エフェクトの無いクラスタと背景ボックス: 最下層の素のノード 1 つ。
+  エフェクトの無いテキストは素のノード 1 つだけになり、従来の高速パスで描かれる。
+- `TextEffectScope::Span`: 同じスタックを持つクラスタは離れていても 1 ノードにまとめる。
+- `TextEffectScope::Glyph`: クラスタごとに 1 ノード。
+- エフェクトノードは先頭クラスタ順に重ね、ノード内は従来の 5 パス合成、
+  ノード間は各ノードの不透明度・描画モードで float のグループへ合成し、
+  グループをレイヤーの不透明度・描画モードでキャンバスへ合成する。
+
+### 8.4 データモデル
+
+- `CharacterStyle` / `CharacterStylePatch` に `effects: EffectStack` と
+  `effect_scope: TextEffectScope` を追加した。空・既定値はシリアライズしない。
+- エフェクトはレイアウトに影響しない。`LayoutCacheKey` に含めず、エフェクトだけが
+  異なるスタイル区間は 1 つのシェーピングランとして扱う（カーニング・合字が切れない）。
+- プロジェクト形式を 4 に上げた。形式 3 以前は空のスタックとして読み、
+  旧バージョンは形式 4 を拒否する（テキストエフェクトを黙って捨てない）。
+
+### 8.5 UI
+
+- インスペクタの Effects セクションに Target（Layer / Text Span / Glyph）を追加した。
+  テキスト対象は選択範囲があればそのスパン、無ければテキスト全体（既定スタイル）を編集する。
+- 編集は通常の Undo チェックポイントに乗る。
+- テキストエフェクトは当面静的で、キーフレーム操作は拒否する
+  （キーがタイムライン上のレイヤー移動に追従しないため。6 章のアニメーション駆動は未決のまま）。
+
+### 8.6 残課題
+
+- エフェクト付きノードはキャンバス全体の `Surface` で処理する。
+  余白付きの局所 Surface（6 章「Surface 余白と描画境界」）は未実装で、
+  グリフ単位エフェクトを多数のグリフへ掛けると重い。
+- Fill / Stroke を別ノードに分けるかは未決のまま（現状は同一ノード）。
