@@ -8,7 +8,7 @@ use iced::{Alignment, Element, Font, Length, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
-	TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR_INVERTED, TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	SPACE_4, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR_INVERTED, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
@@ -99,6 +99,9 @@ pub(crate) fn text_rows<'a>(
 	if !axes.is_empty() {
 		groups.push(axes);
 	}
+	// Synthetic styling is not a font feature, so it follows every font-backed control and
+	// gets its own captioned group.
+	groups.push(synthetic_rows(style));
 	groups.extend(appearance_groups(
 		document,
 		&style.decoration,
@@ -971,6 +974,35 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 		.step(0.5)
 		.precision(1);
 
+	let transform = style.text_transform;
+	let case = pick_list(
+		[
+			TextTransform::None,
+			TextTransform::Uppercase,
+			TextTransform::Lowercase,
+			TextTransform::SmallCaps,
+		]
+		.map(TransformChoice),
+		Some(TransformChoice(transform)),
+		|choice| msg(TextEdit::SetTextTransform(choice.0)),
+	)
+	.text_size(FONT_UI)
+	.text_line_height(control_line_height())
+	.padding([SPACE_1, 8.0])
+	.width(Length::Fill)
+	.style(widgets::pick_list)
+	.menu_style(widgets::menu);
+
+	vec![
+		labelled("Scale", scale.into()),
+		labelled("Baseline", baseline.into()),
+		labelled("Case", case.into()),
+	]
+}
+
+/// Synthetic bold / slant: Nade expands or shears the outlines after shaping. Separated from
+/// the font rows and captioned so it never reads as a font-provided style or feature.
+fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let bold_active = style.faux_bold > 0.0;
 	let faux_bold = if bold_active {
 		0.0
@@ -998,31 +1030,14 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 		.step(0.5)
 		.precision(1);
 	let faux = row![bold, slant].spacing(SPACE_2).align_y(Alignment::Center);
-
-	let transform = style.text_transform;
-	let case = pick_list(
-		[
-			TextTransform::None,
-			TextTransform::Uppercase,
-			TextTransform::Lowercase,
-			TextTransform::SmallCaps,
-		]
-		.map(TransformChoice),
-		Some(TransformChoice(transform)),
-		|choice| msg(TextEdit::SetTextTransform(choice.0)),
-	)
-	.text_size(FONT_UI)
-	.text_line_height(control_line_height())
-	.padding([SPACE_1, 8.0])
-	.width(Length::Fill)
-	.style(widgets::pick_list)
-	.menu_style(widgets::menu);
+	let caption = ui_label("not part of the font", FONT_TINY)
+		.color(TEXT_MUTED_COLOR)
+		.width(Length::Fill);
 
 	vec![
-		labelled("Scale", scale.into()),
-		labelled("Baseline", baseline.into()),
+		Space::new().height(SPACE_4).into(),
+		labelled("Synthetic", caption.into()),
 		labelled("Faux", faux.into()),
-		labelled("Case", case.into()),
 	]
 }
 
