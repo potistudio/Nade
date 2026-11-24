@@ -7,7 +7,8 @@
 //! [`interactive`] adds hit testing, carets, selection rects and cursor movement on a
 //! [`TextLayout`]; [`TextDocument`] has the matching grapheme-safe rich text editing API.
 //! [`animator`] evaluates per-character [`TextAnimator`]s on a [`TextLayout`] into per-glyph
-//! transforms, opacity and color blends.
+//! transforms, opacity and color blends. [`preset`](model::preset) holds the built-in looks and
+//! their JSON library; [`srt`] parses `.srt` subtitles into cues, clips or a source text track.
 
 pub mod animator;
 pub mod font_catalog;
@@ -16,6 +17,7 @@ pub mod layout;
 pub mod model;
 pub mod rasterizer;
 pub mod shaper;
+pub mod srt;
 
 pub use animator::{
 	ColorBlend, GlyphEvalTransform, MAX_SKEW_DEG, TargetBlend, TextAnimatorPreset, WidthBlend, animate_layout,
@@ -34,3 +36,4 @@ pub use rasterizer::{
 	GlyphMask, MaskStyle, TextLayer, composite_mask, glyph_outline, rasterize_glyph_mask, rasterize_text_to_rgba,
 	render_text_layer,
 };
+pub use srt::{SubtitleClip, SubtitleCue, cues_to_clips, cues_to_source_text_document, parse_srt};

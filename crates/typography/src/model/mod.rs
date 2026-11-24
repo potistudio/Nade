@@ -28,7 +28,11 @@ pub use font::{
 pub use paragraph::{
 	BlockAlign, BoxMode, LineBreakMode, LineHeightMode, OverflowMode, ParagraphStyle, TextAlign, WritingMode,
 };
-pub use preset::{ParagraphStyleSubset, TextStylePreset};
+pub use preset::{
+	CLEAN_SUBTITLE_PRESET, MINIMAL_TITLE_PRESET, ParagraphStyleSubset, TextStylePreset, VARIETY_DOUBLE_STROKE_PRESET,
+	VERTICAL_CINEMA_PRESET, builtin_preset, builtin_presets, clean_subtitle_preset, load_presets_from_dir,
+	minimal_title_preset, preset_filename, variety_double_stroke_preset, vertical_cinema_preset,
+};
 pub use rich_text::{
 	KerningOverride, StyleSpan, ceil_grapheme_boundary, coalesce_spans, flatten_spans, floor_grapheme_boundary,
 	is_grapheme_boundary, kerning_at, next_grapheme_boundary, next_word_boundary, normalize_kerning, normalize_spans,
