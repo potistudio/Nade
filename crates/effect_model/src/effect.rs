@@ -1,4 +1,4 @@
-//! Layer effects (After Effects style effect stack).
+//! Effect kinds, parameters and animatable effect instances (After Effects style).
 //!
 //! An effect is a [`EffectKind`] plus one animatable scalar per parameter
 //! slot. Vector parameters (points, colors) span several consecutive slots so
@@ -610,10 +610,10 @@ impl std::fmt::Display for EffectKind {
 	}
 }
 
-/// An effect applied to a layer.
+/// One effect of an [`EffectStack`](crate::EffectStack): a layer's, a text span's or a glyph's.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayerEffect {
-	/// Unique within its layer (stable across reordering).
+	/// Unique within its stack (stable across reordering).
 	pub id: u32,
 	pub kind: EffectKind,
 	/// The "fx" switch.

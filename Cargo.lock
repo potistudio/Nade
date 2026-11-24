@@ -3173,7 +3173,17 @@ name = "nade_domain"
 version = "0.0.1"
 dependencies = [
  "nade_core",
+ "nade_effect_model",
  "nade_typography",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nade_effect_model"
+version = "0.0.1"
+dependencies = [
+ "nade_core",
  "serde",
  "serde_json",
 ]
@@ -3184,7 +3194,7 @@ version = "0.0.1"
 dependencies = [
  "log",
  "nade_core",
- "nade_domain",
+ "nade_effect_model",
  "rayon",
 ]
 

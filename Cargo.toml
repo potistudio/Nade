@@ -56,6 +56,7 @@ nade_constants = { path = "crates/constants" }
 nade_core = { path = "crates/core" }
 nade_curve_editor_panel = { path = "crates/curve_editor_panel" }
 nade_domain = { path = "crates/domain" }
+nade_effect_model = { path = "crates/effect_model" }
 nade_effects = { path = "crates/effects" }
 nade_encoder = { path = "crates/encoder" }
 nade_engine = { path = "crates/engine" }

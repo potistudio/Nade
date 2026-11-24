@@ -2,7 +2,7 @@ use nade_core::{AnimationCurve, AssetId, BlendMode, CompositionId, MediaInfo, No
 use nade_typography::{FillStyle, TextDocument, TextKeyRef};
 use std::path::PathBuf;
 
-use crate::effect::{EffectKind, EvaluatedEffect, LayerEffect};
+use nade_effect_model::{EffectKind, EffectStack, EvaluatedEffect, LayerEffect};
 
 /// A scalar channel of an instance transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,17 +225,6 @@ pub enum InstanceContent {
 	Media(MediaSource),
 	/// 別のコンポジション（ネスト / プリコンポーズ）
 	Composition(CompositionId),
-}
-
-/// One past the largest id in `ids`, or the lowest unused id once that would overflow `u32`.
-fn next_free_id(ids: impl Iterator<Item = u32> + Clone) -> u32 {
-	match ids.clone().max() {
-		None => 0,
-		Some(max) => max.checked_add(1).unwrap_or_else(|| {
-			let used: std::collections::HashSet<u32> = ids.collect();
-			(0..u32::MAX).find(|id| !used.contains(id)).unwrap_or(u32::MAX)
-		}),
-	}
 }
 
 /// On-disk shape of [`InstanceContent`]: identical to the serialized form except that `Text`
@@ -499,7 +488,7 @@ pub struct Instance {
 
 	/// Effect stack, applied top to bottom before compositing.
 	#[serde(default)]
-	pub effects: Vec<LayerEffect>,
+	pub effects: EffectStack,
 }
 
 impl Instance {
@@ -518,7 +507,7 @@ impl Instance {
 			content: InstanceContent::default(),
 			parent: None,
 			blend_mode: BlendMode::Normal,
-			effects: Vec::new(),
+			effects: EffectStack::new(),
 		}
 	}
 
@@ -600,9 +589,7 @@ impl Instance {
 		let delta = start - self.start_time;
 		self.start_time = start;
 		self.animation.shift(delta);
-		for effect in &mut self.effects {
-			effect.shift(delta);
-		}
+		self.effects.shift(delta);
 		if let Some(document) = self.content.text_document_mut() {
 			document.shift_times(delta);
 		}
@@ -610,48 +597,30 @@ impl Instance {
 
 	/// Append `kind` to the effect stack. Returns the new effect's id.
 	pub fn add_effect(&mut self, kind: EffectKind) -> u32 {
-		let id = next_free_id(self.effects.iter().map(|effect| effect.id));
-		self.effects.push(LayerEffect::new(id, kind));
-		id
+		self.effects.add(kind)
 	}
 
 	pub fn effect(&self, id: u32) -> Option<&LayerEffect> {
-		self.effects.iter().find(|effect| effect.id == id)
+		self.effects.get(id)
 	}
 
 	pub fn effect_mut(&mut self, id: u32) -> Option<&mut LayerEffect> {
-		self.effects.iter_mut().find(|effect| effect.id == id)
+		self.effects.get_mut(id)
 	}
 
 	/// Remove an effect. Returns `false` when it does not exist.
 	pub fn remove_effect(&mut self, id: u32) -> bool {
-		let before = self.effects.len();
-		self.effects.retain(|effect| effect.id != id);
-		self.effects.len() != before
+		self.effects.remove(id)
 	}
 
 	/// Move an effect one step up (earlier) or down the stack.
 	pub fn move_effect(&mut self, id: u32, up: bool) -> bool {
-		let Some(index) = self.effects.iter().position(|effect| effect.id == id) else {
-			return false;
-		};
-		let target = if up { index.checked_sub(1) } else { Some(index + 1) };
-		match target {
-			Some(target) if target < self.effects.len() => {
-				self.effects.swap(index, target);
-				true
-			}
-			_ => false,
-		}
+		self.effects.move_by_one(id, up)
 	}
 
 	/// Enabled effects evaluated at `time`, in stack order.
 	pub fn effects_at(&self, time: f32) -> Vec<EvaluatedEffect> {
-		self.effects
-			.iter()
-			.filter(|effect| effect.enabled)
-			.map(|effect| effect.evaluate(time))
-			.collect()
+		self.effects.evaluate(time)
 	}
 
 	/// Times of every transform, effect and text key (unsorted, may repeat).
@@ -663,7 +632,7 @@ impl Instance {
 			.unwrap_or_default();
 		self.animation
 			.key_times()
-			.chain(self.effects.iter().flat_map(LayerEffect::key_times))
+			.chain(self.effects.key_times())
 			.chain(text_times)
 	}
 
@@ -683,13 +652,7 @@ impl Instance {
 			},
 			None => 0,
 		};
-		self.animation.easy_ease(time)
-			+ self
-				.effects
-				.iter_mut()
-				.map(|effect| effect.easy_ease(time))
-				.sum::<usize>()
-			+ text
+		self.animation.easy_ease(time) + self.effects.easy_ease(time) + text
 	}
 
 	/// Every key (transform, effect, text) sitting at `time`.
