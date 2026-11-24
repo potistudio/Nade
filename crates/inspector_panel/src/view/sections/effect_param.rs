@@ -92,6 +92,7 @@ pub(crate) fn effect_param_row<'a>(
 	layer: &LayerTarget<'a>,
 	effect: &'a LayerEffect,
 	param: usize,
+	keyable: bool,
 ) -> Element<'a, InspectorMessage> {
 	let time = layer.time;
 	let id = effect.id;
@@ -207,7 +208,7 @@ pub(crate) fn effect_param_row<'a>(
 		}
 	};
 
-	let keys: Element<'a, InspectorMessage> = if spec.kind.is_animatable() {
+	let keys: Element<'a, InspectorMessage> = if keyable && spec.kind.is_animatable() {
 		effect_key_cluster(effect, param, time)
 	} else {
 		Space::new().width(KEY_CLUSTER_WIDTH).into()

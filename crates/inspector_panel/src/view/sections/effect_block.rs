@@ -31,12 +31,14 @@ pub(crate) fn small_button<'a>(
 	)
 }
 
-/// One effect: header (fold, fx switch, name, order, reset, remove) and controls.
+/// One effect: header (fold, fx switch, name, order, reset, remove) and controls (with key
+/// clusters when `keyable`).
 pub(crate) fn effect_block<'a>(
 	layer: &LayerTarget<'a>,
 	effect: &'a LayerEffect,
 	index: usize,
 	count: usize,
+	keyable: bool,
 	ui: &'a InspectorUi,
 ) -> Element<'a, InspectorMessage> {
 	let id = effect.id;
@@ -135,7 +137,7 @@ pub(crate) fn effect_block<'a>(
 	let mut content = column![header].spacing(SPACE_1 + 1.0);
 	if open {
 		for (param, _) in effect.kind.params().iter().enumerate() {
-			content = content.push(effect_param_row(layer, effect, param));
+			content = content.push(effect_param_row(layer, effect, param, keyable));
 		}
 	}
 	container(content)

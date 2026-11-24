@@ -11,7 +11,7 @@ use nade_domain::MediaKind;
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
 use crate::view::header::layer_header;
-use crate::view::sections::effects::{accepts_effects, effect_rows, remove_all_effects_button};
+use crate::view::sections::effects::{accepts_effects, effect_rows, remove_all_effects_button, shown_stack};
 use crate::view::sections::footage::{fit_button, footage_rows};
 use crate::view::sections::layer::{layer_rows, open_comp_button};
 use crate::view::sections::section;
@@ -96,7 +96,7 @@ pub(crate) fn layer_view<'a>(
 	}
 
 	if accepts_effects(instance.content()) {
-		let clear = (!instance.effects.is_empty()).then(remove_all_effects_button);
+		let clear = (!shown_stack(&layer, ui).stack.is_empty()).then(remove_all_effects_button);
 		sections = sections.push(section(
 			Section::Effects,
 			Icon::Sparkle,
