@@ -3291,11 +3291,15 @@ name = "nade_typography"
 version = "0.0.1"
 dependencies = [
  "fontdb",
+ "harfrust 0.12.0",
  "log",
  "nade_core",
  "serde",
  "serde_json",
  "skrifa 0.44.0",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "zeno",
 ]
 
 [[package]]
