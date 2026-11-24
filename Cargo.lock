@@ -3320,6 +3320,7 @@ dependencies = [
  "log",
  "memmap2",
  "nade_core",
+ "nade_effect_model",
  "serde",
  "serde_json",
  "skrifa 0.44.0",
