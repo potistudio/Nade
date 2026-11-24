@@ -22,7 +22,8 @@ use crate::view::layer::layer_view;
 
 pub(crate) use labelled::{LEADING_WIDTH, keyed, labelled};
 
-pub(crate) const LABEL_WIDTH: f32 = 56.0;
+/// Wide enough for long row labels such as `Glyph Scale`.
+pub(crate) const LABEL_WIDTH: f32 = 64.0;
 /// Effect parameter names are longer than transform labels.
 pub(crate) const EFFECT_LABEL_WIDTH: f32 = 92.0;
 /// Width of the `[‹][◆][›]` key cluster.

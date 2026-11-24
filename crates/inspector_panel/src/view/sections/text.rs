@@ -993,7 +993,7 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 	.menu_style(widgets::menu);
 
 	vec![
-		labelled("Scale", scale.into()),
+		labelled("Glyph Scale", scale.into()),
 		labelled("Baseline", baseline.into()),
 		labelled("Case", case.into()),
 	]
