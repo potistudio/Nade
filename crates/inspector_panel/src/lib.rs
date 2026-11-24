@@ -9,7 +9,7 @@ mod target;
 mod view;
 
 pub use edit::{EditContext, EditOutcome, apply_layer_edit};
-pub use message::{EffectEdit, InspectorMessage, OpenTypeFeatureKind, PropertyGroup, Section, TextEdit};
+pub use message::{EffectEdit, FillKind, InspectorMessage, OpenTypeFeatureKind, PropertyGroup, Section, TextEdit};
 pub use state::InspectorUi;
 pub use target::{CompositionChoice, InspectorTarget, LayerTarget, ParentChoice};
 pub use view::view;

@@ -9,7 +9,7 @@ use crate::InspectorMessage;
 use crate::view::{LABEL_WIDTH, ROW_HEIGHT};
 
 /// Width reserved left of the label for the `[‹][◆][›]` key cluster.
-const LEADING_WIDTH: f32 = 42.0;
+pub(crate) const LEADING_WIDTH: f32 = 42.0;
 
 pub(crate) fn labelled<'a>(
 	label: impl text::IntoFragment<'a>,

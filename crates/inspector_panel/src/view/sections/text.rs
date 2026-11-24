@@ -1,5 +1,5 @@
 //! Text section: content editor, font picker, metrics, direction / alignment, OpenType
-//! features, variable axes and fill.
+//! features, variable axes and appearance (fill, strokes, background box, decorations).
 
 use iced::keyboard;
 use iced::widget::text::LineHeight;
@@ -20,7 +20,7 @@ use std::fmt;
 use crate::draggable_number::number_field;
 use crate::fonts::WeightChoice;
 use crate::state::InspectorUi;
-use crate::view::sections::fill::fill_rows;
+use crate::view::sections::text_appearance::appearance_groups;
 use crate::view::{ROW_HEIGHT, labelled, labelled_top};
 use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit};
 
@@ -70,8 +70,7 @@ pub(crate) fn text_rows<'a>(document: &'a TextDocument, ui: &'a InspectorUi) -> 
 	if !axes.is_empty() {
 		groups.push(axes);
 	}
-	// Gradient fills show their first color until the appearance inspector lands.
-	groups.push(fill_rows(document.appearance.fill.sample(0.0), ui));
+	groups.extend(appearance_groups(document, ui));
 
 	let mut rows = column![].spacing(SPACE_1 + 1.0);
 	for (index, group) in groups.into_iter().enumerate() {
@@ -720,11 +719,11 @@ fn axis_value(axis: &VariableAxisInfo, style: &CharacterStyle) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Buttons
+// Buttons (shared with the appearance rows)
 // ---------------------------------------------------------------------------
 
 /// Shrink-width toggle segment.
-fn segment<'a>(
+pub(crate) fn segment<'a>(
 	label: &'a str,
 	active: bool,
 	on_press: InspectorMessage,
@@ -734,7 +733,7 @@ fn segment<'a>(
 }
 
 /// Toggle segment sharing the row width evenly.
-fn fill_segment<'a>(
+pub(crate) fn fill_segment<'a>(
 	label: &'a str,
 	active: bool,
 	on_press: InspectorMessage,
@@ -743,7 +742,7 @@ fn fill_segment<'a>(
 	toggle_button(label, active, on_press, tip, Length::Fill)
 }
 
-fn toggle_button<'a>(
+pub(crate) fn toggle_button<'a>(
 	label: &'a str,
 	active: bool,
 	on_press: InspectorMessage,
@@ -762,7 +761,7 @@ fn toggle_button<'a>(
 	)
 }
 
-fn icon_button<'a>(glyph: Icon, tip: &'a str, on_press: InspectorMessage) -> Element<'a, InspectorMessage> {
+pub(crate) fn icon_button<'a>(glyph: Icon, tip: &'a str, on_press: InspectorMessage) -> Element<'a, InspectorMessage> {
 	widgets::tip(
 		button(button_body_center(icon(glyph, 12.0, TEXT_SECONDARY_COLOR)))
 			.padding(0)

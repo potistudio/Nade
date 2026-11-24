@@ -8,6 +8,7 @@ pub(crate) mod footage;
 pub(crate) mod layer;
 pub(crate) mod solid;
 pub(crate) mod text;
+pub(crate) mod text_appearance;
 pub(crate) mod transform;
 
 use iced::time::Instant;

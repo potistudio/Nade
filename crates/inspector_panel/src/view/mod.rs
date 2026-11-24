@@ -20,7 +20,7 @@ use crate::view::composition::composition_view;
 use crate::view::empty::empty_state;
 use crate::view::layer::layer_view;
 
-pub(crate) use labelled::{labelled, labelled_top};
+pub(crate) use labelled::{LEADING_WIDTH, labelled, labelled_top};
 
 pub(crate) const LABEL_WIDTH: f32 = 56.0;
 /// Effect parameter names are longer than transform labels.

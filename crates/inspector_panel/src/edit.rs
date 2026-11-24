@@ -2,12 +2,12 @@
 //! the panel's context, reporting what the shell should do next.
 
 use crate::fonts::closest_variant;
-use crate::message::{EffectEdit, InspectorMessage, PropertyGroup, TextEdit};
+use crate::message::{EffectEdit, FillKind, InspectorMessage, PropertyGroup, TextEdit};
 use nade_constants::icons::Icon;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
-	BoxMode, FontCatalog, FontTag, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextDocument,
-	VariableAxisInfo,
+	BLACK, BoxMode, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop, LineHeightMode, MAX_FONT_WEIGHT,
+	MIN_FONT_WEIGHT, OverflowMode, TextDocument, TextStroke, VariableAxisInfo, sample_stops,
 };
 
 /// Smallest default font size (px).
@@ -29,6 +29,19 @@ const MAX_FAUX_BOLD: f32 = 20.0;
 const MAX_FAUX_ITALIC: f32 = 45.0;
 /// Longest run of ASCII digits set tate-chu-yoko automatically.
 const MAX_AUTO_TCY_DIGITS: u8 = 4;
+/// Smallest radial gradient radius (normalized units).
+const MIN_GRADIENT_RADIUS: f32 = 0.01;
+/// Center of a gradient converted from a solid fill.
+const DEFAULT_GRADIENT_CENTER: [f32; 2] = [0.5, 0.5];
+/// Radius of a gradient converted from a solid fill.
+const DEFAULT_GRADIENT_RADIUS: f32 = 0.5;
+/// A gradient always keeps a start and an end stop.
+const MIN_GRADIENT_STOPS: usize = 2;
+/// Miter limit range (it caps the spikes of `StrokeJoin::Miter`).
+const MIN_MITER_LIMIT: f32 = 1.0;
+const MAX_MITER_LIMIT: f32 = 50.0;
+/// Background box padding sides: top, right, bottom, left.
+const BACKGROUND_PADDING_SIDES: usize = 4;
 
 /// Shell context for applying an inspector edit to a layer.
 #[derive(Debug, Clone)]
@@ -359,6 +372,143 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 			}
 		}
 		TextEdit::ResetVariationAxes => style.font.variations.clear(),
+		TextEdit::SetFillKind(kind) => {
+			document.appearance.fill = fill_of_kind(&document.appearance.fill, kind);
+		}
+		TextEdit::SetGradientAngle(angle) => {
+			if angle.is_finite()
+				&& let FillStyle::LinearGradient { angle_deg, .. } = &mut document.appearance.fill
+			{
+				*angle_deg = angle;
+			}
+		}
+		TextEdit::SetGradientCenter { x, y } => {
+			if x.is_finite()
+				&& y.is_finite()
+				&& let FillStyle::RadialGradient { center, .. } = &mut document.appearance.fill
+			{
+				*center = [x, y];
+			}
+		}
+		TextEdit::SetGradientRadius(radius) => {
+			if radius.is_finite()
+				&& let FillStyle::RadialGradient { radius: slot, .. } = &mut document.appearance.fill
+			{
+				*slot = radius.max(MIN_GRADIENT_RADIUS);
+			}
+		}
+		TextEdit::SetGradientScope(scope) => {
+			if let Some(slot) = gradient_scope_mut(&mut document.appearance.fill) {
+				*slot = scope;
+			}
+		}
+		TextEdit::SetGradientStopColor { index, color } => {
+			if let Some(stop) = gradient_stops_mut(&mut document.appearance.fill).and_then(|stops| stops.get_mut(index))
+			{
+				stop.color = clamp_color(color);
+			}
+		}
+		TextEdit::SetGradientStopOffset { index, offset } => {
+			if offset.is_finite()
+				&& let Some(stop) =
+					gradient_stops_mut(&mut document.appearance.fill).and_then(|stops| stops.get_mut(index))
+			{
+				stop.offset = offset.clamp(0.0, 1.0);
+			}
+		}
+		TextEdit::AddGradientStop => {
+			if let Some(stops) = gradient_stops_mut(&mut document.appearance.fill) {
+				insert_gradient_stop(stops);
+			}
+		}
+		TextEdit::RemoveGradientStop(index) => {
+			if let Some(stops) = gradient_stops_mut(&mut document.appearance.fill)
+				&& stops.len() > MIN_GRADIENT_STOPS
+			{
+				stops.remove(index.min(stops.len() - 1));
+			}
+		}
+		TextEdit::AddStroke => {
+			document.appearance.add_stroke(TextStroke::default());
+		}
+		TextEdit::RemoveStroke(id) => document.appearance.strokes.retain(|stroke| stroke.id != id),
+		TextEdit::MoveStroke { id, up } => move_stroke(&mut document.appearance.strokes, id, up),
+		TextEdit::ToggleStrokeEnabled(id) => {
+			if let Some(stroke) = document.appearance.stroke_mut(id) {
+				stroke.enabled = !stroke.enabled;
+			}
+		}
+		TextEdit::SetStrokeWidth { id, width } => {
+			if width.is_finite()
+				&& let Some(stroke) = document.appearance.stroke_mut(id)
+			{
+				stroke.width = width.max(0.0);
+			}
+		}
+		TextEdit::SetStrokeColor { id, color } => {
+			if let Some(stroke) = document.appearance.stroke_mut(id) {
+				stroke.color = clamp_color(color);
+			}
+		}
+		TextEdit::SetStrokePosition { id, position } => {
+			if let Some(stroke) = document.appearance.stroke_mut(id) {
+				stroke.position = position;
+			}
+		}
+		TextEdit::SetStrokeJoin { id, join } => {
+			if let Some(stroke) = document.appearance.stroke_mut(id) {
+				stroke.join = join;
+			}
+		}
+		TextEdit::SetStrokeMiterLimit { id, limit } => {
+			if limit.is_finite()
+				&& let Some(stroke) = document.appearance.stroke_mut(id)
+			{
+				stroke.miter_limit = limit.clamp(MIN_MITER_LIMIT, MAX_MITER_LIMIT);
+			}
+		}
+		TextEdit::SetStrokeOffset { id, x, y } => {
+			if x.is_finite()
+				&& y.is_finite()
+				&& let Some(stroke) = document.appearance.stroke_mut(id)
+			{
+				stroke.offset = [x, y];
+			}
+		}
+		TextEdit::SetPaintOrder(order) => document.appearance.paint_order = order,
+		TextEdit::ToggleBackground => {
+			let background = &mut document.appearance.background;
+			background.enabled = !background.enabled;
+		}
+		TextEdit::SetBackgroundScope(scope) => document.appearance.background.scope = scope,
+		TextEdit::SetBackgroundColor(color) => {
+			document.appearance.background.color = clamp_color(color);
+		}
+		TextEdit::SetBackgroundPadding { index, value } => {
+			if value.is_finite() && index < BACKGROUND_PADDING_SIDES {
+				document.appearance.background.padding[index] = value.max(0.0);
+			}
+		}
+		TextEdit::SetBackgroundCornerRadius(radius) => {
+			if radius.is_finite() {
+				document.appearance.background.corner_radius = radius.max(0.0);
+			}
+		}
+		TextEdit::SetBackgroundBorderWidth(width) => {
+			if width.is_finite() {
+				document.appearance.background.border_width = width.max(0.0);
+			}
+		}
+		TextEdit::SetBackgroundBorderColor(color) => {
+			document.appearance.background.border_color = clamp_color(color);
+		}
+		TextEdit::ToggleUnderline => style.decoration.underline = !style.decoration.underline,
+		TextEdit::ToggleStrikethrough => style.decoration.strikethrough = !style.decoration.strikethrough,
+		TextEdit::SetDecorationThickness(thickness) => {
+			if thickness.is_finite() {
+				style.decoration.thickness = thickness.max(0.0);
+			}
+		}
 		// パネル内 UI の状態（InspectorUi が処理済み）
 		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
 	}
@@ -366,6 +516,99 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 
 fn clamp_to_axis(value: f32, axis: &VariableAxisInfo) -> f32 {
 	value.clamp(axis.min_value, axis.max_value)
+}
+
+/// Color with every channel clamped into `0..=1` (non-finite channels become `0`).
+fn clamp_color(color: [f32; 4]) -> [f32; 4] {
+	color.map(|channel| {
+		if channel.is_finite() {
+			channel.clamp(0.0, 1.0)
+		} else {
+			0.0
+		}
+	})
+}
+
+/// `fill` converted to `kind`.
+///
+/// A solid fill becomes a start → end ramp of its own color to opaque black, so switching back
+/// to solid keeps that color (`sample(0.0)`); linear ↔ radial keeps the stops and the scope.
+fn fill_of_kind(fill: &FillStyle, kind: FillKind) -> FillStyle {
+	let solid = || FillStyle::Solid(fill.sample(0.0));
+	let stops = || match fill {
+		FillStyle::Solid(color) => vec![GradientStop::new(0.0, *color), GradientStop::new(1.0, BLACK)],
+		FillStyle::LinearGradient { stops, .. } | FillStyle::RadialGradient { stops, .. } => stops.clone(),
+	};
+	let scope = || match fill {
+		FillStyle::Solid(_) => GradientScope::Block,
+		FillStyle::LinearGradient { scope, .. } | FillStyle::RadialGradient { scope, .. } => *scope,
+	};
+	match kind {
+		FillKind::Solid => solid(),
+		FillKind::Linear => FillStyle::LinearGradient {
+			angle_deg: match fill {
+				FillStyle::LinearGradient { angle_deg, .. } => *angle_deg,
+				_ => 0.0,
+			},
+			stops: stops(),
+			scope: scope(),
+		},
+		FillKind::Radial => FillStyle::RadialGradient {
+			center: match fill {
+				FillStyle::RadialGradient { center, .. } => *center,
+				_ => DEFAULT_GRADIENT_CENTER,
+			},
+			radius: match fill {
+				FillStyle::RadialGradient { radius, .. } => *radius,
+				_ => DEFAULT_GRADIENT_RADIUS,
+			},
+			stops: stops(),
+			scope: scope(),
+		},
+	}
+}
+
+/// Stops of `fill` when it is a gradient.
+fn gradient_stops_mut(fill: &mut FillStyle) -> Option<&mut Vec<GradientStop>> {
+	match fill {
+		FillStyle::Solid(_) => None,
+		FillStyle::LinearGradient { stops, .. } | FillStyle::RadialGradient { stops, .. } => Some(stops),
+	}
+}
+
+/// Scope of `fill` when it is a gradient.
+fn gradient_scope_mut(fill: &mut FillStyle) -> Option<&mut GradientScope> {
+	match fill {
+		FillStyle::Solid(_) => None,
+		FillStyle::LinearGradient { scope, .. } | FillStyle::RadialGradient { scope, .. } => Some(scope),
+	}
+}
+
+/// Inserts a stop in the middle of the widest gap, colored like the gradient at that point.
+fn insert_gradient_stop(stops: &mut Vec<GradientStop>) {
+	stops.sort_by(|left, right| left.offset.total_cmp(&right.offset));
+	let widest = stops
+		.windows(2)
+		.enumerate()
+		.map(|(index, pair)| (index + 1, pair[1].offset - pair[0].offset, pair[0].offset))
+		.max_by(|left, right| left.1.total_cmp(&right.1));
+	let (index, offset) = match widest {
+		Some((index, gap, left)) => (index, left + gap / 2.0),
+		None => (stops.len(), 0.5),
+	};
+	let color = sample_stops(stops, offset);
+	stops.insert(index, GradientStop::new(offset, color));
+}
+
+/// Moves stroke `id` one step towards the front (`up`) or the back of the stack.
+fn move_stroke(strokes: &mut [TextStroke], id: u32, up: bool) {
+	let Some(index) = strokes.iter().position(|stroke| stroke.id == id) else {
+		return;
+	};
+	let target = if up { index.checked_sub(1) } else { Some(index + 1) };
+	if let Some(target) = target.filter(|target| *target < strokes.len()) {
+		strokes.swap(index, target);
+	}
 }
 
 /// Area box sides clamped into the usable range.
@@ -455,7 +698,8 @@ mod tests {
 	use crate::OpenTypeFeatureKind;
 	use nade_core::{InstanceId, NodeId};
 	use nade_typography::{
-		BlockAlign, BoxMode, LineBreakMode, OverflowMode, TextAlign, TextOrientation, TextTransform, WritingMode,
+		BackgroundScope, BlockAlign, BoxMode, LineBreakMode, OverflowMode, PaintOrder, StrokeJoin, StrokePosition,
+		TextAlign, TextOrientation, TextTransform, WritingMode,
 	};
 
 	fn layer() -> Instance {
@@ -950,5 +1194,368 @@ mod tests {
 		assert_eq!(document(&obj).default_style.text_orientation, TextOrientation::Sideways);
 		assert_eq!(document(&obj).paragraph.auto_tate_chu_yoko_digits, 2);
 		assert!(!document(&obj).default_style.tate_chu_yoko);
+	}
+
+	/// Fill of the text layer.
+	fn fill(obj: &Instance) -> &FillStyle {
+		&document(obj).appearance.fill
+	}
+
+	fn solid_color(obj: &Instance) -> [f32; 4] {
+		fill(obj).solid_color().expect("solid fill")
+	}
+
+	fn stops(obj: &Instance) -> &[GradientStop] {
+		match fill(obj) {
+			FillStyle::LinearGradient { stops, .. } | FillStyle::RadialGradient { stops, .. } => stops,
+			other => panic!("expected a gradient, got {other:?}"),
+		}
+	}
+
+	fn stroke(obj: &Instance, id: u32) -> TextStroke {
+		*document(obj)
+			.appearance
+			.stroke(id)
+			.unwrap_or_else(|| panic!("stroke {id}"))
+	}
+
+	fn stroke_ids(obj: &Instance) -> Vec<u32> {
+		document(obj)
+			.appearance
+			.strokes
+			.iter()
+			.map(|stroke| stroke.id)
+			.collect()
+	}
+
+	/// Switching the fill kind keeps the color and carries the gradient stops over.
+	#[test]
+	fn fill_kind_switches_preserve_the_primary_color() {
+		let mut obj = text_layer();
+		apply_layer_edit(&mut obj, InspectorMessage::SetFillRgb([1.0, 0.0, 0.0]), &ctx());
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Solid));
+		assert_eq!(solid_color(&obj), [1.0, 0.0, 0.0, 1.0]);
+
+		// Solid → linear: a start → end ramp that begins on the current color.
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Linear));
+		assert_eq!(
+			fill(&obj),
+			&FillStyle::LinearGradient {
+				angle_deg: 0.0,
+				stops: vec![
+					GradientStop::new(0.0, [1.0, 0.0, 0.0, 1.0]),
+					GradientStop::new(1.0, BLACK)
+				],
+				scope: GradientScope::Block,
+			}
+		);
+
+		// Linear ↔ radial keeps scope and stops.
+		edit(&mut obj, TextEdit::SetGradientScope(GradientScope::PerLine));
+		edit(&mut obj, TextEdit::SetGradientAngle(45.0));
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Radial));
+		match fill(&obj) {
+			FillStyle::RadialGradient {
+				center,
+				radius,
+				stops,
+				scope,
+			} => {
+				assert_eq!(center, &[0.5, 0.5]);
+				assert_eq!(radius, &0.5);
+				assert_eq!(scope, &GradientScope::PerLine);
+				assert_eq!(stops.len(), 2);
+			}
+			other => panic!("expected a radial gradient, got {other:?}"),
+		}
+
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Linear));
+		match fill(&obj) {
+			FillStyle::LinearGradient { angle_deg, scope, .. } => {
+				// The angle only exists on linear gradients.
+				assert_eq!(angle_deg, &0.0);
+				assert_eq!(scope, &GradientScope::PerLine);
+			}
+			other => panic!("expected a linear gradient, got {other:?}"),
+		}
+
+		// Back to solid: the first stop is the color.
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Solid));
+		assert_eq!(solid_color(&obj), [1.0, 0.0, 0.0, 1.0]);
+	}
+
+	/// Angle, center, radius and scope stick to their gradient kind and are clamped.
+	#[test]
+	fn gradient_geometry_edits() {
+		let mut obj = text_layer();
+
+		// Solid fills ignore gradient geometry.
+		edit(&mut obj, TextEdit::SetGradientAngle(30.0));
+		edit(&mut obj, TextEdit::SetGradientRadius(2.0));
+		edit(&mut obj, TextEdit::SetGradientScope(GradientScope::PerGlyph));
+		assert_eq!(solid_color(&obj), [1.0, 1.0, 1.0, 1.0]);
+
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Linear));
+		edit(&mut obj, TextEdit::SetGradientAngle(-30.0));
+		edit(&mut obj, TextEdit::SetGradientAngle(f32::NAN));
+		match fill(&obj) {
+			FillStyle::LinearGradient { angle_deg, .. } => assert_eq!(angle_deg, &-30.0),
+			other => panic!("expected a linear gradient, got {other:?}"),
+		}
+
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Radial));
+		edit(&mut obj, TextEdit::SetGradientCenter { x: 0.25, y: 0.75 });
+		edit(
+			&mut obj,
+			TextEdit::SetGradientCenter {
+				x: f32::INFINITY,
+				y: 0.5,
+			},
+		);
+		edit(&mut obj, TextEdit::SetGradientRadius(0.0));
+		edit(&mut obj, TextEdit::SetGradientRadius(f32::NAN));
+		match fill(&obj) {
+			FillStyle::RadialGradient { center, radius, .. } => {
+				assert_eq!(center, &[0.25, 0.75]);
+				assert_eq!(radius, &MIN_GRADIENT_RADIUS);
+			}
+			other => panic!("expected a radial gradient, got {other:?}"),
+		}
+
+		edit(&mut obj, TextEdit::SetGradientScope(GradientScope::PerGlyph));
+		match fill(&obj) {
+			FillStyle::RadialGradient { scope, .. } => assert_eq!(scope, &GradientScope::PerGlyph),
+			other => panic!("expected a radial gradient, got {other:?}"),
+		}
+	}
+
+	/// Stops can be recolored, moved, added and removed, but never below two.
+	#[test]
+	fn gradient_stop_edits() {
+		let mut obj = text_layer();
+		edit(&mut obj, TextEdit::SetFillKind(FillKind::Linear));
+
+		// Out-of-range indices are ignored, channels and offsets are clamped.
+		edit(
+			&mut obj,
+			TextEdit::SetGradientStopColor {
+				index: 7,
+				color: [0.0; 4],
+			},
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetGradientStopColor {
+				index: 1,
+				color: [2.0, -1.0, 0.0, 1.0],
+			},
+		);
+		assert_eq!(stops(&obj)[1].color, [1.0, 0.0, 0.0, 1.0]);
+
+		// A new stop fills the widest gap with the color the gradient already has there.
+		edit(
+			&mut obj,
+			TextEdit::SetGradientStopColor {
+				index: 1,
+				color: [0.0, 0.0, 1.0, 1.0],
+			},
+		);
+		edit(&mut obj, TextEdit::AddGradientStop);
+		let added = stops(&obj);
+		assert_eq!(added.len(), 3);
+		assert_eq!(added[1].offset, 0.5);
+		assert_eq!(added[1].color, [0.5, 0.5, 1.0, 1.0]);
+
+		edit(&mut obj, TextEdit::SetGradientStopOffset { index: 1, offset: -1.0 });
+		assert_eq!(stops(&obj)[1].offset, 0.0);
+		edit(&mut obj, TextEdit::SetGradientStopOffset { index: 1, offset: 9.0 });
+		assert_eq!(stops(&obj)[1].offset, 1.0);
+		edit(
+			&mut obj,
+			TextEdit::SetGradientStopOffset {
+				index: 1,
+				offset: f32::NAN,
+			},
+		);
+		assert_eq!(stops(&obj)[1].offset, 1.0);
+
+		edit(&mut obj, TextEdit::RemoveGradientStop(1));
+		assert_eq!(stops(&obj).len(), 2);
+		// The two remaining stops stay put.
+		edit(&mut obj, TextEdit::RemoveGradientStop(0));
+		edit(&mut obj, TextEdit::RemoveGradientStop(99));
+		assert_eq!(stops(&obj).len(), 2);
+	}
+
+	/// Strokes stack like effects: add, edit, reorder and remove.
+	#[test]
+	fn stroke_stack_edits() {
+		let mut obj = text_layer();
+		assert!(document(&obj).appearance.strokes.is_empty());
+		// Edits of missing strokes are ignored.
+		edit(&mut obj, TextEdit::SetStrokeWidth { id: 42, width: 2.0 });
+		edit(&mut obj, TextEdit::RemoveStroke(42));
+
+		edit(&mut obj, TextEdit::AddStroke);
+		edit(&mut obj, TextEdit::AddStroke);
+		let ids = stroke_ids(&obj);
+		assert_eq!(ids.len(), 2);
+		assert_ne!(ids[0], ids[1]);
+		let (front, back) = (ids[0], ids[1]);
+
+		// New strokes are black, 4 px, outside and round.
+		let added = stroke(&obj, front);
+		assert!(added.enabled);
+		assert_eq!(added.color, BLACK);
+		assert_eq!(added.width, 4.0);
+		assert_eq!(added.position, StrokePosition::Outside);
+		assert_eq!(added.join, StrokeJoin::Round);
+		assert_eq!(added.miter_limit, 4.0);
+		assert_eq!(added.offset, [0.0, 0.0]);
+
+		edit(&mut obj, TextEdit::ToggleStrokeEnabled(front));
+		edit(&mut obj, TextEdit::SetStrokeWidth { id: back, width: -3.0 });
+		edit(
+			&mut obj,
+			TextEdit::SetStrokeColor {
+				id: back,
+				color: [0.0, 2.0, 0.0, 1.0],
+			},
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetStrokePosition {
+				id: back,
+				position: StrokePosition::Center,
+			},
+		);
+		edit(
+			&mut obj,
+			TextEdit::SetStrokeJoin {
+				id: back,
+				join: StrokeJoin::Miter,
+			},
+		);
+		edit(&mut obj, TextEdit::SetStrokeMiterLimit { id: back, limit: 100.0 });
+		edit(
+			&mut obj,
+			TextEdit::SetStrokeOffset {
+				id: back,
+				x: 3.0,
+				y: -2.5,
+			},
+		);
+		let edited = stroke(&obj, back);
+		assert!(!stroke(&obj, front).enabled);
+		assert_eq!(edited.width, 0.0);
+		assert_eq!(edited.color, [0.0, 1.0, 0.0, 1.0]);
+		assert_eq!(edited.position, StrokePosition::Center);
+		assert_eq!(edited.join, StrokeJoin::Miter);
+		assert_eq!(edited.miter_limit, MAX_MITER_LIMIT);
+		assert_eq!(edited.offset, [3.0, -2.5]);
+
+		edit(&mut obj, TextEdit::SetStrokeMiterLimit { id: back, limit: 0.0 });
+		edit(
+			&mut obj,
+			TextEdit::SetStrokeWidth {
+				id: back,
+				width: f32::NAN,
+			},
+		);
+		let edited = stroke(&obj, back);
+		assert_eq!(edited.miter_limit, MIN_MITER_LIMIT);
+		assert_eq!(edited.width, 0.0);
+
+		// Reordering moves one step and stops at the ends of the stack.
+		edit(&mut obj, TextEdit::MoveStroke { id: back, up: true });
+		assert_eq!(stroke_ids(&obj), [back, front]);
+		edit(&mut obj, TextEdit::MoveStroke { id: back, up: true });
+		assert_eq!(stroke_ids(&obj), [back, front]);
+		edit(&mut obj, TextEdit::MoveStroke { id: front, up: false });
+		assert_eq!(stroke_ids(&obj), [back, front]);
+		edit(&mut obj, TextEdit::MoveStroke { id: back, up: false });
+		assert_eq!(stroke_ids(&obj), [front, back]);
+		edit(&mut obj, TextEdit::MoveStroke { id: 99, up: true });
+		assert_eq!(stroke_ids(&obj), [front, back]);
+
+		edit(&mut obj, TextEdit::RemoveStroke(front));
+		assert_eq!(stroke_ids(&obj), [back]);
+	}
+
+	/// The paint order selects which pass sits on top.
+	#[test]
+	fn paint_order_edit() {
+		let mut obj = text_layer();
+		assert_eq!(document(&obj).appearance.paint_order, PaintOrder::default());
+
+		edit(&mut obj, TextEdit::SetPaintOrder(PaintOrder::StrokeOverFill));
+		assert_eq!(document(&obj).appearance.paint_order, PaintOrder::StrokeOverFill);
+
+		edit(&mut obj, TextEdit::SetPaintOrder(PaintOrder::FillOverStroke));
+		assert_eq!(document(&obj).appearance.paint_order, PaintOrder::FillOverStroke);
+	}
+
+	/// The background box (座布団): scope, color, padding, corner and border.
+	#[test]
+	fn background_box_edits() {
+		let mut obj = text_layer();
+		let default = document(&obj).appearance.background;
+		assert!(!default.enabled);
+
+		edit(&mut obj, TextEdit::ToggleBackground);
+		edit(&mut obj, TextEdit::SetBackgroundScope(BackgroundScope::PerLine));
+		edit(&mut obj, TextEdit::SetBackgroundColor([1.0, -1.0, 0.5, 0.25]));
+		edit(&mut obj, TextEdit::SetBackgroundPadding { index: 0, value: -4.0 });
+		edit(&mut obj, TextEdit::SetBackgroundPadding { index: 3, value: 20.0 });
+		// Out-of-range sides and non-finite values are ignored.
+		edit(&mut obj, TextEdit::SetBackgroundPadding { index: 4, value: 20.0 });
+		edit(
+			&mut obj,
+			TextEdit::SetBackgroundPadding {
+				index: 1,
+				value: f32::NAN,
+			},
+		);
+		edit(&mut obj, TextEdit::SetBackgroundCornerRadius(-1.0));
+		edit(&mut obj, TextEdit::SetBackgroundCornerRadius(6.0));
+		edit(&mut obj, TextEdit::SetBackgroundBorderWidth(-2.0));
+		edit(&mut obj, TextEdit::SetBackgroundBorderWidth(2.5));
+		edit(&mut obj, TextEdit::SetBackgroundBorderColor([0.0, 1.0, 0.0, 1.0]));
+
+		let background = document(&obj).appearance.background;
+		assert!(background.enabled);
+		assert_eq!(background.scope, BackgroundScope::PerLine);
+		assert_eq!(background.color, [1.0, 0.0, 0.5, 0.25]);
+		assert_eq!(background.padding, [0.0, default.padding[1], default.padding[2], 20.0]);
+		assert_eq!(background.corner_radius, 6.0);
+		assert_eq!(background.border_width, 2.5);
+		assert_eq!(background.border_color, [0.0, 1.0, 0.0, 1.0]);
+
+		edit(&mut obj, TextEdit::ToggleBackground);
+		assert!(!document(&obj).appearance.background.enabled);
+	}
+
+	/// Underline / strikethrough and their thickness (`0` = automatic).
+	#[test]
+	fn decoration_edits() {
+		let mut obj = text_layer();
+		let decoration = |obj: &Instance| document(obj).default_style.decoration;
+		assert!(!decoration(&obj).is_visible());
+
+		edit(&mut obj, TextEdit::ToggleUnderline);
+		edit(&mut obj, TextEdit::ToggleStrikethrough);
+		assert!(decoration(&obj).underline);
+		assert!(decoration(&obj).strikethrough);
+
+		edit(&mut obj, TextEdit::SetDecorationThickness(-2.0));
+		assert_eq!(decoration(&obj).thickness, 0.0);
+		edit(&mut obj, TextEdit::SetDecorationThickness(3.5));
+		assert_eq!(decoration(&obj).thickness, 3.5);
+		edit(&mut obj, TextEdit::SetDecorationThickness(f32::NAN));
+		assert_eq!(decoration(&obj).thickness, 3.5);
+
+		edit(&mut obj, TextEdit::ToggleUnderline);
+		assert!(!decoration(&obj).underline);
+		assert!(decoration(&obj).strikethrough);
 	}
 }

@@ -8,7 +8,12 @@ use nade_constants::widgets;
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
 use crate::state::InspectorUi;
-use crate::view::{LABEL_WIDTH, labelled};
+use crate::view::{LABEL_WIDTH, LEADING_WIDTH, labelled};
+
+/// Width of a color swatch in a row.
+pub(crate) const SWATCH_WIDTH: f32 = 22.0;
+/// Width of a compact opacity field.
+pub(crate) const ALPHA_FIELD_WIDTH: f32 = 48.0;
 
 pub(crate) fn to_hex(color: [f32; 4]) -> String {
 	let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -20,14 +25,20 @@ pub(crate) fn to_hex(color: [f32; 4]) -> String {
 	)
 }
 
+/// Fill color rows of a solid layer.
 pub(crate) fn fill_rows<'a>(fill: [f32; 4], ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
-	let color = Color::from_rgba(fill[0], fill[1], fill[2], 1.0);
+	color_rows("Fill", fill, ui)
+}
+
+/// Swatch, hex, opacity row and the color wells, labeled `label`.
+pub(crate) fn color_rows<'a>(
+	label: &'a str,
+	fill: [f32; 4],
+	ui: &'a InspectorUi,
+) -> Vec<Element<'a, InspectorMessage>> {
 	let hex = ui.hex_draft.clone().unwrap_or_else(|| to_hex(fill));
 	let fill_row = row![
-		container(Space::new())
-			.width(22)
-			.height(20)
-			.style(widgets::swatch(color)),
+		color_swatch(fill),
 		text_input("#FFFFFF", &hex)
 			.on_input(InspectorMessage::HexEdited)
 			.on_submit(InspectorMessage::HexSubmitted)
@@ -36,21 +47,54 @@ pub(crate) fn fill_rows<'a>(fill: [f32; 4], ui: &'a InspectorUi) -> Vec<Element<
 			.padding([2, 6])
 			.width(Length::Fill)
 			.style(widgets::text_input),
-		number_field(fill[3], |value| InspectorMessage::SetFillChannel { index: 3, value })
-			.default_value(1.0)
-			.scale(100.0)
-			.suffix("%")
-			.step(0.005)
-			.precision(0)
-			.width(58),
+		alpha_field(fill[3], |value| InspectorMessage::SetFillChannel { index: 3, value }),
 	]
 	.spacing(SPACE_2)
 	.align_y(Alignment::Center);
 
-	// Apple 風カラーウェル
-	let wells = row(std::iter::once(Color::WHITE).chain(LABEL_COLORS).map(|well| {
+	vec![
+		labelled(label, fill_row.into()),
+		wells_row(fill, InspectorMessage::SetFillRgb),
+	]
+}
+
+/// Solid swatch of a color (opacity is shown by the alpha field).
+pub(crate) fn color_swatch<'a>(color: [f32; 4]) -> Element<'a, InspectorMessage> {
+	container(Space::new())
+		.width(SWATCH_WIDTH)
+		.height(20)
+		.style(widgets::swatch(Color::from_rgba(
+			color[0].clamp(0.0, 1.0),
+			color[1].clamp(0.0, 1.0),
+			color[2].clamp(0.0, 1.0),
+			1.0,
+		)))
+		.into()
+}
+
+/// Compact `0…100 %` field of the alpha channel.
+pub(crate) fn alpha_field<'a>(
+	alpha: f32,
+	on_change: impl Fn(f32) -> InspectorMessage + 'a,
+) -> Element<'a, InspectorMessage> {
+	number_field(alpha, on_change)
+		.default_value(1.0)
+		.scale(100.0)
+		.suffix("%")
+		.step(0.005)
+		.precision(0)
+		.width(ALPHA_FIELD_WIDTH)
+		.into()
+}
+
+/// Apple-style color wells: white plus the label palette.
+pub(crate) fn color_wells<'a>(
+	color: [f32; 4],
+	on_pick: impl Fn([f32; 3]) -> InspectorMessage + 'a,
+) -> Element<'a, InspectorMessage> {
+	row(std::iter::once(Color::WHITE).chain(LABEL_COLORS).map(|well| {
 		let selected =
-			(well.r - fill[0]).abs() < 0.01 && (well.g - fill[1]).abs() < 0.01 && (well.b - fill[2]).abs() < 0.01;
+			(well.r - color[0]).abs() < 0.01 && (well.g - color[1]).abs() < 0.01 && (well.b - color[2]).abs() < 0.01;
 		button(Space::new().width(14).height(14))
 			.padding(0)
 			.style(move |_theme, status| button::Style {
@@ -68,17 +112,25 @@ pub(crate) fn fill_rows<'a>(fill: [f32; 4], ui: &'a InspectorUi) -> Vec<Element<
 				},
 				..button::Style::default()
 			})
-			.on_press(InspectorMessage::SetFillRgb([well.r, well.g, well.b]))
+			.on_press(on_pick([well.r, well.g, well.b]))
 			.into()
 	}))
 	.spacing(SPACE_2)
 	.wrap()
-	.vertical_spacing(SPACE_2);
+	.vertical_spacing(SPACE_2)
+	.into()
+}
 
-	vec![
-		labelled("Fill", fill_row.into()),
-		row![Space::new().width(42.0 + LABEL_WIDTH + SPACE_2 * 2.0), wells].into(),
+/// Color wells on their own row, aligned with the control column of [`labelled`] rows.
+pub(crate) fn wells_row<'a>(
+	color: [f32; 4],
+	on_pick: impl Fn([f32; 3]) -> InspectorMessage + 'a,
+) -> Element<'a, InspectorMessage> {
+	row![
+		Space::new().width(LEADING_WIDTH + LABEL_WIDTH + SPACE_2 * 2.0),
+		color_wells(color, on_pick)
 	]
+	.into()
 }
 
 #[cfg(test)]

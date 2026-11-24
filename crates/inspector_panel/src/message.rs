@@ -4,8 +4,9 @@ use iced::widget::text_editor;
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, TransformProperty};
 use nade_typography::{
-	BlockAlign, BoxMode, FontTag, LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, TextAlign,
-	TextOrientation, TextTransform, WritingMode,
+	BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope, LineBreakMode, LineHeightMode,
+	OpenTypeFeatures, OverflowMode, PaintOrder, StrokeJoin, StrokePosition, TextAlign, TextOrientation, TextTransform,
+	WritingMode,
 };
 
 /// A row in the Transform section. Vector rows edit several channels.
@@ -161,6 +162,43 @@ impl OpenTypeFeatureKind {
 	}
 }
 
+/// How the glyph interiors are painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FillKind {
+	Solid,
+	Linear,
+	Radial,
+}
+
+impl FillKind {
+	pub const ALL: [Self; 3] = [Self::Solid, Self::Linear, Self::Radial];
+
+	/// Kind of an existing [`FillStyle`].
+	pub fn of(fill: &FillStyle) -> Self {
+		match fill {
+			FillStyle::Solid(_) => Self::Solid,
+			FillStyle::LinearGradient { .. } => Self::Linear,
+			FillStyle::RadialGradient { .. } => Self::Radial,
+		}
+	}
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Solid => "Solid",
+			Self::Linear => "Linear",
+			Self::Radial => "Radial",
+		}
+	}
+
+	pub fn tip(self) -> &'static str {
+		match self {
+			Self::Solid => "One color",
+			Self::Linear => "Linear gradient across the text",
+			Self::Radial => "Radial gradient from a center point",
+		}
+	}
+}
+
 /// An edit of the selected text layer (or of the Text section's own UI state).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextEdit {
@@ -221,6 +259,89 @@ pub enum TextEdit {
 	},
 	/// Back to the font's default axis coordinates.
 	ResetVariationAxes,
+
+	// Appearance: fill.
+	/// Solid / linear / radial, keeping the primary color and any gradient stops.
+	SetFillKind(FillKind),
+	/// Linear gradient direction in degrees (0 = left → right, 90 = top → bottom).
+	SetGradientAngle(f32),
+	/// Radial gradient center in scope coordinates (0.5, 0.5 = middle).
+	SetGradientCenter {
+		x: f32,
+		y: f32,
+	},
+	/// Radial gradient radius, relative to the larger side of the scope bounds.
+	SetGradientRadius(f32),
+	SetGradientScope(GradientScope),
+	SetGradientStopColor {
+		index: usize,
+		color: [f32; 4],
+	},
+	/// Stop position along the gradient (`0.0..=1.0`).
+	SetGradientStopOffset {
+		index: usize,
+		offset: f32,
+	},
+	/// Insert a stop into the widest gap, sampling its color.
+	AddGradientStop,
+	RemoveGradientStop(usize),
+
+	// Appearance: strokes.
+	/// Append a black, 4 px, outside, round stroke.
+	AddStroke,
+	RemoveStroke(u32),
+	/// Move a stroke one step towards the front (`up`) or the back of the stack.
+	MoveStroke {
+		id: u32,
+		up: bool,
+	},
+	ToggleStrokeEnabled(u32),
+	SetStrokeWidth {
+		id: u32,
+		width: f32,
+	},
+	SetStrokeColor {
+		id: u32,
+		color: [f32; 4],
+	},
+	SetStrokePosition {
+		id: u32,
+		position: StrokePosition,
+	},
+	SetStrokeJoin {
+		id: u32,
+		join: StrokeJoin,
+	},
+	SetStrokeMiterLimit {
+		id: u32,
+		limit: f32,
+	},
+	/// Drop-stroke offset in px.
+	SetStrokeOffset {
+		id: u32,
+		x: f32,
+		y: f32,
+	},
+	SetPaintOrder(PaintOrder),
+
+	// Appearance: background box (座布団).
+	ToggleBackground,
+	SetBackgroundScope(BackgroundScope),
+	SetBackgroundColor([f32; 4]),
+	/// One padding side in px: `0` top, `1` right, `2` bottom, `3` left.
+	SetBackgroundPadding {
+		index: usize,
+		value: f32,
+	},
+	SetBackgroundCornerRadius(f32),
+	SetBackgroundBorderWidth(f32),
+	SetBackgroundBorderColor([f32; 4]),
+
+	// Appearance: decorations.
+	ToggleUnderline,
+	ToggleStrikethrough,
+	/// Line thickness in px (`0.0` = automatic, from the font metrics).
+	SetDecorationThickness(f32),
 }
 
 /// Messages for the inspector panel
