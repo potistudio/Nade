@@ -62,8 +62,12 @@ impl FontBytes {
 	/// once; its canonical path only decides whether it may be mapped.
 	pub fn from_file(path: &Path) -> std::io::Result<Self> {
 		let mut file = std::fs::File::open(path)?;
-		let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
 		let len = file.metadata()?.len();
+		// Without a canonical path (`..` components or links unresolved) the file's directory is
+		// unknown: never map it.
+		let Ok(canonical) = path.canonicalize() else {
+			return read_whole_file(&mut file, len).map(Self::from_vec);
+		};
 		if len < MIN_MAPPED_FONT_BYTES || !is_system_readonly_font_path(&canonical) {
 			return read_whole_file(&mut file, len).map(Self::from_vec);
 		}
@@ -813,8 +817,11 @@ impl FontCatalog {
 				data: data.clone(),
 			}))
 		});
-		write_lock(&self.custom_faces).insert(canonical.to_path_buf(), face.clone());
-		face
+		// A concurrent first load may have won: everyone shares the face the catalog keeps.
+		write_lock(&self.custom_faces)
+			.entry(canonical.to_path_buf())
+			.or_insert(face)
+			.clone()
 	}
 
 	fn font_for_id(&self, id: ID) -> Option<ResolvedFont> {
@@ -850,8 +857,9 @@ impl FontCatalog {
 			Source::SharedFile(_, bytes) => FontBytes::from_shared(bytes.clone()),
 			Source::File(path) => self.load_path_bytes(path)?,
 		};
-		write_lock(&self.data_by_id).insert(id, data.clone());
-		Some(data)
+		// A concurrent first load may have won: everyone shares the bytes the catalog keeps (their
+		// address identifies the font in caches, so it must never be a transient copy).
+		Some(write_lock(&self.data_by_id).entry(id).or_insert(data).clone())
 	}
 
 	/// The (memory mapped) bytes of the font file at `path`, shared by every face in it.
@@ -866,8 +874,13 @@ impl FontCatalog {
 				return None;
 			}
 		};
-		write_lock(&self.data_by_path).insert(path.to_path_buf(), data.clone());
-		Some(data)
+		// A concurrent first load may have won: everyone shares the bytes the catalog keeps.
+		Some(
+			write_lock(&self.data_by_path)
+				.entry(path.to_path_buf())
+				.or_insert(data)
+				.clone(),
+		)
 	}
 }
 
@@ -1250,6 +1263,36 @@ mod tests {
 				assert_eq!(data.data.is_mapped(), expected, "{ch}: {data:?} at {}", path.display());
 			}
 		}
+	}
+
+	/// Threads racing on the first load of a font file all get the one copy the catalog keeps
+	/// (never a transient copy whose address could be freed and reused).
+	#[test]
+	fn concurrent_first_loads_share_the_catalog_bytes() {
+		let catalog = catalog();
+		let path = std::env::temp_dir().join(format!("nade_typography_race_{}.ttf", std::process::id()));
+		std::fs::write(&path, EMBEDDED_FONTS[1].1).unwrap();
+		let canonical = path.canonicalize().unwrap();
+		let threads = 8;
+		let barrier = std::sync::Barrier::new(threads);
+		let (bytes, faces): (Vec<usize>, Vec<Arc<CustomFace>>) = std::thread::scope(|scope| {
+			let handles: Vec<_> = (0..threads)
+				.map(|_| {
+					scope.spawn(|| {
+						barrier.wait();
+						let face = catalog.custom_face(&canonical).unwrap();
+						(catalog.load_path_bytes(&canonical).unwrap().address(), face)
+					})
+				})
+				.collect();
+			handles.into_iter().map(|handle| handle.join().unwrap()).unzip()
+		});
+		let _ = std::fs::remove_file(&path);
+		let stored = read_lock(&catalog.data_by_path)[&canonical].address();
+		assert!(bytes.iter().all(|address| *address == stored), "{bytes:?} vs {stored}");
+		let kept = read_lock(&catalog.custom_faces)[&canonical].clone().unwrap();
+		assert!(faces.iter().all(|face| Arc::ptr_eq(face, &kept)));
+		assert!(faces.iter().all(|face| face.data.address() == stored));
 	}
 
 	#[test]

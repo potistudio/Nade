@@ -136,15 +136,24 @@ pub struct ParagraphBidi {
 impl ParagraphBidi {
 	pub fn new(text: &str) -> Self {
 		let mut info = BidiInfo::new(text, None);
-		let base_level = info
+		let mut base_level = info
 			.paragraphs
 			.first()
 			.map_or(Level::ltr(), |paragraph| paragraph.level);
 		// Paragraph separators that are not hard line breaks for layout (U+001C..=U+001E, U+0085)
 		// split UAX #9 paragraphs, and each later segment would pick its own direction from its
-		// first strong character. Layout treats the whole text as one paragraph, so every segment
-		// keeps the first one's level.
+		// first strong character. Layout treats the whole text as one paragraph: its base level
+		// (rules P2/P3) comes from the first strong character of the whole text, past any inner
+		// separator, and every segment keeps it.
 		if info.paragraphs.len() > 1 {
+			let scrubbed: String = text
+				.chars()
+				.map(|ch| if is_inner_paragraph_separator(ch) { ' ' } else { ch })
+				.collect();
+			base_level = BidiInfo::new(&scrubbed, None)
+				.paragraphs
+				.first()
+				.map_or(base_level, |paragraph| paragraph.level);
 			info = BidiInfo::new(text, Some(base_level));
 		}
 		Self {
@@ -163,6 +172,11 @@ impl ParagraphBidi {
 		reset_line_levels(&self.classes[range], &mut levels, self.base_level);
 		levels
 	}
+}
+
+/// Paragraph separators (UAX #9 class B) that do not break lines in layout.
+fn is_inner_paragraph_separator(ch: char) -> bool {
+	matches!(ch, '\u{001C}'..='\u{001E}' | '\u{0085}')
 }
 
 /// UAX #9 rule L1 over one line. Characters removed by rule X9 (embedding controls, boundary
@@ -970,6 +984,27 @@ mod tests {
 			assert_eq!(line[text.find('c').unwrap()], Level::ltr());
 			assert!(line[text.find('\u{05D0}').unwrap()].is_rtl());
 		}
+	}
+
+	/// The base direction comes from the whole text's first strong character, even past an inner
+	/// separator that ends a UAX #9 paragraph without any strong character.
+	#[test]
+	fn paragraph_bidi_base_level_skips_inner_separators() {
+		for separator in ['\u{001C}', '\u{001D}', '\u{001E}', '\u{0085}'] {
+			let text = format!("12{separator}\u{05D0}\u{05D1}");
+			let bidi = ParagraphBidi::new(&text);
+			assert!(bidi.base_level.is_rtl(), "{separator:?}");
+			let line = bidi.line_levels(0..text.len());
+			assert!(line[text.find('\u{05D0}').unwrap()].is_rtl());
+			// Digits of an RTL paragraph resolve to an even level above it (rule I1).
+			assert_eq!(line[0], Level::new(2).unwrap(), "{separator:?}");
+		}
+		// The first strong character still decides when it precedes the separator.
+		let bidi = ParagraphBidi::new("ab\u{001E}\u{05D0}");
+		assert!(bidi.base_level.is_ltr());
+		// No strong character at all: left to right.
+		let bidi = ParagraphBidi::new("12\u{001E}34");
+		assert!(bidi.base_level.is_ltr());
 	}
 
 	#[test]

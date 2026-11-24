@@ -1388,14 +1388,19 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 	// (+inline) side of every cluster but the line's visually last, so mixed-direction lines get
 	// exactly one gap at every direction boundary. Manual kerning opens the pair of a cluster and
 	// its logical successor: after it (left to right) or before it (on its left, right to left),
-	// never after the line's logical last cluster. Both are 1/1000 em of the run's effective size
-	// (synthetic small caps track proportionally).
+	// never after the line's logical last non-collapsible cluster (nor after the trailing
+	// collapsible spaces that follow it and hang at a soft wrap, which line breaking never
+	// measures). Both are 1/1000 em of the run's effective size (synthetic small caps track
+	// proportionally).
 	let kerning = &evaluated.kerning_overrides;
-	let last_logical = clusters
+	let last_logical_start = clusters
 		.iter()
-		.enumerate()
-		.max_by_key(|(_, cluster)| cluster.byte_range.start)
-		.map(|(index, _)| index);
+		.filter(|cluster| {
+			text.get(cluster.byte_range.clone())
+				.is_none_or(|slice| !is_collapsible_space(slice))
+		})
+		.map(|cluster| cluster.byte_range.start)
+		.max();
 	let cluster_count = clusters.len();
 	let mut shift = 0.0_f32;
 	for (index, cluster) in clusters.iter_mut().enumerate() {
@@ -1417,7 +1422,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 		cluster.tracking_gap = tracking_gap;
 		cluster.manual_kerning = manual_kerning;
 		let tracking = if index + 1 < cluster_count { tracking_gap } else { 0.0 };
-		let manual = if Some(index) != last_logical {
+		let manual = if last_logical_start.is_some_and(|last| cluster.byte_range.start < last) {
 			manual_kerning
 		} else {
 			0.0
@@ -2797,6 +2802,51 @@ mod tests {
 		let result = kerned(width, 0, -500.0);
 		assert_eq!(line_text(&result, text, 0).trim_end(), "אב גד", "{:?}", result.lines);
 		assert_lines_fit(&result, width);
+	}
+
+	/// Sweeps area widths across every break point of `text` (from just wider than its widest
+	/// word up to its full length) with `value` of manual kerning at `at`, and checks that no
+	/// wrapped line overflows the box.
+	fn assert_kerned_wraps_fit(text: &str, at: usize, value: f32, step: f32) {
+		let catalog = bundled();
+		let widest_word = text
+			.split(' ')
+			.map(|word| {
+				let (min, max) = content_span(&layout(&horizontal(word), &catalog), 0);
+				max - min
+			})
+			.fold(0.0_f32, f32::max);
+		let mut full = horizontal(text);
+		full.kerning_overrides.push(KerningOverride::new(at, value));
+		let full_length = layout(&full, &catalog).lines[0].inline_length;
+		let mut width = widest_word + 1.0;
+		let mut wrapped = 0;
+		while width <= full_length + 1.0 {
+			let mut document = area(text, width, 600.0, OverflowMode::Visible);
+			document.kerning_overrides.push(KerningOverride::new(at, value));
+			let result = layout(&document, &catalog);
+			wrapped += usize::from(result.lines.len() > 1);
+			assert_lines_fit(&result, width);
+			width += step;
+		}
+		assert!(wrapped > 0, "{text}: the sweep never wraps");
+	}
+
+	/// Manual kerning on a line's logical last non-space cluster, followed by the space hanging
+	/// at a soft wrap, is never placed inside the line: in "abc אב גד def" wrapping before
+	/// "def", ד's kerning would otherwise open on ד's visual left, inside the left-to-right line.
+	#[test]
+	fn kerning_before_a_hanging_space_never_overflows_the_wrap() {
+		let text = "abc אב גד def";
+		let dalet = text.find('ד').unwrap();
+		for value in [200.0, 900.0] {
+			assert_kerned_wraps_fit(text, dalet, value, 0.5);
+			assert_kerned_wraps_fit(text, dalet, value, 0.13);
+		}
+		let text = "אב abc def גד";
+		let f = text.find('f').unwrap();
+		assert_kerned_wraps_fit(text, f, 200.0, 0.5);
+		assert_kerned_wraps_fit(text, f, 200.0, 0.13);
 	}
 
 	#[test]

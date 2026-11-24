@@ -672,20 +672,21 @@ impl GlyphPassContext<'_> {
 		// A visible glyph fades: strokes are split by every glyph's own opacity against `p`.
 		let fades = self.visible().any(|(_, _, _, animated)| glyph_opacity(animated) < 1.0);
 		let owners = self.animates_stroke_color;
+		// `Center` strokes of fading glyphs split their coverage into the glyph part too.
+		let has_center = fades
+			&& self
+				.strokes
+				.iter()
+				.any(|stroke| stroke.position == StrokePosition::Center);
 		// Several strokes of fading glyphs share the stroke part `q` (the largest group opacity
-		// left outside `p`), which needs every stroke's coverage before the first is composited.
-		let mut precomputed: Vec<StrokeBuffers> = Vec::new();
+		// left outside `p`), which needs every stroke's reach before the first is composited: a
+		// light pre-pass over the glyph masks, so the stroke layers themselves are built (and
+		// their buffers reused) one at a time.
 		let mut shared_q: Vec<f32> = Vec::new();
 		if fades && self.strokes.len() > 1 {
 			shared_q = vec![0.0; size];
-			for stroke in self.strokes {
-				let mut buffers = StrokeBuffers::new(size, true, owners);
-				self.faded_stroke_layer(stroke, target, &part, Some(&mut shared_q), &mut buffers, &mut raster);
-				precomputed.push(buffers);
-			}
-			for (q, p) in shared_q.iter_mut().zip(&part) {
-				*q = q.min(1.0 - p).max(0.0);
-			}
+			let mut scratch = Vec::new();
+			self.accumulate_shared_q(target, &part, &mut shared_q, &mut scratch, &mut raster);
 		}
 		// One stroke, or no fading glyph: the whole rest `1 − p` is the stroke part.
 		let q_at = |index: usize, p: f32| shared_q.get(index).copied().unwrap_or((1.0 - p).max(0.0));
@@ -695,7 +696,6 @@ impl GlyphPassContext<'_> {
 		// the final mix, untouched until then.
 		let mut outside = vec![[0.0_f32; 4]; size];
 		let mut inside = vec![[0.0_f32; 4]; size];
-		let mut shared = StrokeBuffers::new(if precomputed.is_empty() { size } else { 0 }, fades, owners);
 		let passes = match self.evaluated.appearance.paint_order {
 			PaintOrder::FillOverStroke => [Pass::Strokes, Pass::Fill],
 			PaintOrder::StrokeOverFill => [Pass::Fill, Pass::Strokes],
@@ -703,18 +703,15 @@ impl GlyphPassContext<'_> {
 		for pass in passes {
 			match pass {
 				Pass::Strokes => {
-					for (stroke_index, stroke) in self.strokes.iter().enumerate() {
-						let buffers = match precomputed.get(stroke_index) {
-							Some(buffers) => buffers,
-							None => {
-								if fades {
-									self.faded_stroke_layer(stroke, target, &part, None, &mut shared, &mut raster);
-								} else {
-									self.stroke_layer(stroke, target, &mut shared, &mut raster);
-								}
-								&shared
-							}
-						};
+					// One set of stroke buffers, reused by every stroke and dropped before any
+					// later pass.
+					let mut buffers = StrokeBuffers::new(size, fades, owners, has_center);
+					for stroke in self.strokes {
+						if fades {
+							self.faded_stroke_layer(stroke, target, &part, &mut buffers, &mut raster);
+						} else {
+							self.stroke_layer(stroke, target, &mut buffers, &mut raster);
+						}
 						let center = stroke.position == StrokePosition::Center;
 						for (index, p) in part.iter().enumerate() {
 							let (outer, inner) = buffers.amounts(index, *p, q_at(index, *p));
@@ -764,8 +761,7 @@ impl GlyphPassContext<'_> {
 		buffers: &mut StrokeBuffers,
 		raster: &mut RasterBuffers,
 	) {
-		buffers.coverage.fill(0);
-		buffers.outside_owner.fill(u32::MAX);
+		buffers.clear();
 		let StrokeBuffers {
 			coverage,
 			outside_owner,
@@ -797,51 +793,100 @@ impl GlyphPassContext<'_> {
 		}
 	}
 
+	/// Rasterizes the stroke (and drop silhouette) of one glyph into `scratch` over the glyph's
+	/// stroke reach inside the target, returning that reach (`None`: nothing to draw).
+	fn glyph_stroke_coverage(
+		&self,
+		stroke: &StrokePass,
+		target: GlyphTarget,
+		prepared: &PreparedGlyph,
+		animated: &GlyphEvalTransform,
+		scratch: &mut Vec<u8>,
+		raster: &mut RasterBuffers,
+	) -> Option<[i32; 4]> {
+		if !stroke.draws(animated) {
+			return None;
+		}
+		let area = stroke
+			.shapes(animated)
+			.map(|shape| prepared.reach_rect(shape, stroke.shift))
+			.reduce(union)
+			.and_then(|reach| intersect(reach, target.rect))?;
+		scratch.clear();
+		scratch.resize((area[2] - area[0]) as usize * (area[3] - area[1]) as usize, 0);
+		for shape in stroke.shapes(animated) {
+			prepared.rasterize(shape, stroke.shift, area, area, raster, self.masks, |pixel, value| {
+				scratch[pixel] = scratch[pixel].max(value);
+			});
+		}
+		Some(area)
+	}
+
+	/// Shared stroke part `q` of several strokes of fading glyphs: the largest `(o_g − p)⁺` of
+	/// every glyph whose stroke (any of them) touches the pixel, clamped to the rest `1 − p`.
+	/// Only one glyph's coverage (`scratch`) is held at a time.
+	fn accumulate_shared_q(
+		&self,
+		target: GlyphTarget,
+		part: &[f32],
+		shared_q: &mut [f32],
+		scratch: &mut Vec<u8>,
+		raster: &mut RasterBuffers,
+	) {
+		for stroke in self.strokes {
+			for (_, _, prepared, animated) in self.visible() {
+				let Some(area) = self.glyph_stroke_coverage(stroke, target, prepared, animated, scratch, raster) else {
+					continue;
+				};
+				let opacity = glyph_opacity(animated);
+				let area_width = (area[2] - area[0]) as usize;
+				for (row_index, row) in scratch.chunks_exact(area_width).enumerate() {
+					let row_start = target.index([area[0], area[1] + row_index as i32]);
+					for (column, value) in row.iter().enumerate() {
+						if *value == 0 {
+							continue;
+						}
+						let pixel = row_start + column;
+						let rest = (opacity - part[pixel]).max(0.0);
+						if rest > shared_q[pixel] {
+							shared_q[pixel] = rest;
+						}
+					}
+				}
+			}
+		}
+		for (q, p) in shared_q.iter_mut().zip(part) {
+			*q = q.min(1.0 - p).max(0.0);
+		}
+	}
+
 	/// Stroke layer with fading glyphs. Each glyph `g` (opacity `o_g`) splits its un-faded stroke
 	/// coverage `s` (with its drop silhouette) against the pixel's glyph part `p`: `s·(o_g − p)⁺`
 	/// lies in the stroke part and, for `Center` strokes, `s·min(o_g, p)` in the glyph part. Inside
 	/// any fill as opaque as the glyph itself (its own, or a neighbour's under a uniform fade)
 	/// nothing is left outside, so a stroke never shows through a fading fill, while a nearly
-	/// invisible neighbour (`p ≈ 0`) leaves the stroke whole. `q` (several strokes) collects the
-	/// largest `(o_g − p)⁺` of every glyph whose stroke touches the pixel.
+	/// invisible neighbour (`p ≈ 0`) leaves the stroke whole.
 	fn faded_stroke_layer(
 		&self,
 		stroke: &StrokePass,
 		target: GlyphTarget,
 		part: &[f32],
-		mut q: Option<&mut [f32]>,
 		buffers: &mut StrokeBuffers,
 		raster: &mut RasterBuffers,
 	) {
-		buffers.outside_cov.fill(0.0);
-		buffers.inside_cov.fill(0.0);
-		buffers.outside_owner.fill(u32::MAX);
-		buffers.inside_owner.fill(u32::MAX);
-		let center = stroke.position == StrokePosition::Center;
+		buffers.clear();
+		// The glyph part buffers exist only when some stroke is `Center`.
+		let center = stroke.position == StrokePosition::Center && !buffers.inside_cov.is_empty();
 		let track_owner = self.animates_stroke_color;
+		let mut scratch = std::mem::take(&mut buffers.scratch);
 		for (index, _, prepared, animated) in self.visible() {
-			if !stroke.draws(animated) {
-				continue;
-			}
-			let Some(area) = stroke
-				.shapes(animated)
-				.map(|shape| prepared.reach_rect(shape, stroke.shift))
-				.reduce(union)
-				.and_then(|reach| intersect(reach, target.rect))
+			let Some(area) = self.glyph_stroke_coverage(stroke, target, prepared, animated, &mut scratch, raster)
 			else {
 				continue;
 			};
 			let area_width = (area[2] - area[0]) as usize;
-			let scratch = &mut buffers.scratch;
-			scratch.clear();
-			scratch.resize(area_width * (area[3] - area[1]) as usize, 0);
-			for shape in stroke.shapes(animated) {
-				prepared.rasterize(shape, stroke.shift, area, area, raster, self.masks, |pixel, value| {
-					scratch[pixel] = scratch[pixel].max(value);
-				});
-			}
 			let opacity = glyph_opacity(animated);
-			for (row_index, row) in buffers.scratch.chunks_exact(area_width).enumerate() {
+			for (row_index, row) in scratch.chunks_exact(area_width).enumerate() {
 				let row_start = target.index([area[0], area[1] + row_index as i32]);
 				for (column, value) in row.iter().enumerate() {
 					if *value == 0 {
@@ -851,11 +896,6 @@ impl GlyphPassContext<'_> {
 					let s = f32::from(*value) / 255.0;
 					let p = part[pixel];
 					let rest = (opacity - p).max(0.0);
-					if let Some(q) = q.as_deref_mut()
-						&& rest > q[pixel]
-					{
-						q[pixel] = rest;
-					}
 					let outside = s * rest;
 					if outside > buffers.outside_cov[pixel] {
 						buffers.outside_cov[pixel] = outside;
@@ -875,6 +915,7 @@ impl GlyphPassContext<'_> {
 				}
 			}
 		}
+		buffers.scratch = scratch;
 	}
 
 	/// Premultiplied stroke color of the glyph `owner` (animated stroke colors).
@@ -948,7 +989,8 @@ struct StrokeBuffers {
 	faded: bool,
 	/// Static strokes: max-unioned coverage.
 	coverage: Vec<u8>,
-	/// Fading glyphs: coverage in the stroke / glyph part, `0..=1`, group opacity included.
+	/// Fading glyphs: coverage in the stroke / glyph part, `0..=1`, group opacity included. The
+	/// glyph part (`inside_*`) is allocated only when some stroke is `Center`.
 	outside_cov: Vec<f32>,
 	inside_cov: Vec<f32>,
 	/// Glyph that contributed each pixel (animated stroke colors only).
@@ -956,19 +998,36 @@ struct StrokeBuffers {
 	inside_owner: Vec<u32>,
 	/// One glyph's stroke (and silhouette) coverage over its own reach.
 	scratch: Vec<u8>,
+	/// A stroke layer has been written since allocation (fresh buffers need no clearing).
+	dirty: bool,
 }
 
 impl StrokeBuffers {
-	fn new(size: usize, faded: bool, owners: bool) -> Self {
+	/// `inside`: allocate the glyph part buffers (fading glyphs with a `Center` stroke).
+	fn new(size: usize, faded: bool, owners: bool, inside: bool) -> Self {
+		let inside = faded && inside;
 		Self {
 			faded,
 			coverage: vec![0; if faded { 0 } else { size }],
 			outside_cov: vec![0.0; if faded { size } else { 0 }],
-			inside_cov: vec![0.0; if faded { size } else { 0 }],
+			inside_cov: vec![0.0; if inside { size } else { 0 }],
 			outside_owner: vec![u32::MAX; if owners { size } else { 0 }],
-			inside_owner: vec![u32::MAX; if owners && faded { size } else { 0 }],
+			inside_owner: vec![u32::MAX; if owners && inside { size } else { 0 }],
 			scratch: Vec::new(),
+			dirty: false,
 		}
+	}
+
+	/// Resets the buffers for the next stroke layer (a no-op on fresh buffers).
+	fn clear(&mut self) {
+		if self.dirty {
+			self.coverage.fill(0);
+			self.outside_cov.fill(0.0);
+			self.inside_cov.fill(0.0);
+			self.outside_owner.fill(u32::MAX);
+			self.inside_owner.fill(u32::MAX);
+		}
+		self.dirty = true;
 	}
 
 	/// Source-over amounts `(outside, inside)` of target pixel `index` whose glyph part is `p`
@@ -979,7 +1038,8 @@ impl StrokeBuffers {
 			let amount = f32::from(self.coverage[index]) / 255.0;
 			return (amount, if p > 0.0 { amount } else { 0.0 });
 		}
-		let (outside, inside) = (self.outside_cov[index], self.inside_cov[index]);
+		let outside = self.outside_cov[index];
+		let inside = self.inside_cov.get(index).copied().unwrap_or(0.0);
 		(
 			if outside > 0.0 && q > PART_EPSILON {
 				(outside / q).min(1.0)
@@ -1460,6 +1520,54 @@ mod tests {
 			.iter()
 			.zip(expected)
 			.all(|(value, expected)| (value - expected).abs() < 0.1)
+	}
+
+	/// Fading glyphs without a `Center` stroke never allocate the glyph part buffers, and reading
+	/// them yields no inside coverage.
+	#[test]
+	fn stroke_buffers_allocate_the_glyph_part_only_for_center_strokes() {
+		let mut buffers = StrokeBuffers::new(16, true, true, false);
+		assert!(buffers.inside_cov.is_empty() && buffers.inside_owner.is_empty());
+		assert_eq!(buffers.outside_cov.len(), 16);
+		buffers.outside_cov[3] = 0.5;
+		assert_eq!(buffers.amounts(3, 0.5, 0.5), (1.0, 0.0));
+		assert_eq!(buffers.inside_owner(3), None);
+
+		let buffers = StrokeBuffers::new(16, true, true, true);
+		assert_eq!(buffers.inside_cov.len(), 16);
+		assert_eq!(buffers.inside_owner.len(), 16);
+		// Static strokes never use the faded buffers.
+		let buffers = StrokeBuffers::new(16, false, false, true);
+		assert!(buffers.outside_cov.is_empty() && buffers.inside_cov.is_empty());
+		assert_eq!(buffers.coverage.len(), 16);
+	}
+
+	/// Fresh stroke buffers are not cleared again; reused ones are reset between stroke layers.
+	#[test]
+	fn stroke_buffers_clear_only_when_dirty() {
+		let mut buffers = StrokeBuffers::new(4, true, true, true);
+		assert!(!buffers.dirty);
+		buffers.clear();
+		assert!(buffers.dirty);
+		buffers.outside_cov[1] = 0.25;
+		buffers.inside_cov[2] = 0.75;
+		buffers.outside_owner[1] = 7;
+		buffers.inside_owner[2] = 9;
+		buffers.clear();
+		assert!(
+			buffers
+				.outside_cov
+				.iter()
+				.chain(&buffers.inside_cov)
+				.all(|value| *value == 0.0)
+		);
+		assert!(
+			buffers
+				.outside_owner
+				.iter()
+				.chain(&buffers.inside_owner)
+				.all(|owner| *owner == u32::MAX)
+		);
 	}
 
 	#[test]
