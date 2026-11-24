@@ -496,4 +496,48 @@ mod tests {
 		assert!(max_x < 239, "on canvas");
 		assert!(max_x as f32 > 120.0 + bounds.max_x + 6.0, "{max_x} vs {bounds:?}");
 	}
+
+	#[test]
+	fn span_effects_run_on_their_span_only() {
+		let text = "AB CD";
+		let mut document = nade_typography::TextDocument::new(text);
+		document.default_style.font_size = 48.0;
+		let mut effects = nade_domain::EffectStack::new();
+		// Fill: paints the span's own pixels red, nothing else.
+		effects.add(nade_domain::EffectKind::Fill);
+		document.spans.push(nade_typography::StyleSpan::new(
+			3,
+			5,
+			nade_typography::CharacterStylePatch {
+				effects: Some(effects),
+				..Default::default()
+			},
+		));
+		let image = crate::compositor::render_scene(&text_scene(document, 1.0));
+		let (mut white, mut red) = (0, 0);
+		for pixel in image.pixels() {
+			let [r, g, _, _] = pixel.0;
+			if r > 200 && g > 200 {
+				white += 1;
+			} else if r > 200 && g < 40 {
+				red += 1;
+			}
+		}
+		assert!(white > 50, "AB stays white ({white})");
+		assert!(red > 50, "CD is filled red ({red})");
+	}
+
+	#[test]
+	fn effect_nodes_fade_with_the_layer() {
+		let mut document = nade_typography::TextDocument::new("Glow");
+		document.default_style.font_size = 48.0;
+		document.default_style.effects.add(nade_domain::EffectKind::Fill);
+		let brightest = |opacity: f32| {
+			let image = crate::compositor::render_scene(&text_scene(document.clone(), opacity));
+			image.pixels().map(|pixel| pixel.0[0]).max().unwrap()
+		};
+		let (full, half) = (brightest(1.0), brightest(0.5));
+		assert!(full > 240, "{full}");
+		assert!((i32::from(half) - 128).abs() <= 3, "{half}");
+	}
 }
