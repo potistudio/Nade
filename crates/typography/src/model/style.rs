@@ -185,7 +185,8 @@ impl CharacterStylePatch {
 		self == &Self::default()
 	}
 
-	/// Layers `other` on top of `self` (`other` wins).
+	/// Layers `other` on top of `self` (`other` wins), so applying the result equals applying
+	/// `self` then `other`.
 	pub fn merge(&mut self, other: &Self) {
 		merge_fields!(
 			self,
@@ -217,6 +218,10 @@ impl CharacterStylePatch {
 			decoration_thickness,
 			fill_color,
 		);
+		// Same as applying both in turn: a new family without a path drops the older path.
+		if other.font_family.is_some() && other.font_custom_path.is_none() {
+			self.font_custom_path = None;
+		}
 	}
 
 	/// Writes every `Some` field into `style`.
@@ -336,6 +341,23 @@ mod tests {
 		});
 		assert_eq!(patch.font_size, Some(20.0));
 		assert_eq!(patch.italic, Some(true));
+	}
+
+	#[test]
+	fn merge_matches_applying_in_turn() {
+		let base = CharacterStyle::default();
+		let mut older = CharacterStylePatch {
+			font_custom_path: Some(PathBuf::from("/fonts/custom.ttf")),
+			..CharacterStylePatch::default()
+		};
+		let newer = CharacterStylePatch {
+			font_family: Some("Inter".into()),
+			..CharacterStylePatch::default()
+		};
+		let in_turn = newer.applied(&older.applied(&base));
+		older.merge(&newer);
+		assert_eq!(older.applied(&base), in_turn);
+		assert_eq!(older.font_custom_path, None);
 	}
 
 	#[test]

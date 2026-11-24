@@ -1,0 +1,993 @@
+//! Interactive geometry of a [`TextLayout`]: hit testing, carets, selection highlights and
+//! cursor movement, in layer-local px for both writing modes.
+//!
+//! A line is handled as a row of *items* in visual order: one grapheme (all the clusters
+//! sharing its [`LaidOutCluster::grapheme_index`]) or one whole tate-chu-yoko unit. Hits always
+//! land on item edges, so they never split a grapheme. Caret offsets have downstream affinity:
+//! the offset where a soft-wrapped line ends is drawn at the start of the next line.
+//!
+//! * [`WritingMode::HorizontalTb`](crate::WritingMode::HorizontalTb): inline axis = x, lines stack downward (+Y).
+//! * [`WritingMode::VerticalRl`](crate::WritingMode::VerticalRl): inline axis = y, line 0 is the rightmost column and lines
+//!   stack toward −X. Inside a tate-chu-yoko unit the digits run along x: a caret between two of
+//!   them is a vertical bar, and a click selects between them by x.
+
+use std::ops::Range;
+
+use crate::layout::{LaidOutCluster, LaidOutLine, Rect, TextLayout};
+use crate::model::rich_text::{
+	next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary, snap_char_boundary,
+};
+use crate::model::style::DEFAULT_FONT_SIZE;
+
+/// Thickness of the highlight of a selected empty line, relative to the line's thickness.
+pub const EMPTY_LINE_SELECTION_RATIO: f32 = 0.35;
+/// Part of a tate-chu-yoko slot at each end (along the column) that hits the unit's edge
+/// instead of a position between its characters.
+const TCY_EDGE_BAND: f32 = 0.25;
+/// Tolerance for "same position" comparisons, px.
+const EPSILON: f32 = 1e-4;
+
+/// Caret movement for [`TextLayout::move_cursor`].
+///
+/// `Left` / `Right` / `Up` / `Down` are visual: they step graphemes along the inline axis
+/// (`Left` / `Right` horizontally, `Up` / `Down` vertically) and change lines across it,
+/// keeping the caret's inline position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CursorMove {
+	Left,
+	Right,
+	Up,
+	Down,
+	/// Start of the visual line.
+	LineStart,
+	/// End of the visual line (before the last grapheme of a soft-wrapped line, whose end offset
+	/// belongs to the next line).
+	LineEnd,
+	DocStart,
+	DocEnd,
+	PrevGrapheme,
+	NextGrapheme,
+	PrevWord,
+	NextWord,
+}
+
+/// One hit-testable unit of a line.
+#[derive(Debug, Clone)]
+struct Item {
+	/// Indices into [`TextLayout::clusters`].
+	clusters: Range<usize>,
+	bytes: Range<usize>,
+	/// Physical inline extent `(low, high)`: x (horizontal) or y (vertical).
+	inline: (f32, f32),
+	rtl: bool,
+	tcy: bool,
+}
+
+impl Item {
+	/// Inline coordinate of the edge before `bytes.start` (logical start).
+	fn leading(&self) -> f32 {
+		if self.rtl { self.inline.1 } else { self.inline.0 }
+	}
+
+	/// Inline coordinate of the edge after `bytes.end` (logical end).
+	fn trailing(&self) -> f32 {
+		if self.rtl { self.inline.0 } else { self.inline.1 }
+	}
+
+	fn distance(&self, inline: f32) -> f32 {
+		if inline < self.inline.0 {
+			self.inline.0 - inline
+		} else if inline > self.inline.1 {
+			inline - self.inline.1
+		} else {
+			0.0
+		}
+	}
+}
+
+/// Caret position inside a line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CaretPosition {
+	/// Across the line at this inline coordinate.
+	Inline(f32),
+	/// Between two characters of a tate-chu-yoko unit: along the column at `x`, over the slot.
+	Cross { x: f32, inline: (f32, f32) },
+}
+
+impl CaretPosition {
+	fn inline(self) -> f32 {
+		match self {
+			Self::Inline(inline) => inline,
+			Self::Cross { inline, .. } => (inline.0 + inline.1) * 0.5,
+		}
+	}
+}
+
+impl TextLayout {
+	/// Caret byte offset closest to the layer-local point `local`: the nearest line along the
+	/// block axis, then the nearest grapheme edge along the inline axis.
+	pub fn hit_test(&self, local: [f32; 2]) -> usize {
+		let local = local.map(|value| if value.is_finite() { value } else { 0.0 });
+		if self.lines.is_empty() {
+			return 0;
+		}
+		let line = self.closest_line(self.block_coordinate(local));
+		self.hit_line(line, local)
+	}
+
+	/// Caret line `(p0, p1)` at `byte_offset`, layer-local: across the line's box at the caret's
+	/// inline position (vertical bar in horizontal text, horizontal bar in vertical text; a
+	/// vertical bar over the slot between two tate-chu-yoko characters).
+	pub fn caret_segment(&self, byte_offset: usize) -> ([f32; 2], [f32; 2]) {
+		let vertical = self.is_vertical();
+		let Some(line_index) = self.line_index_at(byte_offset) else {
+			return if vertical {
+				([-DEFAULT_FONT_SIZE * 0.5, 0.0], [DEFAULT_FONT_SIZE * 0.5, 0.0])
+			} else {
+				([0.0, -DEFAULT_FONT_SIZE * 0.8], [0.0, DEFAULT_FONT_SIZE * 0.2])
+			};
+		};
+		let line = &self.lines[line_index];
+		let (low, high) = self.line_block_extent(line);
+		match self.caret_position(line, byte_offset.min(self.text_len)) {
+			CaretPosition::Inline(inline) if vertical => ([low, inline], [high, inline]),
+			CaretPosition::Inline(inline) => ([inline, low], [inline, high]),
+			CaretPosition::Cross { x, inline } => ([x, inline.0], [x, inline.1]),
+		}
+	}
+
+	/// Highlight rects of `range` (either order), line by line in visual order. Selected
+	/// graphemes that touch on a line merge into one rect spanning the line's thickness; a
+	/// selected empty line gets a strip [`EMPTY_LINE_SELECTION_RATIO`] of its thickness wide.
+	pub fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+		let start = range.start.min(range.end).min(self.text_len);
+		let end = range.start.max(range.end).min(self.text_len);
+		let mut rects = Vec::new();
+		if start == end {
+			return rects;
+		}
+		for line in &self.lines {
+			if line.byte_range.end < start || line.byte_range.start > end {
+				continue;
+			}
+			let block = self.line_block_extent(line);
+			let items = self.line_items(line);
+			if items.is_empty() {
+				if line.byte_range.is_empty() && (start..end).contains(&line.byte_range.start) {
+					let inline = line.inline_start;
+					let thickness = (block.1 - block.0) * EMPTY_LINE_SELECTION_RATIO;
+					rects.push(self.logical_rect((inline, inline + thickness), block));
+				}
+				continue;
+			}
+			let mut run: Option<Rect> = None;
+			for item in &items {
+				let selected = item.bytes.start < end && item.bytes.end > start;
+				let whole = start <= item.bytes.start && item.bytes.end <= end;
+				if !selected || (item.tcy && !whole) {
+					rects.extend(run.take());
+				}
+				if !selected {
+					continue;
+				}
+				if item.tcy && !whole {
+					// Part of a tate-chu-yoko unit: its characters' horizontal slices.
+					let slices = self.clusters[item.clusters.clone()]
+						.iter()
+						.filter(|cluster| cluster.byte_range.start < end && cluster.byte_range.end > start)
+						.map(|cluster| cluster.bounds)
+						.reduce(|a, b| a.union(&b));
+					rects.extend(slices);
+					continue;
+				}
+				let rect = self.logical_rect(item.inline, block);
+				run = Some(run.map_or(rect, |run| run.union(&rect)));
+			}
+			rects.extend(run);
+		}
+		rects
+	}
+
+	/// Caret offset after moving from `byte_offset` in `direction`. `text` is the laid out text
+	/// (for grapheme and word boundaries); the result is a char boundary in `0..=text.len()`.
+	pub fn move_cursor(&self, text: &str, byte_offset: usize, direction: CursorMove) -> usize {
+		let offset = snap_char_boundary(text, byte_offset);
+		let vertical = self.is_vertical();
+		let moved = match direction {
+			CursorMove::DocStart => 0,
+			CursorMove::DocEnd => text.len(),
+			CursorMove::PrevGrapheme => prev_grapheme_boundary(text, offset),
+			CursorMove::NextGrapheme => next_grapheme_boundary(text, offset),
+			CursorMove::PrevWord => prev_word_boundary(text, offset),
+			CursorMove::NextWord => next_word_boundary(text, offset),
+			CursorMove::LineStart => self
+				.line_index_at(offset)
+				.map_or(0, |index| self.lines[index].byte_range.start),
+			CursorMove::LineEnd => self
+				.line_index_at(offset)
+				.map_or(text.len(), |index| self.line_end(index)),
+			CursorMove::Left if !vertical => prev_grapheme_boundary(text, offset),
+			CursorMove::Right if !vertical => next_grapheme_boundary(text, offset),
+			CursorMove::Up if vertical => prev_grapheme_boundary(text, offset),
+			CursorMove::Down if vertical => next_grapheme_boundary(text, offset),
+			// Previous line: above (horizontal) / the column to the right (vertical).
+			CursorMove::Up | CursorMove::Right => self.move_line(offset, false).unwrap_or(0),
+			// Next line: below (horizontal) / the column to the left (vertical).
+			CursorMove::Down | CursorMove::Left => self.move_line(offset, true).unwrap_or(text.len()),
+		};
+		snap_char_boundary(text, moved)
+	}
+
+	fn is_vertical(&self) -> bool {
+		self.writing_mode.is_vertical()
+	}
+
+	/// Coordinate along the line stacking axis: y (horizontal) or x (vertical).
+	fn block_coordinate(&self, point: [f32; 2]) -> f32 {
+		if self.is_vertical() { point[0] } else { point[1] }
+	}
+
+	/// Coordinate along the lines: x (horizontal) or y (vertical).
+	fn inline_coordinate(&self, point: [f32; 2]) -> f32 {
+		if self.is_vertical() { point[1] } else { point[0] }
+	}
+
+	/// Physical rect from inline and block-axis extents.
+	fn logical_rect(&self, inline: (f32, f32), block: (f32, f32)) -> Rect {
+		if self.is_vertical() {
+			Rect::new(block.0, inline.0, block.1, inline.1)
+		} else {
+			Rect::new(inline.0, block.0, inline.1, block.1)
+		}
+	}
+
+	/// `(low, high)` extent of the line box across the line (y horizontally, x vertically),
+	/// with a font-size fallback for degenerate boxes.
+	fn line_block_extent(&self, line: &LaidOutLine) -> (f32, f32) {
+		let bounds = &line.bounds;
+		let (low, high) = if self.is_vertical() {
+			(bounds.min_x, bounds.max_x)
+		} else {
+			(bounds.min_y, bounds.max_y)
+		};
+		if low.is_finite() && high.is_finite() && high > low {
+			(low, high)
+		} else if self.is_vertical() {
+			let axis = -line.baseline_or_center;
+			(axis - DEFAULT_FONT_SIZE * 0.5, axis + DEFAULT_FONT_SIZE * 0.5)
+		} else {
+			let baseline = line.baseline_or_center;
+			(baseline - DEFAULT_FONT_SIZE * 0.8, baseline + DEFAULT_FONT_SIZE * 0.2)
+		}
+	}
+
+	/// Line the caret at `byte_offset` is drawn on: the last line starting at or before it.
+	fn line_index_at(&self, byte_offset: usize) -> Option<usize> {
+		if self.lines.is_empty() {
+			return None;
+		}
+		let index = self.lines.partition_point(|line| line.byte_range.start <= byte_offset);
+		Some(index.saturating_sub(1))
+	}
+
+	/// Line nearest to `block` (inside or closest edge; ties go to the nearer center).
+	fn closest_line(&self, block: f32) -> usize {
+		let key = |line: &LaidOutLine| {
+			let (low, high) = self.line_block_extent(line);
+			let gap = if block < low {
+				low - block
+			} else if block > high {
+				block - high
+			} else {
+				0.0
+			};
+			(gap, (block - (low + high) * 0.5).abs())
+		};
+		self.lines
+			.iter()
+			.enumerate()
+			.min_by(|(_, a), (_, b)| {
+				let (a, b) = (key(a), key(b));
+				a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+			})
+			.map_or(0, |(index, _)| index)
+	}
+
+	/// Graphemes and tate-chu-yoko units of `line`, in visual order.
+	fn line_items(&self, line: &LaidOutLine) -> Vec<Item> {
+		let range = line.cluster_range.start.min(self.clusters.len())..line.cluster_range.end.min(self.clusters.len());
+		let mut items = Vec::new();
+		let mut index = range.start;
+		while index < range.end {
+			let first = &self.clusters[index];
+			let tcy = first.is_tate_chu_yoko();
+			let mut end = index + 1;
+			while end < range.end {
+				let next = &self.clusters[end];
+				let same = if tcy {
+					next.is_tate_chu_yoko() && (next.inline_pos - first.inline_pos).abs() <= EPSILON
+				} else {
+					!next.is_tate_chu_yoko() && next.grapheme_index == first.grapheme_index
+				};
+				if !same {
+					break;
+				}
+				end += 1;
+			}
+			let group = &self.clusters[index..end];
+			let bytes = group.iter().map(|cluster| cluster.byte_range.start).min().unwrap_or(0)
+				..group.iter().map(|cluster| cluster.byte_range.end).max().unwrap_or(0);
+			let inline = group
+				.iter()
+				.map(|cluster| self.cluster_inline_extent(line, cluster))
+				.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+				.unwrap_or((line.inline_start, line.inline_start));
+			items.push(Item {
+				clusters: index..end,
+				bytes,
+				inline,
+				rtl: first.is_rtl,
+				tcy,
+			});
+			index = end;
+		}
+		items
+	}
+
+	/// `(low, high)` inline extent of a cluster: its advance (tracking and kerning after it
+	/// included), or the slot of a tate-chu-yoko cluster.
+	fn cluster_inline_extent(&self, line: &LaidOutLine, cluster: &LaidOutCluster) -> (f32, f32) {
+		if cluster.is_tate_chu_yoko() {
+			let bounds = &cluster.bounds;
+			return (bounds.min_y.min(bounds.max_y), bounds.min_y.max(bounds.max_y));
+		}
+		let start = line.inline_start + cluster.inline_pos;
+		let end = start + cluster.inline_advance;
+		(start.min(end), start.max(end))
+	}
+
+	/// Caret offset on line `line_index` closest to `point`.
+	fn hit_line(&self, line_index: usize, point: [f32; 2]) -> usize {
+		let line = &self.lines[line_index];
+		let items = self.line_items(line);
+		let inline = self.inline_coordinate(point);
+		let item = items.iter().find(|item| item.distance(inline) == 0.0).or_else(|| {
+			items
+				.iter()
+				.min_by(|a, b| a.distance(inline).total_cmp(&b.distance(inline)))
+		});
+		let Some(item) = item else {
+			return line.byte_range.start;
+		};
+		let offset = if item.tcy {
+			self.hit_tate_chu_yoko(item, point)
+		} else {
+			let before_middle = inline < (item.inline.0 + item.inline.1) * 0.5;
+			if before_middle != item.rtl {
+				item.bytes.start
+			} else {
+				item.bytes.end
+			}
+		};
+		if offset == line.byte_range.end && !line.is_hard_break_end && line_index + 1 < self.lines.len() {
+			// That offset is drawn on the next line: stay before this line's last grapheme.
+			return self.line_end(line_index);
+		}
+		offset
+	}
+
+	/// Hit inside a tate-chu-yoko unit: its edges near the slot ends, else between its
+	/// characters by x.
+	fn hit_tate_chu_yoko(&self, item: &Item, point: [f32; 2]) -> usize {
+		let (low, high) = item.inline;
+		let band = (high - low) * TCY_EDGE_BAND;
+		let inline = point[1];
+		if inline <= low + band {
+			return item.bytes.start;
+		}
+		if inline >= high - band {
+			return item.bytes.end;
+		}
+		let x = point[0];
+		let distance = |cluster: &LaidOutCluster| {
+			if x < cluster.bounds.min_x {
+				cluster.bounds.min_x - x
+			} else if x > cluster.bounds.max_x {
+				x - cluster.bounds.max_x
+			} else {
+				0.0
+			}
+		};
+		let clusters = &self.clusters[item.clusters.clone()];
+		let cluster = clusters
+			.iter()
+			.find(|cluster| distance(cluster) == 0.0)
+			.or_else(|| clusters.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))));
+		match cluster {
+			Some(cluster) if x < cluster.bounds.center()[0] => cluster.byte_range.start,
+			Some(cluster) => cluster.byte_range.end,
+			None => item.bytes.start,
+		}
+	}
+
+	/// Where the caret at `offset` sits on `line`.
+	fn caret_position(&self, line: &LaidOutLine, offset: usize) -> CaretPosition {
+		let items = self.line_items(line);
+		if let Some(item) = items.iter().find(|item| item.bytes.start == offset) {
+			return CaretPosition::Inline(item.leading());
+		}
+		if let Some(item) = items
+			.iter()
+			.find(|item| item.bytes.start < offset && offset < item.bytes.end)
+		{
+			return self.caret_inside(item, offset);
+		}
+		if let Some(item) = items.iter().find(|item| item.bytes.end == offset) {
+			return CaretPosition::Inline(item.trailing());
+		}
+		let first = items.iter().min_by_key(|item| item.bytes.start);
+		let last = items.iter().max_by_key(|item| item.bytes.end);
+		match (first, last) {
+			(Some(first), _) if offset <= first.bytes.start => CaretPosition::Inline(first.leading()),
+			(_, Some(last)) => CaretPosition::Inline(last.trailing()),
+			_ => CaretPosition::Inline(line.inline_start),
+		}
+	}
+
+	/// Caret strictly inside an item: between tate-chu-yoko characters, or interpolated through
+	/// a multi-character cluster (ligature).
+	fn caret_inside(&self, item: &Item, offset: usize) -> CaretPosition {
+		if item.tcy {
+			let clusters = &self.clusters[item.clusters.clone()];
+			let x = clusters
+				.iter()
+				.find(|cluster| cluster.byte_range.start == offset)
+				.map(|cluster| cluster.bounds.min_x)
+				.or_else(|| {
+					clusters
+						.iter()
+						.find(|cluster| cluster.byte_range.end == offset)
+						.map(|cluster| cluster.bounds.max_x)
+				})
+				.or_else(|| {
+					clusters
+						.iter()
+						.find(|cluster| cluster.byte_range.contains(&offset))
+						.map(|cluster| {
+							let t = fraction(&cluster.byte_range, offset);
+							cluster.bounds.min_x + (cluster.bounds.max_x - cluster.bounds.min_x) * t
+						})
+				});
+			if let Some(x) = x {
+				return CaretPosition::Cross { x, inline: item.inline };
+			}
+		}
+		let t = fraction(&item.bytes, offset);
+		let (low, high) = item.inline;
+		CaretPosition::Inline(if item.rtl {
+			high - (high - low) * t
+		} else {
+			low + (high - low) * t
+		})
+	}
+
+	/// End offset of a visual line for [`CursorMove::LineEnd`]: the line's end, or before the
+	/// last grapheme of a soft-wrapped line (its end offset is drawn on the next line).
+	fn line_end(&self, line_index: usize) -> usize {
+		let line = &self.lines[line_index];
+		if line.is_hard_break_end || line_index + 1 >= self.lines.len() {
+			return line.byte_range.end;
+		}
+		self.line_items(line)
+			.iter()
+			.max_by_key(|item| item.bytes.end)
+			.map_or(line.byte_range.start, |item| item.bytes.start)
+			.max(line.byte_range.start)
+	}
+
+	/// Caret on the previous / next line at the current inline position; `None` past the
+	/// first / last line.
+	fn move_line(&self, offset: usize, forward: bool) -> Option<usize> {
+		let current = self.line_index_at(offset)?;
+		let target = if forward {
+			current.checked_add(1).filter(|index| *index < self.lines.len())?
+		} else {
+			current.checked_sub(1)?
+		};
+		let inline = self.caret_position(&self.lines[current], offset).inline();
+		let (low, high) = self.line_block_extent(&self.lines[target]);
+		let block = (low + high) * 0.5;
+		let point = if self.is_vertical() {
+			[block, inline]
+		} else {
+			[inline, block]
+		};
+		Some(self.hit_line(target, point))
+	}
+}
+
+/// Position of `offset` inside `range` as `0..=1`.
+fn fraction(range: &Range<usize>, offset: usize) -> f32 {
+	let length = range.end.saturating_sub(range.start);
+	if length == 0 {
+		return 0.0;
+	}
+	(offset.saturating_sub(range.start).min(length)) as f32 / length as f32
+}
+
+#[cfg(test)]
+mod tests {
+	use unicode_segmentation::UnicodeSegmentation;
+
+	use super::*;
+	use crate::font_catalog::FontCatalog;
+	use crate::layout::layout_text;
+	use crate::model::document::TextDocument;
+	use crate::model::paragraph::{BlockAlign, BoxMode, OverflowMode, WritingMode};
+	use crate::model::rich_text::StyleSpan;
+	use crate::model::style::CharacterStylePatch;
+
+	const FAMILY: &str = "👨‍👩‍👧‍👦";
+
+	fn catalog() -> FontCatalog {
+		FontCatalog::with_bundled_only()
+	}
+
+	fn horizontal(text: &str) -> TextDocument {
+		let mut document = TextDocument::new(text);
+		document.paragraph.block_alignment = BlockAlign::FirstBaseline;
+		document
+	}
+
+	fn vertical(text: &str) -> TextDocument {
+		let mut document = TextDocument::new(text);
+		document.paragraph.writing_mode = WritingMode::VerticalRl;
+		document.paragraph.block_alignment = BlockAlign::Start;
+		document
+	}
+
+	fn area(mut document: TextDocument, width: f32, height: f32) -> TextDocument {
+		document.paragraph.box_mode = BoxMode::Area {
+			width,
+			height,
+			overflow: OverflowMode::Visible,
+		};
+		document
+	}
+
+	fn tate_chu_yoko(mut document: TextDocument, range: Range<usize>) -> TextDocument {
+		document.spans.push(StyleSpan::new(
+			range.start,
+			range.end,
+			CharacterStylePatch {
+				tate_chu_yoko: Some(true),
+				..CharacterStylePatch::default()
+			},
+		));
+		document
+	}
+
+	fn layout(document: &TextDocument, catalog: &FontCatalog) -> TextLayout {
+		layout_text(&document.evaluate(0.0), catalog)
+	}
+
+	fn midpoint((p0, p1): ([f32; 2], [f32; 2])) -> [f32; 2] {
+		[(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5]
+	}
+
+	fn close(a: f32, b: f32) -> bool {
+		(a - b).abs() < 1e-3
+	}
+
+	fn grapheme_boundaries(text: &str) -> Vec<usize> {
+		let mut boundaries: Vec<usize> = text.grapheme_indices(true).map(|(start, _)| start).collect();
+		boundaries.push(text.len());
+		boundaries
+	}
+
+	fn cluster(layout: &TextLayout, start: usize) -> &LaidOutCluster {
+		layout
+			.clusters
+			.iter()
+			.find(|cluster| cluster.byte_range.start == start)
+			.unwrap()
+	}
+
+	#[test]
+	fn hit_test_single_line() {
+		let catalog = catalog();
+		let result = layout(&horizontal("Hello"), &catalog);
+		assert_eq!(result.text_len, 5);
+		let y = result.lines[0].bounds.center()[1];
+		assert_eq!(result.hit_test([-1000.0, y]), 0);
+		assert_eq!(result.hit_test([1000.0, y]), 5);
+		assert_eq!(result.hit_test([0.0, -1000.0]), 0, "above the line still hits it");
+		for cluster in &result.clusters {
+			let bounds = cluster.bounds;
+			let quarter = bounds.width() * 0.25;
+			assert_eq!(result.hit_test([bounds.min_x + quarter, y]), cluster.byte_range.start);
+			assert_eq!(result.hit_test([bounds.max_x - quarter, y]), cluster.byte_range.end);
+		}
+		assert_eq!(result.hit_test([f32::NAN, f32::INFINITY]), result.hit_test([0.0, 0.0]));
+	}
+
+	#[test]
+	fn hit_test_right_to_left_clusters() {
+		let catalog = catalog();
+		// "אבג" (bytes 4..10) is a right-to-left run: visually ג ב א.
+		let text = "abc אבג";
+		let result = layout(&horizontal(text), &catalog);
+		let y = result.lines[0].bounds.center()[1];
+		for start in [4, 6, 8] {
+			let cluster = cluster(&result, start);
+			assert!(cluster.is_rtl);
+			let bounds = cluster.bounds;
+			let quarter = bounds.width() * 0.25;
+			assert_eq!(result.hit_test([bounds.max_x - quarter, y]), start, "right half: start");
+			assert_eq!(
+				result.hit_test([bounds.min_x + quarter, y]),
+				start + 2,
+				"left half: end"
+			);
+			// The caret at a character's start is its right edge.
+			assert!(close(result.caret_segment(start).0[0], bounds.max_x));
+		}
+		assert!(!cluster(&result, 0).is_rtl);
+	}
+
+	#[test]
+	fn hit_test_multiple_lines_and_empty_lines() {
+		let catalog = catalog();
+		let result = layout(&horizontal("A\n\nB"), &catalog);
+		assert_eq!(result.lines.len(), 3);
+		let line_y = |index: usize| result.lines[index].bounds.center()[1];
+		assert_eq!(result.hit_test([-1000.0, line_y(0)]), 0);
+		assert_eq!(result.hit_test([1000.0, line_y(0)]), 1);
+		// The empty line only has its start.
+		assert_eq!(result.hit_test([-1000.0, line_y(1)]), 2);
+		assert_eq!(result.hit_test([1000.0, line_y(1)]), 2);
+		assert_eq!(result.hit_test([1000.0, line_y(2)]), 4);
+		assert_eq!(result.hit_test([1000.0, 1e6]), 4, "below everything: last line");
+
+		let empty = layout(&horizontal(""), &catalog);
+		assert_eq!(empty.text_len, 0);
+		for point in [[0.0, 0.0], [-50.0, 300.0], [80.0, -40.0]] {
+			assert_eq!(empty.hit_test(point), 0);
+		}
+	}
+
+	#[test]
+	fn hit_test_wrapped_area_text() {
+		let catalog = catalog();
+		let text = "alpha beta gamma delta";
+		let result = layout(&area(horizontal(text), 300.0, 400.0), &catalog);
+		assert!(result.lines.len() > 1, "{:?}", result.lines);
+		for (index, line) in result.lines.iter().enumerate() {
+			let y = line.bounds.center()[1];
+			assert_eq!(result.hit_test([-1000.0, y]), line.byte_range.start);
+			let far_right = result.hit_test([1000.0, y]);
+			if index + 1 < result.lines.len() {
+				// The soft-wrap end belongs to the next line: stay before the trailing space.
+				assert_eq!(far_right, line.byte_range.end - 1, "line {index}");
+				assert_eq!(&text[far_right..line.byte_range.end], " ");
+			} else {
+				assert_eq!(far_right, text.len());
+			}
+		}
+	}
+
+	#[test]
+	fn hit_test_vertical_columns() {
+		let catalog = catalog();
+		let result = layout(&vertical("ab\ncd"), &catalog);
+		assert_eq!(result.lines.len(), 2);
+		let (right, left) = (&result.lines[0], &result.lines[1]);
+		assert!(
+			left.bounds.max_x <= right.bounds.min_x + 1e-3,
+			"line 1 is left of line 0"
+		);
+		let top = right.bounds.min_y - 1000.0;
+		let bottom = right.bounds.max_y + 1000.0;
+		assert_eq!(result.hit_test([right.bounds.center()[0], top]), 0);
+		assert_eq!(result.hit_test([right.bounds.center()[0], bottom]), 2);
+		assert_eq!(result.hit_test([left.bounds.center()[0], top]), 3);
+		assert_eq!(result.hit_test([left.bounds.center()[0], bottom]), 5);
+		assert_eq!(result.hit_test([-1e5, top]), 3, "far left: the last column");
+		assert_eq!(result.hit_test([1e5, bottom]), 2, "far right: the first column");
+		// Bottom half of a character → its end, top half → its start.
+		for start in [0, 1, 3, 4] {
+			let bounds = cluster(&result, start).bounds;
+			let x = bounds.center()[0];
+			let quarter = bounds.height() * 0.25;
+			assert_eq!(result.hit_test([x, bounds.max_y - quarter]), start + 1);
+			assert_eq!(result.hit_test([x, bounds.min_y + quarter]), start);
+		}
+	}
+
+	#[test]
+	fn hit_test_inside_tate_chu_yoko() {
+		let catalog = catalog();
+		// "あ" 0..3, "12" 3..5 (tate-chu-yoko), "い" 5..8.
+		let result = layout(&tate_chu_yoko(vertical("あ12い"), 3..5), &catalog);
+		let (one, two) = (cluster(&result, 3).bounds, cluster(&result, 4).bounds);
+		let y = one.center()[1];
+		assert_eq!(result.hit_test([one.min_x + one.width() * 0.25, y]), 3);
+		assert_eq!(result.hit_test([one.max_x - one.width() * 0.1, y]), 4);
+		assert_eq!(result.hit_test([two.max_x - two.width() * 0.1, y]), 5);
+		assert_eq!(
+			result.hit_test([one.center()[0], one.min_y + 0.5]),
+			3,
+			"top of the slot"
+		);
+		assert_eq!(
+			result.hit_test([one.center()[0], one.max_y - 0.5]),
+			5,
+			"bottom of the slot"
+		);
+	}
+
+	fn assert_round_trip(result: &TextLayout, text: &str) {
+		for offset in grapheme_boundaries(text) {
+			let segment = result.caret_segment(offset);
+			assert_eq!(
+				result.hit_test(midpoint(segment)),
+				offset,
+				"{text:?} at {offset}: {segment:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn caret_segments_round_trip_through_hit_test() {
+		let catalog = catalog();
+		let texts = [
+			"Hello world\nab\n\nxyz",
+			"",
+			"\n",
+			"tail\n",
+			&format!("a{FAMILY}b\ne\u{301}f"),
+			"日本語の\nテキスト",
+		];
+		for text in texts {
+			let horizontal_layout = layout(&horizontal(text), &catalog);
+			assert_round_trip(&horizontal_layout, text);
+			let vertical_layout = layout(&vertical(text), &catalog);
+			assert_round_trip(&vertical_layout, text);
+		}
+		let wrapped = "alpha beta gamma delta epsilon";
+		let horizontal_layout = layout(&area(horizontal(wrapped), 120.0, 400.0), &catalog);
+		assert!(horizontal_layout.lines.len() > 2);
+		assert_round_trip(&horizontal_layout, wrapped);
+		let vertical_layout = layout(&area(vertical(wrapped), 400.0, 120.0), &catalog);
+		assert!(vertical_layout.lines.len() > 2);
+		assert_round_trip(&vertical_layout, wrapped);
+
+		let tcy_text = "あ12い\nう34";
+		let tcy = layout(
+			&tate_chu_yoko(tate_chu_yoko(vertical(tcy_text), 3..5), 12..14),
+			&catalog,
+		);
+		assert_round_trip(&tcy, tcy_text);
+	}
+
+	#[test]
+	fn caret_segments_follow_the_writing_mode() {
+		let catalog = catalog();
+		let result = layout(&horizontal("ab\ncd"), &catalog);
+		for offset in 0..=5 {
+			let (p0, p1) = result.caret_segment(offset);
+			let line = &result.lines[if offset <= 2 { 0 } else { 1 }];
+			assert!(close(p0[0], p1[0]), "vertical bar");
+			assert!(close(p0[1], line.bounds.min_y) && close(p1[1], line.bounds.max_y));
+		}
+		// Line start / end are the line's inline edges.
+		let line = &result.lines[0];
+		assert!(close(result.caret_segment(0).0[0], line.bounds.min_x));
+		assert!(close(result.caret_segment(2).0[0], line.bounds.max_x));
+		assert!(close(result.caret_segment(3).0[0], result.lines[1].bounds.min_x));
+		assert_eq!(result.caret_segment(99), result.caret_segment(5), "clamped to the text");
+
+		let vertical_layout = layout(&vertical("ab\ncd"), &catalog);
+		for offset in 0..=5 {
+			let (p0, p1) = vertical_layout.caret_segment(offset);
+			let line = &vertical_layout.lines[if offset <= 2 { 0 } else { 1 }];
+			assert!(close(p0[1], p1[1]), "horizontal bar");
+			assert!(close(p0[0], line.bounds.min_x) && close(p1[0], line.bounds.max_x));
+		}
+		assert!(close(
+			vertical_layout.caret_segment(2).0[1],
+			cluster(&vertical_layout, 1).bounds.max_y
+		));
+
+		for document in [horizontal(""), vertical("")] {
+			let empty = layout(&document, &catalog);
+			let (p0, p1) = empty.caret_segment(0);
+			assert!((p1[0] - p0[0]).abs() + (p1[1] - p0[1]).abs() > 1.0, "visible caret");
+		}
+
+		// Between tate-chu-yoko digits the caret runs along the column.
+		let tcy = layout(&tate_chu_yoko(vertical("あ12い"), 3..5), &catalog);
+		let (p0, p1) = tcy.caret_segment(4);
+		let one = cluster(&tcy, 3).bounds;
+		assert!(close(p0[0], p1[0]) && close(p0[0], one.max_x));
+		assert!(close(p0[1], one.min_y) && close(p1[1], one.max_y));
+		let (p0, p1) = tcy.caret_segment(3);
+		assert!(close(p0[1], p1[1]) && close(p0[1], one.min_y));
+	}
+
+	#[test]
+	fn soft_wrap_offsets_are_drawn_on_the_next_line() {
+		let catalog = catalog();
+		let result = layout(&area(horizontal("alpha beta gamma"), 80.0, 400.0), &catalog);
+		assert!(result.lines.len() > 1);
+		let boundary = result.lines[1].byte_range.start;
+		assert_eq!(result.lines[0].byte_range.end, boundary);
+		let (p0, _) = result.caret_segment(boundary);
+		assert!(close(p0[0], result.lines[1].bounds.min_x));
+		assert!(close(p0[1], result.lines[1].bounds.min_y));
+	}
+
+	#[test]
+	fn selection_rects_cover_selected_clusters() {
+		let catalog = catalog();
+		let result = layout(&horizontal("Hello"), &catalog);
+		assert!(result.selection_rects(2..2).is_empty());
+		let rects = result.selection_rects(Range { start: 3, end: 1 });
+		assert_eq!(rects.len(), 1, "touching clusters merge");
+		let line = &result.lines[0];
+		let expected = Rect::new(
+			cluster(&result, 1).bounds.min_x,
+			line.bounds.min_y,
+			cluster(&result, 2).bounds.max_x,
+			line.bounds.max_y,
+		);
+		assert_eq!(rects[0], expected);
+		let all = result.selection_rects(0..usize::MAX);
+		assert_eq!(all, vec![line.bounds]);
+
+		// Multi-line with an empty line in the middle.
+		let result = layout(&horizontal("ab\n\ncd"), &catalog);
+		let rects = result.selection_rects(1..5);
+		assert_eq!(rects.len(), 3, "{rects:?}");
+		let (first, empty, last) = (&result.lines[0], &result.lines[1], &result.lines[2]);
+		assert!(close(rects[0].min_x, cluster(&result, 1).bounds.min_x));
+		assert!(close(rects[0].max_x, first.bounds.max_x));
+		assert!(close(rects[1].min_x, empty.inline_start));
+		assert!(close(
+			rects[1].width(),
+			empty.bounds.height() * EMPTY_LINE_SELECTION_RATIO
+		));
+		assert!(close(rects[1].min_y, empty.bounds.min_y) && close(rects[1].max_y, empty.bounds.max_y));
+		assert_eq!(
+			rects[2],
+			Rect::new(
+				last.bounds.min_x,
+				last.bounds.min_y,
+				cluster(&result, 4).bounds.max_x,
+				last.bounds.max_y
+			)
+		);
+		// Selecting only the newline before the empty line does not highlight it.
+		assert_eq!(result.selection_rects(2..3).len(), 0);
+		assert_eq!(result.selection_rects(3..4).len(), 1);
+	}
+
+	#[test]
+	fn vertical_selection_rects() {
+		let catalog = catalog();
+		let result = layout(&vertical("abc\ndef"), &catalog);
+		let rects = result.selection_rects(1..6);
+		assert_eq!(rects.len(), 2);
+		let (right, left) = (&result.lines[0], &result.lines[1]);
+		assert_eq!(
+			rects[0],
+			Rect::new(
+				right.bounds.min_x,
+				cluster(&result, 1).bounds.min_y,
+				right.bounds.max_x,
+				right.bounds.max_y
+			)
+		);
+		assert_eq!(
+			rects[1],
+			Rect::new(
+				left.bounds.min_x,
+				left.bounds.min_y,
+				left.bounds.max_x,
+				cluster(&result, 5).bounds.max_y
+			)
+		);
+
+		// Part of a tate-chu-yoko unit: only that digit's slice; the whole unit merges with
+		// its neighbours.
+		let tcy = layout(&tate_chu_yoko(vertical("あ12い"), 3..5), &catalog);
+		assert_eq!(tcy.selection_rects(3..4), vec![cluster(&tcy, 3).bounds]);
+		assert_eq!(tcy.selection_rects(4..8).len(), 2);
+		let whole = tcy.selection_rects(0..8);
+		assert_eq!(whole.len(), 1);
+		for cluster in &tcy.clusters {
+			let bounds = cluster.bounds;
+			assert!(whole[0].contains([bounds.min_x, bounds.min_y]) && whole[0].contains([bounds.max_x, bounds.max_y]));
+		}
+	}
+
+	#[test]
+	fn horizontal_cursor_movement() {
+		let catalog = catalog();
+		let text = "abc def\nabc def";
+		let result = layout(&horizontal(text), &catalog);
+		let step = |offset, direction| result.move_cursor(text, offset, direction);
+		assert_eq!(step(0, CursorMove::Right), 1);
+		assert_eq!(step(1, CursorMove::Left), 0);
+		assert_eq!(step(0, CursorMove::Left), 0);
+		assert_eq!(step(2, CursorMove::Down), 10);
+		assert_eq!(step(10, CursorMove::Up), 2);
+		assert_eq!(step(7, CursorMove::Down), 15);
+		assert_eq!(step(2, CursorMove::Up), 0, "first line: document start");
+		assert_eq!(step(10, CursorMove::Down), text.len(), "last line: document end");
+		assert_eq!(step(5, CursorMove::LineStart), 0);
+		assert_eq!(step(5, CursorMove::LineEnd), 7);
+		assert_eq!(step(9, CursorMove::LineStart), 8);
+		assert_eq!(step(9, CursorMove::LineEnd), 15);
+		assert_eq!(step(5, CursorMove::PrevWord), 4);
+		assert_eq!(step(4, CursorMove::PrevWord), 0);
+		assert_eq!(step(0, CursorMove::NextWord), 3);
+		assert_eq!(step(3, CursorMove::NextWord), 7);
+		assert_eq!(step(7, CursorMove::NextWord), 11);
+		assert_eq!(step(6, CursorMove::DocStart), 0);
+		assert_eq!(step(6, CursorMove::DocEnd), text.len());
+		assert_eq!(step(7, CursorMove::NextGrapheme), 8);
+		assert_eq!(step(8, CursorMove::PrevGrapheme), 7);
+
+		let emoji = format!("a{FAMILY}b");
+		let result = layout(&horizontal(&emoji), &catalog);
+		assert_eq!(result.move_cursor(&emoji, 1, CursorMove::Right), 1 + FAMILY.len());
+		assert_eq!(result.move_cursor(&emoji, 1 + FAMILY.len(), CursorMove::Left), 1);
+		assert_eq!(result.move_cursor(&emoji, 4, CursorMove::Right), 1 + FAMILY.len());
+	}
+
+	#[test]
+	fn wrapped_line_end_stays_on_its_line() {
+		let catalog = catalog();
+		let text = "alpha beta gamma";
+		let result = layout(&area(horizontal(text), 80.0, 400.0), &catalog);
+		assert!(result.lines.len() > 1);
+		let first = &result.lines[0];
+		let end = result.move_cursor(text, 0, CursorMove::LineEnd);
+		assert_eq!(end, first.byte_range.end - 1);
+		assert_eq!(result.move_cursor(text, end, CursorMove::LineStart), 0);
+		let last = result.lines.len() - 1;
+		let tail = result.lines[last].byte_range.start;
+		assert_eq!(result.move_cursor(text, tail, CursorMove::LineEnd), text.len());
+	}
+
+	#[test]
+	fn vertical_cursor_movement() {
+		let catalog = catalog();
+		let text = "abc def\nabc def";
+		let result = layout(&vertical(text), &catalog);
+		let step = |offset, direction| result.move_cursor(text, offset, direction);
+		// Along the column.
+		assert_eq!(step(0, CursorMove::Down), 1);
+		assert_eq!(step(1, CursorMove::Up), 0);
+		// Left = next column (line 1), right = previous column (line 0).
+		assert_eq!(step(2, CursorMove::Left), 10);
+		assert_eq!(step(10, CursorMove::Right), 2);
+		assert_eq!(step(2, CursorMove::Right), 0, "rightmost column: document start");
+		assert_eq!(step(10, CursorMove::Left), text.len(), "leftmost column: document end");
+		assert_eq!(step(5, CursorMove::LineStart), 0);
+		assert_eq!(step(5, CursorMove::LineEnd), 7);
+		assert_eq!(step(12, CursorMove::LineStart), 8);
+		assert_eq!(step(12, CursorMove::LineEnd), 15);
+		assert_eq!(step(5, CursorMove::PrevWord), 4);
+		assert_eq!(step(4, CursorMove::NextWord), 7);
+		assert_eq!(step(7, CursorMove::NextWord), 11);
+
+		// Column moves keep the position along the column through tate-chu-yoko units.
+		let tcy_text = "あ12い\nうえお";
+		let tcy = layout(&tate_chu_yoko(vertical(tcy_text), 3..5), &catalog);
+		assert_eq!(tcy.move_cursor(tcy_text, 0, CursorMove::Left), 9);
+		assert_eq!(tcy.move_cursor(tcy_text, 15, CursorMove::Right), 5);
+		assert_eq!(tcy.move_cursor(tcy_text, 3, CursorMove::Down), 4);
+	}
+}

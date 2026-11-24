@@ -238,6 +238,8 @@ pub struct LaidOutCluster {
 	pub word_index: usize,
 	pub line_index: usize,
 	pub is_whitespace: bool,
+	/// Right-to-left run (BiDi): the cluster's logical start is its right edge.
+	pub is_rtl: bool,
 	/// Orientation of the cluster's glyphs.
 	pub orientation: GlyphOrientation,
 	/// Line box slice of the cluster (inline advance × line ascent/descent, grown by the
@@ -300,6 +302,8 @@ pub struct LaidOutLine {
 #[derive(Debug, Clone)]
 pub struct TextLayout {
 	pub writing_mode: WritingMode,
+	/// Byte length of the laid out text (caret offsets range over `0..=text_len`).
+	pub text_len: usize,
 	pub lines: Vec<LaidOutLine>,
 	/// Line by line, in visual order inside each line.
 	pub clusters: Vec<LaidOutCluster>,
@@ -374,6 +378,7 @@ struct PendingCluster {
 	/// Tracking and manual kerning included in `inline_advance` (`0` for the line's last cluster).
 	tracking_after: f32,
 	is_whitespace: bool,
+	is_rtl: bool,
 	/// Font extents of the cluster's run (towards the block start / end), baseline shift excluded.
 	ascent: f32,
 	descent: f32,
@@ -730,6 +735,7 @@ fn build_layout(
 				word_index: index.word_index(byte),
 				line_index,
 				is_whitespace: pending_cluster.is_whitespace,
+				is_rtl: pending_cluster.is_rtl,
 				orientation: pending_cluster.orientation,
 				bounds,
 				anchor_point,
@@ -770,6 +776,7 @@ fn build_layout(
 
 	TextLayout {
 		writing_mode: mode,
+		text_len: text.len(),
 		lines,
 		clusters,
 		glyphs,
@@ -1274,6 +1281,7 @@ fn place_line(shaped: ShapedLine, evaluated: &EvaluatedText, vertical: bool) -> 
 				inline_advance: pen - cluster_pen,
 				tracking_after: 0.0,
 				is_whitespace,
+				is_rtl: run.is_rtl(),
 				ascent: run_ascent,
 				descent: run_descent,
 				shift,
@@ -1444,6 +1452,7 @@ fn place_tate_chu_yoko(
 				inline_advance: if is_first { slot } else { 0.0 },
 				tracking_after: 0.0,
 				is_whitespace,
+				is_rtl: false,
 				ascent: half_block,
 				descent: half_block,
 				shift,

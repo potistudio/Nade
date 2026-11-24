@@ -3,6 +3,7 @@
 pub mod animation;
 pub mod appearance;
 pub mod document;
+pub mod editing;
 pub mod font;
 pub mod paragraph;
 pub mod preset;
@@ -19,6 +20,7 @@ pub use appearance::{
 	TextAppearance, TextBackground, TextStroke, WHITE, sample_stops,
 };
 pub use document::{EvaluatedText, TextDocument};
+pub use editing::KERNING_EPSILON;
 pub use font::{
 	DEFAULT_FONT_FAMILY, DEFAULT_FONT_WEIGHT, FontSpec, FontTag, FontVariationAxisValue, MAX_FONT_WEIGHT,
 	MIN_FONT_WEIGHT, OpenTypeFeatures, font_family_from_legacy_path, is_bundled_font_path,
@@ -28,7 +30,9 @@ pub use paragraph::{
 };
 pub use preset::{ParagraphStyleSubset, TextStylePreset};
 pub use rich_text::{
-	KerningOverride, StyleSpan, kerning_at, normalize_kerning, normalize_spans, style_at, style_boundaries,
+	KerningOverride, StyleSpan, ceil_grapheme_boundary, coalesce_spans, flatten_spans, floor_grapheme_boundary,
+	is_grapheme_boundary, kerning_at, next_grapheme_boundary, next_word_boundary, normalize_kerning, normalize_spans,
+	prev_grapheme_boundary, prev_word_boundary, snap_char_boundary, style_at, style_boundaries,
 };
 pub use style::{
 	CharacterStyle, CharacterStylePatch, DEFAULT_FONT_SIZE, TextDecoration, TextOrientation, TextTransform,
