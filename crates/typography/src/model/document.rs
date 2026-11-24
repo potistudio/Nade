@@ -2,7 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::animation::{EvaluatedAnimator, SourceTextTrack, TextAnimation, TextAnimator, sort_key_times};
+use nade_core::AnimationCurve;
+
+use super::animation::{
+	CurveSet, EvaluatedAnimator, SourceTextTrack, TextAnimation, TextAnimator, TextPropertyChannel,
+	adjacent_curve_key_time, closest_time, sort_key_times, toggle_curve_key,
+};
 use super::appearance::{FillStyle, TextAppearance};
 use super::font::FontSpec;
 use super::paragraph::{ParagraphStyle, TextAlign};
@@ -158,6 +163,221 @@ impl TextDocument {
 			changed |= animator.easy_ease(time);
 		}
 		changed
+	}
+}
+
+/// Handle to one key of a [`TextDocument`], taken with [`TextDocument::keys_at`] when a drag
+/// starts and valid until the document's structure changes (strokes, variation axes or animators
+/// added / removed). Moving keys never invalidates handles: curve keys keep their id and source
+/// text keys are clamped between their neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextKeyRef {
+	/// Key `id` of the `curve`-th curve in visiting order ([`TextDocument::curve_count`]).
+	Curve { curve: usize, id: u64 },
+	/// Key `index` of [`TextDocument::source_text`].
+	SourceText { index: usize },
+}
+
+impl CurveSet for TextDocument {
+	fn for_each_curve(&self, visit: &mut dyn FnMut(&AnimationCurve)) {
+		self.animation.for_each_curve(visit);
+		for animator in &self.animators {
+			animator.for_each_curve(visit);
+		}
+	}
+
+	fn for_each_curve_mut(&mut self, visit: &mut dyn FnMut(&mut AnimationCurve)) {
+		self.animation.for_each_curve_mut(visit);
+		for animator in &mut self.animators {
+			animator.for_each_curve_mut(visit);
+		}
+	}
+}
+
+impl TextDocument {
+	/// Number of curves (layer properties, then every animator's selector and properties).
+	pub fn curve_count(&self) -> usize {
+		let mut count = 0;
+		self.for_each_curve(&mut |_| count += 1);
+		count
+	}
+
+	/// Every key sitting at `time` (curve keys and the source text key).
+	pub fn keys_at(&self, time: f32) -> Vec<TextKeyRef> {
+		let mut keys = Vec::new();
+		let mut curve_index = 0;
+		self.for_each_curve(&mut |curve| {
+			if let Some(key) = curve.key_at(time) {
+				keys.push(TextKeyRef::Curve {
+					curve: curve_index,
+					id: key.id,
+				});
+			}
+			curve_index += 1;
+		});
+		if let Some(index) = self.source_text.key_index_at(time) {
+			keys.push(TextKeyRef::SourceText { index });
+		}
+		keys
+	}
+
+	/// Whether any track has a key at `time`.
+	pub fn has_keys_at(&self, time: f32) -> bool {
+		!self.keys_at(time).is_empty()
+	}
+
+	/// Time of a key, if the handle still points at one.
+	pub fn key_time(&self, key: TextKeyRef) -> Option<f32> {
+		match key {
+			TextKeyRef::Curve { curve, id } => {
+				let mut time = None;
+				let mut index = 0;
+				self.for_each_curve(&mut |candidate| {
+					if index == curve {
+						time = candidate.key(id).map(|key| key.time);
+					}
+					index += 1;
+				});
+				time
+			}
+			TextKeyRef::SourceText { index } => self.source_text.keys.get(index).map(|key| key.time),
+		}
+	}
+
+	/// Moves one key to `time`, keeping its value. Keys are clamped between their neighbours
+	/// (like [`AnimationCurve::set_key`]), so a handle keeps following the pointer through a whole
+	/// drag. Returns whether the key exists.
+	pub fn move_key(&mut self, key: TextKeyRef, time: f32) -> bool {
+		match key {
+			TextKeyRef::Curve { curve, id } => {
+				let mut moved = false;
+				let mut index = 0;
+				self.for_each_curve_mut(&mut |candidate| {
+					if index == curve
+						&& let Some(value) = candidate.key(id).map(|key| key.value)
+					{
+						moved = candidate.set_key(id, time, value);
+					}
+					index += 1;
+				});
+				moved
+			}
+			TextKeyRef::SourceText { index } => self.source_text.move_key(index, time),
+		}
+	}
+
+	/// One-shot move of every key at `origin` to `target`. Returns how many keys moved. For
+	/// interactive drags take [`Self::keys_at`] once and call [`Self::move_key`] instead.
+	pub fn move_keys_at(&mut self, origin: f32, target: f32) -> usize {
+		self.keys_at(origin)
+			.into_iter()
+			.filter(|key| self.move_key(*key, target))
+			.count()
+	}
+
+	/// Closest key time of any track strictly before / after (`forward`) `time`.
+	pub fn adjacent_key_time(&self, time: f32, forward: bool) -> Option<f32> {
+		closest_time(
+			adjacent_curve_key_time(self, time, forward),
+			self.source_text.adjacent_key_time(time, forward),
+			forward,
+		)
+	}
+
+	/// Stopwatch toggle on the source text: removes the key at `time`, or keys the text shown
+	/// there. Returns `true` when a key was added.
+	pub fn toggle_source_text_key(&mut self, time: f32) -> bool {
+		self.source_text.toggle_key_at(time, &self.text, &self.spans)
+	}
+
+	/// Static value of a layer property channel. `None` for a missing stroke, a gradient fill or
+	/// a color component `>= 4`. An unset variation axis reads as `0.0` (as evaluation does).
+	pub fn property_base(&self, channel: TextPropertyChannel) -> Option<f32> {
+		match channel {
+			TextPropertyChannel::FontSize => Some(self.default_style.font_size),
+			TextPropertyChannel::Tracking => Some(self.default_style.tracking),
+			TextPropertyChannel::LineHeight => Some(self.paragraph.line_height.value()),
+			TextPropertyChannel::FillColor(component) => self.appearance.fill.solid_color()?.get(component).copied(),
+			TextPropertyChannel::StrokeWidth(id) => Some(self.appearance.stroke(id)?.width),
+			TextPropertyChannel::StrokeColor(id, component) => {
+				self.appearance.stroke(id)?.color.get(component).copied()
+			}
+			TextPropertyChannel::Variation(tag) => Some(self.default_style.font.variation(tag).unwrap_or_default()),
+		}
+	}
+
+	/// Sets the static value of a channel. Returns `false` when it has none (see
+	/// [`Self::property_base`]).
+	pub fn set_property_base(&mut self, channel: TextPropertyChannel, value: f32) -> bool {
+		match channel {
+			TextPropertyChannel::FontSize => self.default_style.font_size = value.max(0.0),
+			TextPropertyChannel::Tracking => self.default_style.tracking = value,
+			TextPropertyChannel::LineHeight => {
+				self.paragraph.line_height = self.paragraph.line_height.with_value(value);
+			}
+			TextPropertyChannel::FillColor(component) => match &mut self.appearance.fill {
+				FillStyle::Solid(color) if component < 4 => color[component] = value,
+				_ => return false,
+			},
+			TextPropertyChannel::StrokeWidth(id) => match self.appearance.stroke_mut(id) {
+				Some(stroke) => stroke.width = value.max(0.0),
+				None => return false,
+			},
+			TextPropertyChannel::StrokeColor(id, component) => match self.appearance.stroke_mut(id) {
+				Some(stroke) if component < 4 => stroke.color[component] = value,
+				_ => return false,
+			},
+			TextPropertyChannel::Variation(tag) => self.default_style.font.set_variation(tag, value),
+		}
+		true
+	}
+
+	/// Channel value at `time` (keys over the static value, clamped like evaluation).
+	pub fn property_at(&self, channel: TextPropertyChannel, time: f32) -> Option<f32> {
+		let base = self.property_base(channel)?;
+		let value = self
+			.animation
+			.curve(channel)
+			.map_or(base, |curve| curve.evaluate(base, time));
+		Some(match channel {
+			TextPropertyChannel::FontSize | TextPropertyChannel::StrokeWidth(_) => value.max(0.0),
+			_ => value,
+		})
+	}
+
+	/// Animated channels get a key at `time`, static ones a new static value. Returns `false`
+	/// when the channel has no value (see [`Self::property_base`]).
+	pub fn set_property_at(&mut self, channel: TextPropertyChannel, time: f32, value: f32) -> bool {
+		if self.property_base(channel).is_none() {
+			return false;
+		}
+		if self.animation.is_animated(channel)
+			&& let Some(curve) = self.animation.curve_mut(channel)
+		{
+			curve.add_key(time, value);
+			return true;
+		}
+		self.set_property_base(channel, value)
+	}
+
+	/// Stopwatch toggle: removes the key at `time` (the last key leaves its value as the static
+	/// value), or keys the current value. Returns `true` when a key was added.
+	pub fn toggle_property_key(&mut self, channel: TextPropertyChannel, time: f32) -> bool {
+		let Some(value) = self.property_at(channel, time) else {
+			return false;
+		};
+		let Some(curve) = self.animation.curve_mut(channel) else {
+			return false;
+		};
+		let added = toggle_curve_key(curve, time, value);
+		if !added && curve.is_empty() {
+			self.set_property_base(channel, value);
+		}
+		added
+	}
+
+	pub fn has_property_key_at(&self, channel: TextPropertyChannel, time: f32) -> bool {
+		self.animation.has_key_at(channel, time)
 	}
 }
 
@@ -354,5 +574,132 @@ mod tests {
 			Interpolation::Bezier
 		);
 		assert!(!document.easy_ease(3.0));
+	}
+
+	#[test]
+	fn keys_at_cover_properties_source_text_and_animators() {
+		let mut document = rich_document();
+		// rich_document: font size keys 0 / 1, source text key 2, animator offset keys 0 / 1.
+		let at_one = document.keys_at(1.0);
+		assert_eq!(at_one.len(), 2);
+		assert!(at_one.iter().all(|key| matches!(key, TextKeyRef::Curve { .. })));
+		assert_eq!(document.keys_at(2.0), vec![TextKeyRef::SourceText { index: 0 }]);
+		assert!(document.has_keys_at(0.0));
+		assert!(!document.has_keys_at(0.5));
+		assert!(document.curve_count() > 20);
+		for key in &at_one {
+			assert_eq!(document.key_time(*key), Some(1.0));
+		}
+
+		// Drag the keys at 1.0 with pinned handles: past the source text key and back.
+		for time in [1.5, 4.0, 1.25] {
+			for key in &at_one {
+				assert!(document.move_key(*key, time));
+			}
+		}
+		assert_eq!(document.key_times(), vec![0.0, 1.25, 2.0]);
+		assert!((document.animation.font_size.evaluate(0.0, 1.25) - 48.0).abs() < 1e-4);
+		assert!((document.animators[0].selector.offset_curve.evaluate(0.0, 1.25) - 100.0).abs() < 1e-4);
+
+		// Source text keys move too.
+		let source = TextKeyRef::SourceText { index: 0 };
+		assert!(document.move_key(source, 3.0));
+		assert_eq!(document.key_time(source), Some(3.0));
+		assert_eq!(document.evaluate(2.5).text, "Hello 世界");
+		assert_eq!(document.evaluate(3.0).text, "Bye");
+		assert!(!document.move_key(TextKeyRef::SourceText { index: 4 }, 1.0));
+		assert!(!document.move_key(TextKeyRef::Curve { curve: 0, id: 99 }, 1.0));
+		assert_eq!(document.key_time(TextKeyRef::Curve { curve: 9999, id: 0 }), None);
+	}
+
+	#[test]
+	fn move_keys_at_moves_every_track_once() {
+		let mut document = rich_document();
+		document.source_text.add_key(1.0, "One", Vec::new());
+		assert_eq!(document.move_keys_at(1.0, 1.5), 3);
+		assert_eq!(document.key_times(), vec![0.0, 1.5, 2.0]);
+		assert_eq!(document.source_text.key_at(1.5).unwrap().text, "One");
+		assert_eq!(document.move_keys_at(7.0, 8.0), 0);
+	}
+
+	#[test]
+	fn adjacent_key_time_spans_every_track() {
+		let mut document = rich_document();
+		document.animators[0].properties.rotation_curve.add_key(0.4, 10.0);
+		assert_eq!(document.adjacent_key_time(0.0, true), Some(0.4));
+		assert_eq!(document.adjacent_key_time(1.0, true), Some(2.0));
+		assert_eq!(document.adjacent_key_time(2.0, true), None);
+		assert_eq!(document.adjacent_key_time(2.0, false), Some(1.0));
+		assert_eq!(document.adjacent_key_time(0.0, false), None);
+	}
+
+	#[test]
+	fn property_channels_toggle_and_key() {
+		let mut document = TextDocument::new("Hi");
+		let stroke = document.appearance.add_stroke(TextStroke::default());
+		let channel = TextPropertyChannel::FontSize;
+		assert_eq!(document.property_at(channel, 0.0), Some(48.0));
+
+		// Static edits change the base value.
+		assert!(document.set_property_at(channel, 0.0, 30.0));
+		assert_eq!(document.default_style.font_size, 30.0);
+		assert!(!document.has_property_key_at(channel, 0.0));
+
+		// Stopwatch on: later edits key.
+		assert!(document.toggle_property_key(channel, 0.0));
+		assert!(document.set_property_at(channel, 1.0, 60.0));
+		assert_eq!(document.animation.font_size.keys().len(), 2);
+		assert_eq!(document.property_at(channel, 1.0), Some(60.0));
+		assert_eq!(document.default_style.font_size, 30.0);
+		assert!(document.has_property_key_at(channel, 1.0));
+		assert!(!document.toggle_property_key(channel, 0.0));
+		assert!(!document.toggle_property_key(channel, 1.0));
+		assert!(document.animation.font_size.is_empty());
+		assert_eq!(document.default_style.font_size, 60.0, "last key value stays");
+
+		// Stroke, fill, line height and variation channels.
+		assert!(document.toggle_property_key(TextPropertyChannel::StrokeWidth(stroke), 0.5));
+		assert_eq!(document.animation.stroke_widths.len(), 1);
+		assert!(document.set_property_at(TextPropertyChannel::StrokeColor(stroke, 0), 0.0, 0.5));
+		assert_eq!(document.appearance.stroke(stroke).unwrap().color[0], 0.5);
+		assert!(!document.set_property_at(TextPropertyChannel::StrokeWidth(stroke + 1), 0.0, 1.0));
+		assert!(document.set_property_base(TextPropertyChannel::LineHeight, 1.5));
+		assert_eq!(document.paragraph.line_height.value(), 1.5);
+		assert!(document.set_property_at(TextPropertyChannel::Variation(FontTag::WEIGHT), 0.0, 650.0));
+		assert_eq!(document.default_style.font.variation(FontTag::WEIGHT), Some(650.0));
+		assert!(document.toggle_property_key(TextPropertyChannel::FillColor(1), 2.0));
+		assert_eq!(document.property_at(TextPropertyChannel::FillColor(1), 2.0), Some(1.0));
+		assert!(!document.set_property_base(TextPropertyChannel::FillColor(4), 0.0));
+
+		// Gradient fills have no color channel.
+		document.appearance.fill = FillStyle::LinearGradient {
+			angle_deg: 0.0,
+			stops: Vec::new(),
+			scope: crate::model::appearance::GradientScope::Block,
+		};
+		assert_eq!(document.property_base(TextPropertyChannel::FillColor(0)), None);
+		assert!(!document.toggle_property_key(TextPropertyChannel::FillColor(0), 0.0));
+		assert!(!document.set_property_at(TextPropertyChannel::FillColor(0), 0.0, 1.0));
+	}
+
+	#[test]
+	fn source_text_stopwatch_keys_the_document_text() {
+		let mut document = TextDocument::new("Static");
+		assert!(document.toggle_source_text_key(1.0));
+		assert_eq!(document.source_text.key_at(1.0).unwrap().text, "Static");
+		assert!(document.has_keys_at(1.0));
+		assert!(!document.toggle_source_text_key(1.0));
+		assert!(document.source_text.is_empty());
+	}
+
+	#[test]
+	fn animator_ids_stay_unique() {
+		let mut document = TextDocument::new("x");
+		let first = document.add_animator(TextAnimator::new(5, "A"));
+		let second = document.add_animator(TextAnimator::new(5, "B"));
+		assert_ne!(first, second);
+		document.animators.retain(|animator| animator.id != first);
+		let third = document.add_animator(TextAnimator::default());
+		assert!(third != second);
 	}
 }

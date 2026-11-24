@@ -6,7 +6,10 @@
 //! masks and composites whole text layers (background, strokes, fill, decorations) offscreen.
 //! [`interactive`] adds hit testing, carets, selection rects and cursor movement on a
 //! [`TextLayout`]; [`TextDocument`] has the matching grapheme-safe rich text editing API.
+//! [`animator`] evaluates per-character [`TextAnimator`]s on a [`TextLayout`] into per-glyph
+//! transforms, opacity and color blends.
 
+pub mod animator;
 pub mod font_catalog;
 pub mod interactive;
 pub mod layout;
@@ -14,6 +17,10 @@ pub mod model;
 pub mod rasterizer;
 pub mod shaper;
 
+pub use animator::{
+	ColorBlend, GlyphEvalTransform, MAX_SKEW_DEG, TargetBlend, TextAnimatorPreset, WidthBlend, animate_layout,
+	evaluate_animators, evaluate_cluster_animators,
+};
 pub use font_catalog::{
 	FontBytes, FontCatalog, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
 };

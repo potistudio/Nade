@@ -3,7 +3,7 @@
 use nade_core::AnimationCurve;
 use serde::{Deserialize, Serialize};
 
-use super::appearance::{FillStyle, TextAppearance};
+use super::appearance::{BLACK, FillStyle, TextAppearance, WHITE};
 use super::font::FontTag;
 use super::paragraph::ParagraphStyle;
 use super::rich_text::StyleSpan;
@@ -16,21 +16,22 @@ pub const KEY_TIME_EPSILON: f32 = 0.0001;
 // Curve plumbing
 // =============================================================================
 
-/// Visits every animation curve of a model value.
-trait CurveSet {
+/// Visits every animation curve of a model value, always in the same order (the order is the
+/// curve index used by [`super::document::TextKeyRef::Curve`]).
+pub(crate) trait CurveSet {
 	fn for_each_curve(&self, visit: &mut dyn FnMut(&AnimationCurve));
 	fn for_each_curve_mut(&mut self, visit: &mut dyn FnMut(&mut AnimationCurve));
 }
 
-fn shift_curve_times(set: &mut impl CurveSet, delta: f32) {
+pub(crate) fn shift_curve_times(set: &mut impl CurveSet, delta: f32) {
 	set.for_each_curve_mut(&mut |curve| curve.shift_times(delta));
 }
 
-fn collect_key_times(set: &impl CurveSet, times: &mut Vec<f32>) {
+pub(crate) fn collect_key_times(set: &impl CurveSet, times: &mut Vec<f32>) {
 	set.for_each_curve(&mut |curve| times.extend(curve.keys().iter().map(|key| key.time)));
 }
 
-fn easy_ease_curves(set: &mut impl CurveSet, time: f32) -> bool {
+pub(crate) fn easy_ease_curves(set: &mut impl CurveSet, time: f32) -> bool {
 	let mut changed = false;
 	set.for_each_curve_mut(&mut |curve| {
 		if let Some(id) = curve.key_at(time).map(|key| key.id) {
@@ -38,6 +39,43 @@ fn easy_ease_curves(set: &mut impl CurveSet, time: f32) -> bool {
 		}
 	});
 	changed
+}
+
+/// Time of the closest key of any curve strictly before (`forward == false`) or after `time`.
+pub(crate) fn adjacent_curve_key_time(set: &impl CurveSet, time: f32, forward: bool) -> Option<f32> {
+	let mut best: Option<f32> = None;
+	set.for_each_curve(&mut |curve| {
+		let candidate = if forward {
+			curve.next_key_time(time)
+		} else {
+			curve.previous_key_time(time)
+		};
+		best = closest_time(best, candidate, forward);
+	});
+	best
+}
+
+/// The nearer of two optional adjacent key times (`forward`: the earlier one).
+pub(crate) fn closest_time(a: Option<f32>, b: Option<f32>, forward: bool) -> Option<f32> {
+	match (a, b) {
+		(Some(a), Some(b)) => Some(if forward { a.min(b) } else { a.max(b) }),
+		(a, b) => a.or(b),
+	}
+}
+
+/// Stopwatch toggle on one curve: removes the key at `time`, or keys `value`. Returns `true` when
+/// a key was added.
+pub(crate) fn toggle_curve_key(curve: &mut AnimationCurve, time: f32, value: f32) -> bool {
+	match curve.key_at(time).map(|key| key.id) {
+		Some(id) => {
+			curve.remove_key(id);
+			false
+		}
+		None => {
+			curve.add_key(time, value);
+			true
+		}
+	}
 }
 
 /// Sorts `times` and merges keys closer than [`KEY_TIME_EPSILON`].
@@ -89,6 +127,52 @@ pub struct AnimatedStyles {
 	pub default_style: CharacterStyle,
 	pub paragraph: ParagraphStyle,
 	pub appearance: TextAppearance,
+}
+
+/// One scalar channel of a [`TextAnimation`] (what an inspector stopwatch toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextPropertyChannel {
+	/// Default style font size, px.
+	FontSize,
+	/// Default style tracking, 1/1000 em.
+	Tracking,
+	/// Scalar of the paragraph line height.
+	LineHeight,
+	/// RGBA component (`0..4`) of a solid fill.
+	FillColor(usize),
+	/// Width of the stroke with this id, px.
+	StrokeWidth(u32),
+	/// RGBA component (`0..4`) of the stroke with this id.
+	StrokeColor(u32, usize),
+	/// Variable font axis of the default style.
+	Variation(FontTag),
+}
+
+impl TextPropertyChannel {
+	/// The four channels of the fill color.
+	pub const FILL_COLOR: [Self; 4] = [
+		Self::FillColor(0),
+		Self::FillColor(1),
+		Self::FillColor(2),
+		Self::FillColor(3),
+	];
+
+	/// The four channels of a stroke's color.
+	pub fn stroke_color(id: u32) -> [Self; 4] {
+		std::array::from_fn(|component| Self::StrokeColor(id, component))
+	}
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::FontSize => "Font Size",
+			Self::Tracking => "Tracking",
+			Self::LineHeight => "Line Height",
+			Self::FillColor(_) => "Fill Color",
+			Self::StrokeWidth(_) => "Stroke Width",
+			Self::StrokeColor(..) => "Stroke Color",
+			Self::Variation(_) => "Variation",
+		}
+	}
 }
 
 impl CurveSet for TextAnimation {
@@ -211,6 +295,63 @@ impl TextAnimation {
 		&mut self.variations[index].1
 	}
 
+	/// Curve of a channel, if it exists (stroke and variation curves are created on demand by
+	/// [`Self::curve_mut`]; color components must be `< 4`).
+	pub fn curve(&self, channel: TextPropertyChannel) -> Option<&AnimationCurve> {
+		match channel {
+			TextPropertyChannel::FontSize => Some(&self.font_size),
+			TextPropertyChannel::Tracking => Some(&self.tracking),
+			TextPropertyChannel::LineHeight => Some(&self.line_height),
+			TextPropertyChannel::FillColor(component) => self.fill_color.get(component),
+			TextPropertyChannel::StrokeWidth(id) => self
+				.stroke_widths
+				.iter()
+				.find(|(stroke, _)| *stroke == id)
+				.map(|(_, curve)| curve),
+			TextPropertyChannel::StrokeColor(id, component) => self
+				.stroke_colors
+				.iter()
+				.find(|(stroke, _)| *stroke == id)
+				.and_then(|(_, curves)| curves.get(component)),
+			TextPropertyChannel::Variation(tag) => self
+				.variations
+				.iter()
+				.find(|(axis, _)| *axis == tag)
+				.map(|(_, curve)| curve),
+		}
+	}
+
+	/// Curve of a channel, created on demand. `None` only for a color component `>= 4`.
+	pub fn curve_mut(&mut self, channel: TextPropertyChannel) -> Option<&mut AnimationCurve> {
+		match channel {
+			TextPropertyChannel::FontSize => Some(&mut self.font_size),
+			TextPropertyChannel::Tracking => Some(&mut self.tracking),
+			TextPropertyChannel::LineHeight => Some(&mut self.line_height),
+			TextPropertyChannel::FillColor(component) => self.fill_color.get_mut(component),
+			TextPropertyChannel::StrokeWidth(id) => Some(self.stroke_width_curve_mut(id)),
+			TextPropertyChannel::StrokeColor(id, component) if component < 4 => {
+				Some(&mut self.stroke_color_curves_mut(id)[component])
+			}
+			TextPropertyChannel::StrokeColor(..) => None,
+			TextPropertyChannel::Variation(tag) => Some(self.variation_curve_mut(tag)),
+		}
+	}
+
+	/// Whether the channel has keys.
+	pub fn is_animated(&self, channel: TextPropertyChannel) -> bool {
+		self.curve(channel).is_some_and(|curve| !curve.is_empty())
+	}
+
+	/// Whether the channel has a key at `time`.
+	pub fn has_key_at(&self, channel: TextPropertyChannel, time: f32) -> bool {
+		self.curve(channel).is_some_and(|curve| curve.key_at(time).is_some())
+	}
+
+	/// Closest key time of any curve strictly before / after (`forward`) `time`.
+	pub fn adjacent_key_time(&self, time: f32, forward: bool) -> Option<f32> {
+		adjacent_curve_key_time(self, time, forward)
+	}
+
 	/// Drops the tracks of a deleted stroke.
 	pub fn remove_stroke(&mut self, id: u32) {
 		self.stroke_widths.retain(|(stroke, _)| *stroke != id);
@@ -316,10 +457,71 @@ impl SourceTextTrack {
 		sort_key_times(self.keys.iter().map(|key| key.time).collect())
 	}
 
-	fn key_index_at(&self, time: f32) -> Option<usize> {
+	pub fn has_key_at(&self, time: f32) -> bool {
+		self.key_index_at(time).is_some()
+	}
+
+	/// Stopwatch toggle: removes the key at `time`, or keys the text and spans shown at `time`
+	/// (see [`Self::evaluate_at`]). Returns `true` when a key was added.
+	pub fn toggle_key_at(&mut self, time: f32, fallback_text: &str, fallback_spans: &[StyleSpan]) -> bool {
+		if self.remove_key_at(time) {
+			return false;
+		}
+		let (text, spans) = self.evaluate_at(time, fallback_text, fallback_spans);
+		let (text, spans) = (text.to_string(), spans.to_vec());
+		self.add_key(time, text, spans);
+		true
+	}
+
+	/// Time of the closest key strictly before `time`.
+	pub fn previous_key_time(&self, time: f32) -> Option<f32> {
+		self.keys
+			.iter()
+			.rev()
+			.find(|key| key.time < time - KEY_TIME_EPSILON)
+			.map(|key| key.time)
+	}
+
+	/// Time of the closest key strictly after `time`.
+	pub fn next_key_time(&self, time: f32) -> Option<f32> {
+		self.keys
+			.iter()
+			.find(|key| key.time > time + KEY_TIME_EPSILON)
+			.map(|key| key.time)
+	}
+
+	/// [`Self::next_key_time`] when `forward`, else [`Self::previous_key_time`].
+	pub fn adjacent_key_time(&self, time: f32, forward: bool) -> Option<f32> {
+		if forward {
+			self.next_key_time(time)
+		} else {
+			self.previous_key_time(time)
+		}
+	}
+
+	/// Index of the key at `time` (a stable handle for [`Self::move_key`]).
+	pub fn key_index_at(&self, time: f32) -> Option<usize> {
 		self.keys
 			.iter()
 			.position(|key| (key.time - time).abs() <= KEY_TIME_EPSILON)
+	}
+
+	/// Moves key `index` to `time`, clamped between its neighbours like
+	/// [`AnimationCurve::set_key`] (and not before 0 when it is the first key), so the key order
+	/// and therefore every index stay valid during a drag. Returns whether the key exists.
+	pub fn move_key(&mut self, index: usize, time: f32) -> bool {
+		if index >= self.keys.len() || !time.is_finite() {
+			return false;
+		}
+		let min_time = index
+			.checked_sub(1)
+			.map_or(0.0, |previous| self.keys[previous].time + KEY_TIME_EPSILON);
+		let max_time = self
+			.keys
+			.get(index + 1)
+			.map_or(f32::INFINITY, |next| next.time - KEY_TIME_EPSILON);
+		self.keys[index].time = time.max(min_time).min(max_time);
+		true
 	}
 }
 
@@ -860,6 +1062,257 @@ impl TextAnimator {
 	pub fn easy_ease(&mut self, time: f32) -> bool {
 		easy_ease_curves(self, time)
 	}
+
+	/// Closest key time of any selector / property curve strictly before / after (`forward`)
+	/// `time`.
+	pub fn adjacent_key_time(&self, time: f32, forward: bool) -> Option<f32> {
+		adjacent_curve_key_time(self, time, forward)
+	}
+
+	/// Curve of a channel. `None` only for a color component `>= 4`.
+	pub fn curve(&self, channel: AnimatorChannel) -> Option<&AnimationCurve> {
+		let selector = &self.selector;
+		let properties = &self.properties;
+		Some(match channel {
+			AnimatorChannel::SelectorStart => &selector.start_curve,
+			AnimatorChannel::SelectorEnd => &selector.end_curve,
+			AnimatorChannel::SelectorOffset => &selector.offset_curve,
+			AnimatorChannel::SelectorAmount => &selector.amount_curve,
+			AnimatorChannel::SelectorEaseHigh => &selector.ease_high_curve,
+			AnimatorChannel::SelectorEaseLow => &selector.ease_low_curve,
+			AnimatorChannel::PositionX => &properties.position_curves[0],
+			AnimatorChannel::PositionY => &properties.position_curves[1],
+			AnimatorChannel::ScaleX => &properties.scale_curves[0],
+			AnimatorChannel::ScaleY => &properties.scale_curves[1],
+			AnimatorChannel::Rotation => &properties.rotation_curve,
+			AnimatorChannel::Skew => &properties.skew_curve,
+			AnimatorChannel::SkewAxis => &properties.skew_axis_curve,
+			AnimatorChannel::Opacity => &properties.opacity_curve,
+			AnimatorChannel::Tracking => &properties.tracking_curve,
+			AnimatorChannel::FillColor(component) => properties.fill_color_curves.get(component)?,
+			AnimatorChannel::StrokeColor(component) => properties.stroke_color_curves.get(component)?,
+			AnimatorChannel::StrokeWidth => &properties.stroke_width_curve,
+		})
+	}
+
+	/// Mutable curve of a channel. `None` only for a color component `>= 4`.
+	pub fn curve_mut(&mut self, channel: AnimatorChannel) -> Option<&mut AnimationCurve> {
+		let selector = &mut self.selector;
+		let properties = &mut self.properties;
+		Some(match channel {
+			AnimatorChannel::SelectorStart => &mut selector.start_curve,
+			AnimatorChannel::SelectorEnd => &mut selector.end_curve,
+			AnimatorChannel::SelectorOffset => &mut selector.offset_curve,
+			AnimatorChannel::SelectorAmount => &mut selector.amount_curve,
+			AnimatorChannel::SelectorEaseHigh => &mut selector.ease_high_curve,
+			AnimatorChannel::SelectorEaseLow => &mut selector.ease_low_curve,
+			AnimatorChannel::PositionX => &mut properties.position_curves[0],
+			AnimatorChannel::PositionY => &mut properties.position_curves[1],
+			AnimatorChannel::ScaleX => &mut properties.scale_curves[0],
+			AnimatorChannel::ScaleY => &mut properties.scale_curves[1],
+			AnimatorChannel::Rotation => &mut properties.rotation_curve,
+			AnimatorChannel::Skew => &mut properties.skew_curve,
+			AnimatorChannel::SkewAxis => &mut properties.skew_axis_curve,
+			AnimatorChannel::Opacity => &mut properties.opacity_curve,
+			AnimatorChannel::Tracking => &mut properties.tracking_curve,
+			AnimatorChannel::FillColor(component) => properties.fill_color_curves.get_mut(component)?,
+			AnimatorChannel::StrokeColor(component) => properties.stroke_color_curves.get_mut(component)?,
+			AnimatorChannel::StrokeWidth => &mut properties.stroke_width_curve,
+		})
+	}
+
+	/// Static value of a channel; `None` while an optional property (opacity, colors, stroke
+	/// width) is not enabled on this animator.
+	pub fn base_value(&self, channel: AnimatorChannel) -> Option<f32> {
+		let selector = &self.selector;
+		let properties = &self.properties;
+		match channel {
+			AnimatorChannel::SelectorStart => Some(selector.start),
+			AnimatorChannel::SelectorEnd => Some(selector.end),
+			AnimatorChannel::SelectorOffset => Some(selector.offset),
+			AnimatorChannel::SelectorAmount => Some(selector.amount),
+			AnimatorChannel::SelectorEaseHigh => Some(selector.ease_high),
+			AnimatorChannel::SelectorEaseLow => Some(selector.ease_low),
+			AnimatorChannel::PositionX => Some(properties.position[0]),
+			AnimatorChannel::PositionY => Some(properties.position[1]),
+			AnimatorChannel::ScaleX => Some(properties.scale[0]),
+			AnimatorChannel::ScaleY => Some(properties.scale[1]),
+			AnimatorChannel::Rotation => Some(properties.rotation),
+			AnimatorChannel::Skew => Some(properties.skew),
+			AnimatorChannel::SkewAxis => Some(properties.skew_axis),
+			AnimatorChannel::Opacity => properties.opacity,
+			AnimatorChannel::Tracking => Some(properties.tracking),
+			AnimatorChannel::FillColor(component) => properties.fill_color?.get(component).copied(),
+			AnimatorChannel::StrokeColor(component) => properties.stroke_color?.get(component).copied(),
+			AnimatorChannel::StrokeWidth => properties.stroke_width,
+		}
+	}
+
+	/// Sets the static value of a channel. Writing an optional property enables it (colors start
+	/// from white fill / black stroke). Returns `false` for a color component `>= 4`.
+	pub fn set_base_value(&mut self, channel: AnimatorChannel, value: f32) -> bool {
+		let selector = &mut self.selector;
+		let properties = &mut self.properties;
+		match channel {
+			AnimatorChannel::SelectorStart => selector.start = value,
+			AnimatorChannel::SelectorEnd => selector.end = value,
+			AnimatorChannel::SelectorOffset => selector.offset = value,
+			AnimatorChannel::SelectorAmount => selector.amount = value,
+			AnimatorChannel::SelectorEaseHigh => selector.ease_high = value,
+			AnimatorChannel::SelectorEaseLow => selector.ease_low = value,
+			AnimatorChannel::PositionX => properties.position[0] = value,
+			AnimatorChannel::PositionY => properties.position[1] = value,
+			AnimatorChannel::ScaleX => properties.scale[0] = value,
+			AnimatorChannel::ScaleY => properties.scale[1] = value,
+			AnimatorChannel::Rotation => properties.rotation = value,
+			AnimatorChannel::Skew => properties.skew = value,
+			AnimatorChannel::SkewAxis => properties.skew_axis = value,
+			AnimatorChannel::Opacity => properties.opacity = Some(value.clamp(0.0, 1.0)),
+			AnimatorChannel::Tracking => properties.tracking = value,
+			AnimatorChannel::FillColor(component) if component < 4 => {
+				properties.fill_color.get_or_insert(WHITE)[component] = value;
+			}
+			AnimatorChannel::StrokeColor(component) if component < 4 => {
+				properties.stroke_color.get_or_insert(BLACK)[component] = value;
+			}
+			AnimatorChannel::FillColor(_) | AnimatorChannel::StrokeColor(_) => return false,
+			AnimatorChannel::StrokeWidth => properties.stroke_width = Some(value.max(0.0)),
+		}
+		true
+	}
+
+	/// Channel value at `time` (clamped like [`AnimatorProperties::evaluate`]); `None` while the
+	/// property is not enabled.
+	pub fn value_at(&self, channel: AnimatorChannel, time: f32) -> Option<f32> {
+		let base = self.base_value(channel)?;
+		let value = self.curve(channel)?.evaluate(base, time);
+		Some(match channel {
+			AnimatorChannel::Opacity => value.clamp(0.0, 1.0),
+			AnimatorChannel::StrokeWidth => value.max(0.0),
+			_ => value,
+		})
+	}
+
+	/// Animated channels get a key at `time`, static ones a new base value (enabling optional
+	/// properties). Returns `false` for a color component `>= 4`.
+	pub fn set_value_at(&mut self, channel: AnimatorChannel, time: f32, value: f32) -> bool {
+		if self.is_animated(channel) && self.base_value(channel).is_some() {
+			let value = match channel {
+				AnimatorChannel::Opacity => value.clamp(0.0, 1.0),
+				AnimatorChannel::StrokeWidth => value.max(0.0),
+				_ => value,
+			};
+			if let Some(curve) = self.curve_mut(channel) {
+				curve.add_key(time, value);
+				return true;
+			}
+			return false;
+		}
+		self.set_base_value(channel, value)
+	}
+
+	pub fn is_animated(&self, channel: AnimatorChannel) -> bool {
+		self.curve(channel).is_some_and(|curve| !curve.is_empty())
+	}
+
+	pub fn has_key_at(&self, channel: AnimatorChannel, time: f32) -> bool {
+		self.curve(channel).is_some_and(|curve| curve.key_at(time).is_some())
+	}
+
+	/// Stopwatch toggle: removes the key at `time` (the last key leaves its value as the static
+	/// value), or keys the current value. Returns `true` when a key was added; disabled optional
+	/// properties are left alone.
+	pub fn toggle_key_at(&mut self, channel: AnimatorChannel, time: f32) -> bool {
+		let Some(value) = self.value_at(channel, time) else {
+			return false;
+		};
+		let Some(curve) = self.curve_mut(channel) else {
+			return false;
+		};
+		let added = toggle_curve_key(curve, time, value);
+		if !added && curve.is_empty() {
+			self.set_base_value(channel, value);
+		}
+		added
+	}
+}
+
+/// One scalar channel of a [`TextAnimator`] (range selector or animated property).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatorChannel {
+	SelectorStart,
+	SelectorEnd,
+	SelectorOffset,
+	SelectorAmount,
+	SelectorEaseHigh,
+	SelectorEaseLow,
+	PositionX,
+	PositionY,
+	ScaleX,
+	ScaleY,
+	Rotation,
+	Skew,
+	SkewAxis,
+	Opacity,
+	Tracking,
+	/// RGBA component `0..4`.
+	FillColor(usize),
+	/// RGBA component `0..4`.
+	StrokeColor(usize),
+	StrokeWidth,
+}
+
+impl AnimatorChannel {
+	/// Every channel, in inspector order.
+	pub const ALL: [Self; 24] = [
+		Self::SelectorStart,
+		Self::SelectorEnd,
+		Self::SelectorOffset,
+		Self::SelectorAmount,
+		Self::SelectorEaseHigh,
+		Self::SelectorEaseLow,
+		Self::PositionX,
+		Self::PositionY,
+		Self::ScaleX,
+		Self::ScaleY,
+		Self::Rotation,
+		Self::Skew,
+		Self::SkewAxis,
+		Self::Opacity,
+		Self::Tracking,
+		Self::FillColor(0),
+		Self::FillColor(1),
+		Self::FillColor(2),
+		Self::FillColor(3),
+		Self::StrokeColor(0),
+		Self::StrokeColor(1),
+		Self::StrokeColor(2),
+		Self::StrokeColor(3),
+		Self::StrokeWidth,
+	];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::SelectorStart => "Start",
+			Self::SelectorEnd => "End",
+			Self::SelectorOffset => "Offset",
+			Self::SelectorAmount => "Amount",
+			Self::SelectorEaseHigh => "Ease High",
+			Self::SelectorEaseLow => "Ease Low",
+			Self::PositionX => "Position X",
+			Self::PositionY => "Position Y",
+			Self::ScaleX => "Scale X",
+			Self::ScaleY => "Scale Y",
+			Self::Rotation => "Rotation",
+			Self::Skew => "Skew",
+			Self::SkewAxis => "Skew Axis",
+			Self::Opacity => "Opacity",
+			Self::Tracking => "Tracking",
+			Self::FillColor(_) => "Fill Color",
+			Self::StrokeColor(_) => "Stroke Color",
+			Self::StrokeWidth => "Stroke Width",
+		}
+	}
 }
 
 /// A [`TextAnimator`] frozen at one time.
@@ -875,7 +1328,7 @@ pub struct EvaluatedAnimator {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::appearance::{BLACK, TextStroke};
+	use crate::model::appearance::TextStroke;
 	use crate::model::paragraph::LineHeightMode;
 	use nade_core::Interpolation;
 
@@ -890,6 +1343,10 @@ mod tests {
 
 	fn close(a: f32, b: f32) -> bool {
 		(a - b).abs() < 1e-3
+	}
+
+	fn texts(track: &SourceTextTrack) -> Vec<&str> {
+		track.keys.iter().map(|key| key.text.as_str()).collect()
 	}
 
 	#[test]
@@ -1082,5 +1539,130 @@ mod tests {
 				.interpolation,
 			Interpolation::Bezier
 		);
+	}
+
+	#[test]
+	fn text_animation_channels_resolve_curves() {
+		let mut animation = TextAnimation::default();
+		assert!(animation.curve(TextPropertyChannel::StrokeWidth(3)).is_none());
+		assert!(animation.curve_mut(TextPropertyChannel::FillColor(4)).is_none());
+		assert!(animation.curve_mut(TextPropertyChannel::StrokeColor(1, 7)).is_none());
+		for channel in [
+			TextPropertyChannel::FontSize,
+			TextPropertyChannel::Tracking,
+			TextPropertyChannel::LineHeight,
+			TextPropertyChannel::FillColor(2),
+			TextPropertyChannel::StrokeWidth(3),
+			TextPropertyChannel::StrokeColor(3, 1),
+			TextPropertyChannel::Variation(FontTag::WEIGHT),
+		] {
+			animation.curve_mut(channel).unwrap().add_key(1.0, 5.0);
+			assert!(animation.is_animated(channel), "{channel:?}");
+			assert!(animation.has_key_at(channel, 1.0));
+			assert!(!animation.has_key_at(channel, 2.0));
+			assert!(!channel.label().is_empty());
+		}
+		assert_eq!(animation.stroke_widths.len(), 1);
+		assert_eq!(animation.stroke_colors[0].1[1].keys().len(), 1);
+		assert_eq!(
+			TextPropertyChannel::stroke_color(3)[2],
+			TextPropertyChannel::StrokeColor(3, 2)
+		);
+		assert_eq!(TextPropertyChannel::FILL_COLOR[3], TextPropertyChannel::FillColor(3));
+
+		animation.tracking.add_key(3.0, 1.0);
+		assert_eq!(animation.adjacent_key_time(1.0, true), Some(3.0));
+		assert_eq!(animation.adjacent_key_time(3.0, false), Some(1.0));
+		assert_eq!(animation.adjacent_key_time(3.0, true), None);
+	}
+
+	#[test]
+	fn source_text_stopwatch_and_navigation() {
+		let mut track = SourceTextTrack::default();
+		assert!(track.toggle_key_at(1.0, "base", &[]));
+		assert!(track.has_key_at(1.0));
+		assert_eq!(track.key_at(1.0).unwrap().text, "base");
+		track.key_at_mut(1.0).unwrap().text = "edited".into();
+		// A new key copies what is shown at that time.
+		assert!(track.toggle_key_at(3.0, "base", &[]));
+		assert_eq!(texts(&track), vec!["edited", "edited"]);
+		track.add_key(2.0, "middle", Vec::new());
+
+		assert_eq!(track.previous_key_time(2.0), Some(1.0));
+		assert_eq!(track.next_key_time(2.0), Some(3.0));
+		assert_eq!(track.adjacent_key_time(3.0, true), None);
+		assert_eq!(track.adjacent_key_time(0.0, true), Some(1.0));
+		assert_eq!(track.key_index_at(2.0), Some(1));
+
+		// Toggling an existing key removes it.
+		assert!(!track.toggle_key_at(2.0, "base", &[]));
+		assert_eq!(track.key_times(), vec![1.0, 3.0]);
+	}
+
+	#[test]
+	fn source_text_keys_move_clamped_by_neighbours() {
+		let mut track = SourceTextTrack::default();
+		track.add_key(1.0, "a", Vec::new());
+		track.add_key(2.0, "b", Vec::new());
+		track.add_key(3.0, "c", Vec::new());
+
+		assert!(track.move_key(1, 2.5));
+		assert_eq!(track.key_times(), vec![1.0, 2.5, 3.0]);
+		// Dragging past a neighbour stops just before it; the order (and indices) never change.
+		assert!(track.move_key(1, 9.0));
+		assert!((track.keys[1].time - (3.0 - KEY_TIME_EPSILON)).abs() < 1e-6);
+		assert!(track.move_key(1, 0.0));
+		assert!((track.keys[1].time - (1.0 + KEY_TIME_EPSILON)).abs() < 1e-6);
+		assert_eq!(texts(&track), vec!["a", "b", "c"]);
+		assert!(track.move_key(0, -5.0));
+		assert_eq!(track.keys[0].time, 0.0);
+		assert!(track.move_key(2, 10.0));
+		assert_eq!(track.keys[2].time, 10.0);
+		assert!(!track.move_key(3, 1.0));
+		assert!(!track.move_key(0, f32::NAN));
+	}
+
+	#[test]
+	fn animator_channels_read_write_and_toggle() {
+		let mut animator = TextAnimator::new(0, "A");
+		for channel in AnimatorChannel::ALL {
+			assert!(animator.curve(channel).is_some(), "{channel:?}");
+			assert!(!channel.label().is_empty());
+		}
+		assert!(animator.curve(AnimatorChannel::FillColor(4)).is_none());
+		assert!(!animator.set_base_value(AnimatorChannel::StrokeColor(9), 1.0));
+
+		// Optional properties stay off until written.
+		assert_eq!(animator.base_value(AnimatorChannel::Opacity), None);
+		assert!(!animator.toggle_key_at(AnimatorChannel::Opacity, 0.0));
+		assert!(animator.set_value_at(AnimatorChannel::Opacity, 0.0, 2.0));
+		assert_eq!(animator.properties.opacity, Some(1.0));
+		assert!(animator.set_base_value(AnimatorChannel::FillColor(0), 0.25));
+		assert_eq!(animator.properties.fill_color, Some([0.25, 1.0, 1.0, 1.0]));
+		assert!(animator.set_base_value(AnimatorChannel::StrokeColor(3), 0.5));
+		assert_eq!(animator.properties.stroke_color, Some([0.0, 0.0, 0.0, 0.5]));
+		assert!(animator.set_base_value(AnimatorChannel::StrokeWidth, -3.0));
+		assert_eq!(animator.properties.stroke_width, Some(0.0));
+
+		// Stopwatch on a selector channel.
+		assert_eq!(animator.base_value(AnimatorChannel::SelectorEnd), Some(100.0));
+		assert!(animator.toggle_key_at(AnimatorChannel::SelectorEnd, 0.0));
+		assert!(animator.has_key_at(AnimatorChannel::SelectorEnd, 0.0));
+		assert!(animator.set_value_at(AnimatorChannel::SelectorEnd, 1.0, 40.0));
+		assert_eq!(animator.selector.end_curve.keys().len(), 2);
+		assert!((animator.value_at(AnimatorChannel::SelectorEnd, 1.0).unwrap() - 40.0).abs() < 1e-4);
+		assert_eq!(animator.selector.end, 100.0, "animated channels key instead");
+		assert_eq!(animator.adjacent_key_time(0.0, true), Some(1.0));
+		assert!(!animator.toggle_key_at(AnimatorChannel::SelectorEnd, 0.0));
+		// Removing the last key keeps its value as the static value.
+		assert!(!animator.toggle_key_at(AnimatorChannel::SelectorEnd, 1.0));
+		assert!(!animator.is_animated(AnimatorChannel::SelectorEnd));
+		assert_eq!(animator.selector.end, 40.0);
+
+		// Clamped like evaluation.
+		animator.properties.opacity_curve.add_key(0.0, 3.0);
+		assert_eq!(animator.value_at(AnimatorChannel::Opacity, 0.0), Some(1.0));
+		assert!(animator.set_value_at(AnimatorChannel::Opacity, 1.0, -1.0));
+		assert_eq!(animator.properties.opacity_curve.key_at(1.0).unwrap().value, 0.0);
 	}
 }

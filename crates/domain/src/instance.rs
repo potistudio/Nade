@@ -1,5 +1,5 @@
 use nade_core::{AnimationCurve, AssetId, BlendMode, CompositionId, MediaInfo, NodeId, Transform, id::InstanceId};
-use nade_typography::{FillStyle, TextDocument};
+use nade_typography::{FillStyle, TextDocument, TextKeyRef};
 use std::path::PathBuf;
 
 use crate::effect::{EffectKind, EvaluatedEffect, LayerEffect};
@@ -156,6 +156,24 @@ impl TransformAnimation {
 		}
 		result
 	}
+}
+
+/// Handle to one keyframe of a layer, pinned when a timeline key drag starts
+/// ([`Instance::keys_at`]) and moved with [`Instance::move_key`]. Handles keep following their
+/// key when it gets clamped by neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InstanceKey {
+	Transform {
+		property: TransformProperty,
+		id: u64,
+	},
+	Effect {
+		effect: u32,
+		slot: usize,
+		id: u64,
+	},
+	/// Text property, source text or text animator key.
+	Text(TextKeyRef),
 }
 
 /// Kind of footage a media layer plays.
@@ -614,6 +632,81 @@ impl Instance {
 			+ text
 	}
 
+	/// Every key (transform, effect, text) sitting at `time`.
+	pub fn keys_at(&self, time: f32) -> Vec<InstanceKey> {
+		let transform = TransformProperty::ALL.into_iter().filter_map(|property| {
+			let id = self.animation.curve(property).key_at(time)?.id;
+			Some(InstanceKey::Transform { property, id })
+		});
+		let effects = self.effects.iter().flat_map(|effect| {
+			effect.keys_at(time).into_iter().map(|(slot, id)| InstanceKey::Effect {
+				effect: effect.id,
+				slot,
+				id,
+			})
+		});
+		transform.chain(effects).chain(self.text_keys_at(time)).collect()
+	}
+
+	/// Whether any channel has a key at `time`.
+	pub fn has_keys_at(&self, time: f32) -> bool {
+		!self.keys_at(time).is_empty()
+	}
+
+	/// Text keys at `time` (empty for non-text layers).
+	pub fn text_keys_at(&self, time: f32) -> Vec<InstanceKey> {
+		self.content
+			.as_text_document()
+			.map(|document| document.keys_at(time).into_iter().map(InstanceKey::Text).collect())
+			.unwrap_or_default()
+	}
+
+	/// Whether the text document has a key at `time`.
+	pub fn has_text_keys_at(&self, time: f32) -> bool {
+		self.content
+			.as_text_document()
+			.is_some_and(|document| document.has_keys_at(time))
+	}
+
+	/// Moves one key to `time`, keeping its value (clamped by its neighbours).
+	pub fn move_key(&mut self, key: InstanceKey, time: f32) {
+		match key {
+			InstanceKey::Transform { property, id } => {
+				let curve = self.animation.curve_mut(property);
+				if let Some(value) = curve.key(id).map(|key| key.value) {
+					curve.set_key(id, time, value);
+				}
+			}
+			InstanceKey::Effect { effect, slot, id } => {
+				if let Some(effect) = self.effect_mut(effect) {
+					effect.move_key(slot, id, time);
+				}
+			}
+			InstanceKey::Text(key) => {
+				if let Some(document) = self.content.text_document_mut() {
+					document.move_key(key, time);
+				}
+			}
+		}
+	}
+
+	/// One-shot move of every key at `origin` to `target`. Returns how many keys moved. For
+	/// interactive drags pin [`Self::keys_at`] once and call [`Self::move_key`] per update.
+	pub fn move_keys_at(&mut self, origin: f32, target: f32) -> usize {
+		let keys = self.keys_at(origin);
+		for key in &keys {
+			self.move_key(*key, target);
+		}
+		keys.len()
+	}
+
+	/// Like [`Self::move_keys_at`], text keys only.
+	pub fn move_text_keys_at(&mut self, origin: f32, target: f32) -> usize {
+		self.content
+			.text_document_mut()
+			.map_or(0, |document| document.move_keys_at(origin, target))
+	}
+
 	/// Footage length when the layer plays timed media.
 	fn source_length(&self) -> Option<f32> {
 		self.content
@@ -943,5 +1036,123 @@ mod tests {
 		assert_eq!(evaluated[0].kind, EffectKind::GaussianBlur);
 		assert!(instance.remove_effect(tint));
 		assert!(!instance.remove_effect(tint));
+	}
+
+	fn animated_text_layer() -> Instance {
+		let mut instance = Instance::new(InstanceId::new(0), NodeId::new(0), "Title", 0.0, 5.0);
+		let mut document = TextDocument::new("Hi");
+		document.animation.font_size.add_key(1.0, 24.0);
+		document.animation.font_size.add_key(2.0, 48.0);
+		document.source_text.add_key(1.0, "Hello", Vec::new());
+		document.source_text.add_key(3.0, "Bye", Vec::new());
+		let mut animator = nade_typography::TextAnimatorPreset::FadeUp.build(0);
+		animator.shift_times(1.0);
+		document.add_animator(animator);
+		instance.set_content(InstanceContent::from_text_document(document));
+		instance.toggle_key_at(TransformProperty::Opacity, 1.0);
+		instance
+	}
+
+	fn sorted_key_times(instance: &Instance) -> Vec<f32> {
+		let mut times: Vec<f32> = instance.key_times().collect();
+		times.sort_by(f32::total_cmp);
+		times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+		times
+	}
+
+	#[test]
+	fn keys_at_lists_transform_effect_and_text_keys() {
+		let mut instance = animated_text_layer();
+		let blur = instance.add_effect(EffectKind::GaussianBlur);
+		instance.effect_mut(blur).unwrap().toggle_key_at(0, 1.0);
+
+		let keys = instance.keys_at(1.0);
+		assert!(keys.iter().any(|key| matches!(
+			key,
+			InstanceKey::Transform {
+				property: TransformProperty::Opacity,
+				..
+			}
+		)));
+		assert!(
+			keys.iter()
+				.any(|key| matches!(key, InstanceKey::Effect { effect, .. } if *effect == blur))
+		);
+		assert!(keys.contains(&InstanceKey::Text(TextKeyRef::SourceText { index: 0 })));
+		// Font size + animator offset keys.
+		let curve_keys = keys
+			.iter()
+			.filter(|key| matches!(key, InstanceKey::Text(TextKeyRef::Curve { .. })))
+			.count();
+		assert_eq!(curve_keys, 2);
+		assert_eq!(instance.text_keys_at(1.0).len(), 3);
+		assert!(instance.has_keys_at(1.0) && instance.has_text_keys_at(3.0));
+		assert!(!instance.has_keys_at(2.5) && !instance.has_text_keys_at(2.5));
+		assert!(
+			Instance::new(InstanceId::new(1), NodeId::new(0), "Null", 0.0, 1.0)
+				.text_keys_at(0.0)
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn pinned_key_drag_moves_text_keys_through_neighbours() {
+		let mut instance = animated_text_layer();
+		assert_eq!(sorted_key_times(&instance), vec![1.0, 2.0, 3.0]);
+		let pinned = instance.keys_at(1.0);
+
+		// Like the timeline drag: the pinned handles follow the pointer, clamped by neighbours.
+		for time in [1.5, 2.5, 1.25] {
+			for key in &pinned {
+				instance.move_key(*key, time);
+			}
+		}
+		assert_eq!(sorted_key_times(&instance), vec![1.25, 2.0, 3.0]);
+		let document = instance.content().as_text_document().unwrap();
+		assert_eq!(document.source_text.keys[0].time, 1.25);
+		assert_eq!(document.source_text.keys[0].text, "Hello");
+		assert_eq!(document.animation.font_size.keys()[0].time, 1.25);
+		assert_eq!(document.animators[0].selector.offset_curve.keys()[0].time, 1.25);
+		assert_eq!(
+			instance.animation.curve(TransformProperty::Opacity).keys()[0].time,
+			1.25
+		);
+
+		// Source text keys stop before the next source text key.
+		let source = InstanceKey::Text(TextKeyRef::SourceText { index: 0 });
+		instance.move_key(source, 5.0);
+		let document = instance.content().as_text_document().unwrap();
+		assert!(document.source_text.keys[0].time < 3.0);
+		assert_eq!(document.source_text.keys[1].text, "Bye");
+	}
+
+	#[test]
+	fn one_shot_key_moves() {
+		let mut instance = animated_text_layer();
+		assert_eq!(instance.move_text_keys_at(2.0, 2.5), 2);
+		assert_eq!(sorted_key_times(&instance), vec![1.0, 2.5, 3.0]);
+		assert_eq!(instance.move_keys_at(1.0, 0.5), 4);
+		assert_eq!(sorted_key_times(&instance), vec![0.5, 2.5, 3.0]);
+		assert_eq!(instance.move_keys_at(9.0, 1.0), 0);
+	}
+
+	#[test]
+	fn layer_moves_and_eases_animator_and_source_text_keys() {
+		let mut instance = animated_text_layer();
+		instance.move_to(2.0);
+		assert_eq!(sorted_key_times(&instance), vec![3.0, 4.0, 5.0]);
+		let document = instance.content().as_text_document().unwrap();
+		assert_eq!(document.animators[0].key_times(), vec![3.0, 4.0]);
+		assert_eq!(document.source_text.key_times(), vec![3.0, 5.0]);
+
+		let document = instance.content_mut().text_document_mut().unwrap();
+		let offset = &mut document.animators[0].selector.offset_curve;
+		let id = offset.keys()[1].id;
+		offset.set_interpolation(id, nade_core::Interpolation::Linear);
+		// Font size + animator offset at 4.0: text counts once per key time.
+		assert_eq!(instance.easy_ease(Some(4.0)), 1);
+		let document = instance.content().as_text_document().unwrap();
+		let key = document.animators[0].selector.offset_curve.key_at(4.0).unwrap();
+		assert_eq!(key.interpolation, nade_core::Interpolation::Bezier);
 	}
 }

@@ -11,15 +11,15 @@ pub mod rich_text;
 pub mod style;
 
 pub use animation::{
-	AnchorGrouping, AnimatedStyles, AnimatorProperties, EvaluatedAnimator, EvaluatedAnimatorProperties,
-	EvaluatedRangeSelector, KEY_TIME_EPSILON, RangeSelector, RangeShape, RangeUnit, SourceTextKey, SourceTextTrack,
-	TextAnimation, TextAnimator,
+	AnchorGrouping, AnimatedStyles, AnimatorChannel, AnimatorProperties, EvaluatedAnimator,
+	EvaluatedAnimatorProperties, EvaluatedRangeSelector, KEY_TIME_EPSILON, RangeSelector, RangeShape, RangeUnit,
+	SourceTextKey, SourceTextTrack, TextAnimation, TextAnimator, TextPropertyChannel,
 };
 pub use appearance::{
 	BLACK, BackgroundScope, FillStyle, GradientScope, GradientStop, PaintOrder, StrokeJoin, StrokePosition,
 	TextAppearance, TextBackground, TextStroke, WHITE, sample_stops,
 };
-pub use document::{EvaluatedText, TextDocument};
+pub use document::{EvaluatedText, TextDocument, TextKeyRef};
 pub use editing::KERNING_EPSILON;
 pub use font::{
 	DEFAULT_FONT_FAMILY, DEFAULT_FONT_WEIGHT, FontSpec, FontTag, FontVariationAxisValue, MAX_FONT_WEIGHT,
