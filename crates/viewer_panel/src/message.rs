@@ -56,6 +56,29 @@ pub enum PreviewMessage {
 		width: f32,
 		height: f32,
 	},
+	/// テキストレイヤーのインライン編集を始める（`local_pos`: クリック位置、レイヤー空間）
+	BeginTextEdit {
+		id: InstanceId,
+		local_pos: [f32; 2],
+	},
+	/// インライン編集を終える
+	EndTextEdit,
+	/// 編集中のテキスト上で押した（キャレット移動、Shift で選択を伸ばす）
+	TextPointerDown {
+		local_pos: [f32; 2],
+		extend_selection: bool,
+	},
+	/// 編集中のテキスト上でドラッグ（選択範囲を伸ばす）
+	TextPointerDrag {
+		local_pos: [f32; 2],
+	},
+	/// 編集中のエリアテキストのボックスをハンドルでリサイズ（レイヤー px）。
+	/// `offset` は反対側の辺を固定するための position の差分（親空間）
+	ResizeTextArea {
+		width: f32,
+		height: f32,
+		offset: [f32; 2],
+	},
 }
 
 /// 再生コントロール（ビューアのトランスポートとショートカット共通）
@@ -101,4 +124,18 @@ pub enum ViewerRequest {
 		width: f32,
 		height: f32,
 	},
+	/// Start inline editing of a text layer with the caret at `local_pos` (layer space).
+	BeginTextEdit { id: InstanceId, local_pos: [f32; 2] },
+	/// Stop inline text editing.
+	EndTextEdit,
+	/// Press on the edited text: move the caret (or extend the selection).
+	TextPointerDown {
+		local_pos: [f32; 2],
+		extend_selection: bool,
+	},
+	/// Drag on the edited text: extend the selection to `local_pos`.
+	TextPointerDrag { local_pos: [f32; 2] },
+	/// Resize the edited area text box (layer px), moving the layer by `offset` (parent
+	/// space) so the edge opposite the dragged handle stays put.
+	ResizeTextArea { width: f32, height: f32, offset: [f32; 2] },
 }

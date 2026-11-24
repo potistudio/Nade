@@ -6,13 +6,16 @@ mod draw;
 mod hit_test;
 mod layer_box;
 mod program;
+mod text_edit;
 
 use crate::tool::Tool;
 use crate::widgets::viewport::Viewport;
+use iced::time::{Duration, Instant};
 use iced::{Point, Size, Vector, keyboard};
 use nade_core::{Affine, InstanceId};
 
 pub use layer_box::LayerBox;
+pub use text_edit::InlineTextOverlay;
 
 const SCROLL_LINE_PX: f32 = 20.0;
 const WHEEL_ZOOM_SPEED: f32 = 0.01;
@@ -26,6 +29,10 @@ const HANDLE_HIT: f32 = 6.0;
 const TEXT_AREA_MIN_SIDE: f32 = 16.0;
 /// Drag distance that counts as a box even when one side is short (comp px).
 const TEXT_AREA_DIAGONAL: f32 = 20.0;
+/// Longest gap between the presses of a double click.
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+/// Farthest the second press of a double click may land from the first (screen px).
+const DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 /// Scale handles in units of the half size: corners, then edge midpoints.
 const HANDLES: [[f32; 2]; 8] = [
 	[-1.0, -1.0],
@@ -49,6 +56,8 @@ pub struct ViewerOverlay {
 	pub selected: Option<InstanceId>,
 	pub show_grid: bool,
 	pub show_safe_areas: bool,
+	/// Text layer being edited inline (caret, selection, IME composition).
+	pub text_edit: Option<InlineTextOverlay>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +89,21 @@ enum Drag {
 		start: [f32; 2],
 		current: [f32; 2],
 	},
+	/// Press / drag on the edited text: selects text (comp → layer space of the drag start).
+	SelectText {
+		inverse: Affine,
+	},
+	/// Area box handle drag while editing inline; measured against the box at drag start.
+	ResizeArea {
+		handle: [f32; 2],
+		matrix: Affine,
+		inverse: Affine,
+		parent: Affine,
+		center: [f32; 2],
+		half: [f32; 2],
+		/// Box center displacement already sent as position offsets (layer space at start).
+		applied: [f32; 2],
+	},
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +112,21 @@ pub struct OverlayState {
 	drag: Option<Drag>,
 	/// 最後に通知したビューアのサイズ
 	reported_size: Option<Size>,
+	/// Time and position of the last left press (double-click detection).
+	last_click: Option<(Instant, Point)>,
+}
+
+impl OverlayState {
+	/// Records a left press and returns whether it completes a double click. A double click
+	/// consumes both presses, so a third quick press starts over.
+	fn register_click(&mut self, now: Instant, point: Point) -> bool {
+		let double = self.last_click.is_some_and(|(time, last)| {
+			now.saturating_duration_since(time) <= DOUBLE_CLICK_INTERVAL
+				&& last.distance(point) <= DOUBLE_CLICK_DISTANCE
+		});
+		self.last_click = if double { None } else { Some((now, point)) };
+		double
+	}
 }
 
 impl ViewerOverlay {
@@ -115,8 +154,23 @@ mod tests {
 			bounds_offset: [0.0, 0.0],
 			anchor: [0.0, 0.0],
 			scale: [1.0, 1.0],
+			is_text: false,
 			is_area_text: false,
 		}
+	}
+
+	#[test]
+	fn double_clicks_need_time_and_distance() {
+		let mut state = OverlayState::default();
+		let start = Instant::now();
+		assert!(!state.register_click(start, Point::new(10.0, 10.0)));
+		assert!(state.register_click(start + Duration::from_millis(200), Point::new(13.0, 12.0)));
+		// A double click consumes both presses.
+		assert!(!state.register_click(start + Duration::from_millis(300), Point::new(13.0, 12.0)));
+		// Too slow.
+		assert!(!state.register_click(start + Duration::from_millis(900), Point::new(13.0, 12.0)));
+		// Too far.
+		assert!(!state.register_click(start + Duration::from_millis(1000), Point::new(30.0, 12.0)));
 	}
 
 	#[test]

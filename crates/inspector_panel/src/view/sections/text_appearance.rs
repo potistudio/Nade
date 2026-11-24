@@ -40,13 +40,22 @@ fn msg(edit: TextEdit) -> InspectorMessage {
 }
 
 /// Appearance groups of the Text section: fill, strokes, background box and decorations.
+///
+/// `decoration` is the decoration shown (the default style's, or the selection's);
+/// `selected_fill` the solid color of the selected text, shown instead of the layer's solid
+/// fill while text is selected.
 pub(crate) fn appearance_groups<'a>(
 	document: &'a TextDocument,
+	decoration: &TextDecoration,
+	selected_fill: Option<[f32; 4]>,
 	ui: &'a InspectorUi,
 ) -> Vec<Vec<Element<'a, InspectorMessage>>> {
 	let appearance = &document.appearance;
 	let mut fill = fill_mode_rows(appearance);
-	fill.extend(fill_detail_rows(appearance, ui));
+	match (selected_fill, &appearance.fill) {
+		(Some(color), FillStyle::Solid(_)) => fill.extend(color_rows("Color", color, ui)),
+		_ => fill.extend(fill_detail_rows(appearance, ui)),
+	}
 
 	let mut strokes = Vec::new();
 	if !appearance.strokes.is_empty() {
@@ -65,7 +74,7 @@ pub(crate) fn appearance_groups<'a>(
 		fill,
 		strokes,
 		background_rows(&appearance.background),
-		vec![decoration_row(&document.default_style.decoration)],
+		vec![decoration_row(decoration)],
 	]
 }
 
@@ -657,7 +666,7 @@ mod tests {
 	fn solid_fill_groups() {
 		let ui = InspectorUi::default();
 		let document = TextDocument::default();
-		let groups = appearance_groups(&document, &ui);
+		let groups = appearance_groups(&document, &document.default_style.decoration, None, &ui);
 
 		assert_eq!(groups.len(), 4);
 		// Mode toggle, the swatch / hex / opacity row and the color wells.
@@ -681,7 +690,7 @@ mod tests {
 			scope: GradientScope::Block,
 		};
 		// Mode, scope, angle, stops header, stop list.
-		let linear = appearance_groups(&document, &ui)[0].len();
+		let linear = appearance_groups(&document, &document.default_style.decoration, None, &ui)[0].len();
 		assert_eq!(linear, 5);
 
 		document.appearance.fill = FillStyle::RadialGradient {
@@ -691,7 +700,7 @@ mod tests {
 			scope: GradientScope::PerLine,
 		};
 		// One row more than linear: center and radius instead of the angle.
-		let radial = appearance_groups(&document, &ui)[0].len();
+		let radial = appearance_groups(&document, &document.default_style.decoration, None, &ui)[0].len();
 		assert_eq!(radial, 6);
 	}
 
@@ -703,7 +712,10 @@ mod tests {
 		document.appearance.add_stroke(TextStroke::default());
 		document.appearance.add_stroke(TextStroke::default());
 		// Paint order, header, two cards.
-		assert_eq!(appearance_groups(&document, &ui)[1].len(), 4);
+		assert_eq!(
+			appearance_groups(&document, &document.default_style.decoration, None, &ui)[1].len(),
+			4
+		);
 	}
 
 	/// Enabling the background box reveals its controls.
@@ -711,11 +723,14 @@ mod tests {
 	fn background_groups_expand() {
 		let ui = InspectorUi::default();
 		let mut document = TextDocument::default();
-		let folded = appearance_groups(&document, &ui)[2].len();
+		let folded = appearance_groups(&document, &document.default_style.decoration, None, &ui)[2].len();
 		assert_eq!(folded, 1);
 
 		document.appearance.background.enabled = true;
 		// Switch, scope, color, wells, padding, corner, border, border wells.
-		assert_eq!(appearance_groups(&document, &ui)[2].len(), 8);
+		assert_eq!(
+			appearance_groups(&document, &document.default_style.decoration, None, &ui)[2].len(),
+			8
+		);
 	}
 }

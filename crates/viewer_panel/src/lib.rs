@@ -13,5 +13,5 @@ pub use settings::{Resolution, ViewerSettings};
 pub use state::ViewerState;
 pub use tool::Tool;
 pub use view::{ViewerProps, view};
-pub use widgets::viewer_overlay::LayerBox;
+pub use widgets::viewer_overlay::{InlineTextOverlay, LayerBox};
 pub use widgets::viewport::{self, Viewport};

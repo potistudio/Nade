@@ -3314,6 +3314,7 @@ dependencies = [
  "iced",
  "nade_constants",
  "nade_core",
+ "nade_typography",
  "wgpu 27.0.1",
 ]
 

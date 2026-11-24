@@ -23,15 +23,23 @@ impl ViewerOverlay {
 	}
 
 	/// Scale handle of the selected layer under `point` (screen space).
+	/// Not while the selected layer is edited inline (its handles then resize the area box).
 	pub(super) fn hit_handle(&self, viewport: &Viewport, point: Point) -> Option<(&LayerBox, [f32; 2])> {
-		let layer = self.selected_layer().filter(|layer| layer.has_area())?;
-		HANDLES
-			.into_iter()
-			.map(|handle| (layer, handle))
-			.find(|(layer, handle)| {
-				let screen = viewport.comp_to_screen(layer.matrix.apply(layer.handle_local(*handle)));
-				(screen.x - point.x).hypot(screen.y - point.y) <= HANDLE_HIT
-			})
+		let layer = self
+			.selected_layer()
+			.filter(|layer| self.text_edit.as_ref().is_none_or(|edit| edit.instance != layer.id))?;
+		Some((layer, Self::hit_handle_on(viewport, layer, point)?))
+	}
+
+	/// Handle of `layer` under `point` (screen space).
+	pub(super) fn hit_handle_on(viewport: &Viewport, layer: &LayerBox, point: Point) -> Option<[f32; 2]> {
+		if !layer.has_area() {
+			return None;
+		}
+		HANDLES.into_iter().find(|handle| {
+			let screen = viewport.comp_to_screen(layer.matrix.apply(layer.handle_local(*handle)));
+			(screen.x - point.x).hypot(screen.y - point.y) <= HANDLE_HIT
+		})
 	}
 }
 

@@ -143,6 +143,12 @@ pub enum Message {
 	FilesHoveredLeft,
 	/// アセットを押している間だけ届くポインタ位置（ウィンドウ座標）
 	PointerMoved(iced::Point),
+	/// どのウィジェットも処理しなかったキー入力（インライン編集中は文字入力、それ以外はショートカット）
+	KeyPressed(crate::inline_text::KeyInput),
+	/// IME の変換・確定（インライン編集中のテキストへ）
+	InputMethod(iced::advanced::input_method::Event),
+	/// インライン編集へ貼り付けるクリップボードの内容
+	InlineTextPaste(Option<String>),
 	Menu(MenuMessage),
 	/// デバッグ用スクリーンショットの取得結果
 	#[cfg(debug_assertions)]

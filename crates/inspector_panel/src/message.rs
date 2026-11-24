@@ -342,6 +342,9 @@ pub enum TextEdit {
 	ToggleStrikethrough,
 	/// Line thickness in px (`0.0` = automatic, from the font metrics).
 	SetDecorationThickness(f32),
+
+	/// Reset the selected text (inline editing in the viewer) to the layer's default style.
+	ClearSelectionStyle,
 }
 
 /// Messages for the inspector panel

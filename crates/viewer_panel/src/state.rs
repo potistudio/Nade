@@ -95,6 +95,19 @@ impl ViewerState {
 				width,
 				height,
 			}),
+			PreviewMessage::BeginTextEdit { id, local_pos } => Some(ViewerRequest::BeginTextEdit { id, local_pos }),
+			PreviewMessage::EndTextEdit => Some(ViewerRequest::EndTextEdit),
+			PreviewMessage::TextPointerDown {
+				local_pos,
+				extend_selection,
+			} => Some(ViewerRequest::TextPointerDown {
+				local_pos,
+				extend_selection,
+			}),
+			PreviewMessage::TextPointerDrag { local_pos } => Some(ViewerRequest::TextPointerDrag { local_pos }),
+			PreviewMessage::ResizeTextArea { width, height, offset } => {
+				Some(ViewerRequest::ResizeTextArea { width, height, offset })
+			}
 		}
 	}
 }
@@ -253,5 +266,54 @@ mod tests {
 			}
 			other => panic!("expected CreateAreaText, got {other:?}"),
 		}
+	}
+
+	/// Inline text editing messages come back as requests with their payload intact.
+	#[test]
+	fn inline_text_messages_return_requests() {
+		let mut state = ViewerState::default();
+		let mut preview = preview();
+		let id = nade_core::InstanceId::new(3);
+
+		assert!(matches!(
+			state.apply(&mut preview, PreviewMessage::BeginTextEdit { id, local_pos: [1.0, 2.0] }),
+			Some(ViewerRequest::BeginTextEdit { id: got, local_pos: [1.0, 2.0] }) if got == id
+		));
+		assert!(matches!(
+			state.apply(&mut preview, PreviewMessage::EndTextEdit),
+			Some(ViewerRequest::EndTextEdit)
+		));
+		assert!(matches!(
+			state.apply(
+				&mut preview,
+				PreviewMessage::TextPointerDown {
+					local_pos: [3.0, 4.0],
+					extend_selection: true
+				}
+			),
+			Some(ViewerRequest::TextPointerDown {
+				local_pos: [3.0, 4.0],
+				extend_selection: true
+			})
+		));
+		assert!(matches!(
+			state.apply(&mut preview, PreviewMessage::TextPointerDrag { local_pos: [5.0, 6.0] }),
+			Some(ViewerRequest::TextPointerDrag { local_pos: [5.0, 6.0] })
+		));
+		assert!(matches!(
+			state.apply(
+				&mut preview,
+				PreviewMessage::ResizeTextArea {
+					width: 300.0,
+					height: 120.0,
+					offset: [10.0, 0.0]
+				}
+			),
+			Some(ViewerRequest::ResizeTextArea {
+				width: 300.0,
+				height: 120.0,
+				offset: [10.0, 0.0]
+			})
+		));
 	}
 }

@@ -13,6 +13,9 @@ pub struct LayerTarget<'a> {
 	pub parents: Vec<ParentChoice>,
 	/// Name of the composition a comp layer plays.
 	pub nested: Option<&'a str>,
+	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
+	/// non-empty the Text section shows and edits the selection's style.
+	pub text_selection: Option<std::ops::Range<usize>>,
 }
 
 /// An entry of the Parent picker.

@@ -7,8 +7,8 @@ use iced::widget::{Space, button, column, container, pick_list, row, slider, tex
 use iced::{Alignment, Element, Font, Length, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
-	TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
+	TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
@@ -16,6 +16,7 @@ use nade_typography::{
 	OverflowMode, TextAlign, TextDocument, TextOrientation, TextTransform, VariableAxisInfo, WritingMode,
 };
 use std::fmt;
+use std::ops::Range;
 
 use crate::draggable_number::number_field;
 use crate::fonts::WeightChoice;
@@ -54,23 +55,42 @@ fn control_line_height() -> LineHeight {
 	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
 }
 
-pub(crate) fn text_rows<'a>(document: &'a TextDocument, ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
-	let style = &document.default_style;
+pub(crate) fn text_rows<'a>(
+	document: &'a TextDocument,
+	time: f32,
+	selection: Option<Range<usize>>,
+	ui: &'a InspectorUi,
+) -> Element<'a, InspectorMessage> {
 	let vertical = document.paragraph.writing_mode.is_vertical();
+	// 選択範囲があれば、その先頭文字の実際のスタイルを表示・編集する
+	let selection = selection.filter(|range| range.start < range.end && range.end <= document.text.len());
+	let evaluated = selection.as_ref().map(|_| document.evaluate(time));
+	let selected_style = selection
+		.as_ref()
+		.zip(evaluated.as_ref())
+		.map(|(range, evaluated)| evaluated.style_at(range.start));
+	let style = selected_style.as_ref().unwrap_or(&document.default_style);
+	let selected_fill = selection
+		.as_ref()
+		.zip(evaluated.as_ref())
+		.map(|(range, evaluated)| evaluated.fill_color_at(range.start, 0.0));
 
-	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![
-		vec![content_row(ui)],
+	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![vec![content_row(ui)]];
+	if let Some(range) = &selection {
+		groups[0].push(selection_row(document, range.clone()));
+	}
+	groups.extend([
 		font_rows(style, ui),
-		metric_rows(document),
-		layout_rows(document),
-		character_rows(document),
+		metric_rows(document, style),
+		layout_rows(document, style),
+		character_rows(style),
 		vec![feature_row(style, vertical)],
-	];
+	]);
 	let axes = variable_axis_rows(style, ui);
 	if !axes.is_empty() {
 		groups.push(axes);
 	}
-	groups.extend(appearance_groups(document, ui));
+	groups.extend(appearance_groups(document, &style.decoration, selected_fill, ui));
 
 	let mut rows = column![].spacing(SPACE_1 + 1.0);
 	for (index, group) in groups.into_iter().enumerate() {
@@ -119,11 +139,44 @@ fn editor_binding(key_press: text_editor::KeyPress) -> Option<text_editor::Bindi
 	text_editor::Binding::from_key_press(key_press)
 }
 
+/// Chip with the selected character count and the button that clears the selection's span
+/// styles (shown while text is selected inline in the viewer).
+fn selection_row<'a>(document: &TextDocument, range: Range<usize>) -> Element<'a, InspectorMessage> {
+	let count = document.text.get(range).map_or(0, |selected| selected.chars().count());
+	let chip = container(
+		ui_label(
+			format!("Selection ({count} char{})", if count == 1 { "" } else { "s" }),
+			FONT_TINY,
+		)
+		.color(ACCENT_BRIGHT_COLOR),
+	)
+	.padding([0.0, SPACE_3])
+	.height(CONTROL_CONTENT_HEIGHT)
+	.align_y(Alignment::Center)
+	.style(widgets::chip_tinted(ACCENT_BRIGHT_COLOR));
+	let clear = widgets::tip(
+		button(button_body_center(ui_label("Clear Span", FONT_UI)))
+			.padding([0.0, SPACE_3])
+			.height(ROW_HEIGHT)
+			.style(widgets::button_ghost)
+			.on_press(msg(TextEdit::ClearSelectionStyle)),
+		"Reset the selected text to the layer's style",
+		tooltip::Position::Top,
+	);
+	labelled(
+		"Editing",
+		row![chip, Space::new().width(Length::Fill), clear]
+			.spacing(SPACE_2)
+			.align_y(Alignment::Center)
+			.into(),
+	)
+}
+
 // ---------------------------------------------------------------------------
 // Font family / style
 // ---------------------------------------------------------------------------
 
-fn font_rows<'a>(style: &'a CharacterStyle, ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
+fn font_rows<'a>(style: &CharacterStyle, ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
 	let spec = &style.font;
 	let info = ui.font_info(spec);
 
@@ -206,8 +259,7 @@ fn missing_badge<'a>() -> Element<'a, InspectorMessage> {
 // Metrics
 // ---------------------------------------------------------------------------
 
-fn metric_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
-	let style = &document.default_style;
+fn metric_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let font_size = style.font_size;
 
 	let size = row![
@@ -267,7 +319,7 @@ fn metric_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>
 // Direction / alignment
 // ---------------------------------------------------------------------------
 
-fn layout_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
+fn layout_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let paragraph = &document.paragraph;
 	let mode = paragraph.writing_mode;
 	let vertical = mode.is_vertical();
@@ -414,14 +466,14 @@ fn layout_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>
 	rows.push(labelled("Para Gap", paragraph_spacing.into()));
 
 	if vertical {
-		rows.extend(vertical_rows(document));
+		rows.extend(vertical_rows(document, style));
 	}
 	rows
 }
 
 /// Rows that only apply to vertical writing: glyph orientation and tate-chu-yoko.
-fn vertical_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
-	let orientation = document.default_style.text_orientation;
+fn vertical_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
+	let orientation = style.text_orientation;
 	let orient = row![
 		fill_segment(
 			"Mixed",
@@ -456,7 +508,7 @@ fn vertical_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessag
 	}
 	tcy = tcy.push(toggle_button(
 		"TCY",
-		document.default_style.tate_chu_yoko,
+		style.tate_chu_yoko,
 		msg(TextEdit::ToggleTateChuYoko),
 		"Set the whole layer horizontally (縦中横)",
 		Length::Shrink,
@@ -494,8 +546,7 @@ fn align_label(align: TextAlign, vertical: bool) -> (&'static str, &'static str)
 // Character transforms
 // ---------------------------------------------------------------------------
 
-fn character_rows<'a>(document: &TextDocument) -> Vec<Element<'a, InspectorMessage>> {
-	let style = &document.default_style;
+fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let scale = row![
 		number_field(style.horizontal_scale, |value| {
 			msg(TextEdit::SetHorizontalScale(value))

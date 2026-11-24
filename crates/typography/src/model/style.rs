@@ -277,6 +277,58 @@ impl CharacterStylePatch {
 		self.apply_to(&mut style);
 		style
 	}
+
+	/// The fields where `target` differs from `base`, so `diff(base, target).applied(base)`
+	/// equals `target`, except for what a patch cannot express: clearing a decoration color or
+	/// a fill color override (those stay as in `base`).
+	///
+	/// A family change (or dropping the custom font file) sets `font_family`; a custom file
+	/// that differs from what that leaves sets `font_custom_path`.
+	pub fn diff(base: &CharacterStyle, target: &CharacterStyle) -> Self {
+		fn changed<T: PartialEq + Clone>(base: &T, target: &T) -> Option<T> {
+			(base != target).then(|| target.clone())
+		}
+		let mut patch = Self::default();
+		let (from, to) = (&base.font, &target.font);
+		if from.family != to.family || (from.custom_path.is_some() && to.custom_path.is_none()) {
+			patch.font_family = Some(to.family.clone());
+		}
+		let path_after_family = if patch.font_family.is_some() {
+			None
+		} else {
+			from.custom_path.as_ref()
+		};
+		if to.custom_path.is_some() && to.custom_path.as_ref() != path_after_family {
+			patch.font_custom_path = to.custom_path.clone();
+		}
+		patch.font_weight = changed(&from.weight, &to.weight);
+		patch.italic = changed(&from.italic, &to.italic);
+		patch.fallback_families = changed(&from.fallback_families, &to.fallback_families);
+		patch.variations = changed(&from.variations, &to.variations);
+		patch.font_size = changed(&base.font_size, &target.font_size);
+		patch.tracking = changed(&base.tracking, &target.tracking);
+		patch.horizontal_scale = changed(&base.horizontal_scale, &target.horizontal_scale);
+		patch.vertical_scale = changed(&base.vertical_scale, &target.vertical_scale);
+		patch.baseline_shift = changed(&base.baseline_shift, &target.baseline_shift);
+		patch.faux_bold = changed(&base.faux_bold, &target.faux_bold);
+		patch.faux_italic = changed(&base.faux_italic, &target.faux_italic);
+		patch.text_transform = changed(&base.text_transform, &target.text_transform);
+		let (from, to) = (&base.features, &target.features);
+		patch.kerning = changed(&from.kerning, &to.kerning);
+		patch.proportional_metrics = changed(&from.proportional_metrics, &to.proportional_metrics);
+		patch.tabular_figures = changed(&from.tabular_figures, &to.tabular_figures);
+		patch.ligatures = changed(&from.ligatures, &to.ligatures);
+		patch.small_caps = changed(&from.small_caps, &to.small_caps);
+		patch.text_orientation = changed(&base.text_orientation, &target.text_orientation);
+		patch.tate_chu_yoko = changed(&base.tate_chu_yoko, &target.tate_chu_yoko);
+		let (from, to) = (&base.decoration, &target.decoration);
+		patch.underline = changed(&from.underline, &to.underline);
+		patch.strikethrough = changed(&from.strikethrough, &to.strikethrough);
+		patch.decoration_color = to.color.filter(|_| from.color != to.color);
+		patch.decoration_thickness = changed(&from.thickness, &to.thickness);
+		patch.fill_color = target.fill_color.filter(|_| base.fill_color != target.fill_color);
+		patch
+	}
 }
 
 fn set<T: Copy>(target: &mut T, value: Option<T>) {
@@ -358,6 +410,39 @@ mod tests {
 		older.merge(&newer);
 		assert_eq!(older.applied(&base), in_turn);
 		assert_eq!(older.font_custom_path, None);
+	}
+
+	#[test]
+	fn diff_round_trips_to_the_target() {
+		let base = CharacterStyle {
+			font: FontSpec {
+				custom_path: Some(PathBuf::from("/fonts/old.ttf")),
+				..FontSpec::default()
+			},
+			..CharacterStyle::default()
+		};
+		assert!(CharacterStylePatch::diff(&base, &base).is_empty());
+
+		let mut target = base.clone();
+		target.font.family = "Inter".into();
+		target.font.custom_path = None;
+		target.font.weight = 700;
+		target.font_size = 20.0;
+		target.tate_chu_yoko = true;
+		target.decoration.underline = true;
+		target.fill_color = Some([1.0, 0.0, 0.0, 1.0]);
+		let patch = CharacterStylePatch::diff(&base, &target);
+		assert_eq!(patch.font_family.as_deref(), Some("Inter"));
+		assert_eq!(patch.font_custom_path, None);
+		assert_eq!(patch.tracking, None);
+		assert_eq!(patch.applied(&base), target);
+
+		// Only the custom file changes: no family in the patch.
+		let mut target = base.clone();
+		target.font.custom_path = Some(PathBuf::from("/fonts/new.ttf"));
+		let patch = CharacterStylePatch::diff(&base, &target);
+		assert_eq!(patch.font_family, None);
+		assert_eq!(patch.applied(&base), target);
 	}
 
 	#[test]

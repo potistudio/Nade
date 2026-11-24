@@ -1,13 +1,16 @@
 //! Layer edits from the inspector: applied to the selected instance with
 //! the panel's context, reporting what the shell should do next.
 
+use std::ops::Range;
+
 use crate::fonts::closest_variant;
 use crate::message::{EffectEdit, FillKind, InspectorMessage, PropertyGroup, TextEdit};
 use nade_constants::icons::Icon;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
-	BLACK, BoxMode, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop, LineHeightMode, MAX_FONT_WEIGHT,
-	MIN_FONT_WEIGHT, OverflowMode, TextDocument, TextStroke, VariableAxisInfo, sample_stops,
+	BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop,
+	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextDocument, TextStroke, VariableAxisInfo,
+	flatten_spans, sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -56,6 +59,17 @@ pub struct EditContext {
 	pub hex_draft: Option<String>,
 	/// Composition frame size in pixels (fit math).
 	pub frame: [f32; 2],
+	/// Selected text of the layer being edited inline (byte range into its text). While it
+	/// is non-empty, character-level Text edits and the solid fill color apply to this range
+	/// as a style span instead of the layer's default style.
+	pub text_selection: Option<Range<usize>>,
+}
+
+impl EditContext {
+	/// The selection when it covers at least one byte.
+	fn span_selection(&self) -> Option<Range<usize>> {
+		self.text_selection.clone().filter(|range| range.start < range.end)
+	}
 }
 
 /// What the shell should do after a layer edit.
@@ -146,7 +160,15 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 		}
 		InspectorMessage::Text(edit) => {
 			if let Some(document) = obj.content_mut().text_document_mut() {
-				edit_text(document, edit, FontCatalog::global());
+				edit_text(document, edit, FontCatalog::global(), ctx.text_selection.clone());
+			}
+		}
+		// 選択範囲があるテキストは、塗り色を範囲のスタイルとして上書きする
+		InspectorMessage::SetFillChannel { .. } | InspectorMessage::SetFillRgb(_) | InspectorMessage::HexSubmitted
+			if ctx.span_selection().is_some() && obj.content().as_text_document().is_some() =>
+		{
+			if let (Some(range), Some(document)) = (ctx.span_selection(), obj.content_mut().text_document_mut()) {
+				edit_selection_fill(document, range, &msg, ctx.hex_draft.as_deref());
 			}
 		}
 		InspectorMessage::SetFillChannel { index, value } => {
@@ -213,58 +235,31 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 	outcome
 }
 
-/// Applies a Text section edit to the layer's default style / paragraph settings.
+/// Applies a Text section edit to the layer's default style / paragraph settings, or, with a
+/// non-empty `selection`, character-level edits to that range as a style span.
 ///
 /// Numeric input is clamped (size ≥ 1 px, line height ≥ 0.1× / 1 px, weight 100..=900,
 /// axis coordinates to the axis range); non-finite values are ignored.
-fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog) {
-	let style = &mut document.default_style;
+fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog, selection: Option<Range<usize>>) {
+	let selection = selection.filter(|range| range.start < range.end);
+	if edit == TextEdit::ClearSelectionStyle {
+		if let Some(range) = selection {
+			document.clear_style_in_range(range);
+		}
+		return;
+	}
+	if let Some(range) = selection
+		&& is_character_edit(&edit)
+	{
+		edit_selection_style(document, range, edit, catalog);
+		return;
+	}
+	if is_character_edit(&edit) {
+		edit_character_style(&mut document.default_style, edit, catalog);
+		return;
+	}
 	match edit {
 		TextEdit::SetText(text) => document.text = text,
-		TextEdit::SetFontFamily(family) => {
-			let family = catalog.canonical_family_name(&family).unwrap_or(family);
-			let font = &mut style.font;
-			font.family = family;
-			// カタログから選んだファミリーを優先する
-			font.custom_path = None;
-			let axes = catalog.variable_axes(font);
-			let has_weight_axis = axes.iter().any(|axis| axis.tag == FontTag::WEIGHT);
-			if !has_weight_axis
-				&& let Some((weight, italic)) =
-					closest_variant(&catalog.variants_for_family(&font.family), font.weight, font.italic)
-			{
-				font.weight = weight;
-				font.italic = italic;
-			}
-			// 新しいフォントにある軸だけ残し、範囲に収める
-			font.variations
-				.retain_mut(|variation| match axes.iter().find(|axis| axis.tag == variation.tag) {
-					Some(axis) => {
-						variation.value = clamp_to_axis(variation.value, axis);
-						true
-					}
-					None => false,
-				});
-		}
-		TextEdit::SetFontWeight(weight) => {
-			style.font.weight = weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
-			// 明示的な wght 座標を外し、ウェイトから軸を決めさせる
-			style
-				.font
-				.variations
-				.retain(|variation| variation.tag != FontTag::WEIGHT);
-		}
-		TextEdit::ToggleItalic => style.font.italic = !style.font.italic,
-		TextEdit::SetFontSize(size) => {
-			if size.is_finite() {
-				style.font_size = size.max(MIN_FONT_SIZE);
-			}
-		}
-		TextEdit::SetTracking(tracking) => {
-			if tracking.is_finite() {
-				style.tracking = tracking;
-			}
-		}
 		TextEdit::SetLineHeightMode(mode) => {
 			if mode.value().is_finite() {
 				document.paragraph.line_height = match mode {
@@ -324,54 +319,9 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 				document.paragraph.paragraph_spacing = spacing;
 			}
 		}
-		TextEdit::SetHorizontalScale(scale) => {
-			if scale.is_finite() {
-				style.horizontal_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
-			}
-		}
-		TextEdit::SetVerticalScale(scale) => {
-			if scale.is_finite() {
-				style.vertical_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
-			}
-		}
-		TextEdit::SetBaselineShift(shift) => {
-			if shift.is_finite() {
-				style.baseline_shift = shift;
-			}
-		}
-		TextEdit::SetFauxBold(px) => {
-			if px.is_finite() {
-				style.faux_bold = px.clamp(0.0, MAX_FAUX_BOLD);
-			}
-		}
-		TextEdit::SetFauxItalic(degrees) => {
-			if degrees.is_finite() {
-				style.faux_italic = degrees.clamp(-MAX_FAUX_ITALIC, MAX_FAUX_ITALIC);
-			}
-		}
-		TextEdit::SetTextTransform(transform) => style.text_transform = transform,
-		TextEdit::SetTextOrientation(orientation) => style.text_orientation = orientation,
 		TextEdit::SetAutoTateChuYokoDigits(digits) => {
 			document.paragraph.auto_tate_chu_yoko_digits = digits.min(MAX_AUTO_TCY_DIGITS);
 		}
-		TextEdit::ToggleTateChuYoko => style.tate_chu_yoko = !style.tate_chu_yoko,
-		TextEdit::ToggleFeature(kind) => kind.toggle(&mut style.features),
-		TextEdit::SetVariationAxis { tag, value } => {
-			if !value.is_finite() {
-				return;
-			}
-			let value = catalog
-				.variable_axes(&style.font)
-				.iter()
-				.find(|axis| axis.tag == tag)
-				.map_or(value, |axis| clamp_to_axis(value, axis));
-			style.font.set_variation(tag, value);
-			if tag == FontTag::WEIGHT {
-				// ウェイト表示も軸に追従させる
-				style.font.weight = (value.round() as u16).clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
-			}
-		}
-		TextEdit::ResetVariationAxes => style.font.variations.clear(),
 		TextEdit::SetFillKind(kind) => {
 			document.appearance.fill = fill_of_kind(&document.appearance.fill, kind);
 		}
@@ -502,15 +452,217 @@ fn edit_text(document: &mut TextDocument, edit: TextEdit, catalog: &FontCatalog)
 		TextEdit::SetBackgroundBorderColor(color) => {
 			document.appearance.background.border_color = clamp_color(color);
 		}
-		TextEdit::ToggleUnderline => style.decoration.underline = !style.decoration.underline,
-		TextEdit::ToggleStrikethrough => style.decoration.strikethrough = !style.decoration.strikethrough,
-		TextEdit::SetDecorationThickness(thickness) => {
-			if thickness.is_finite() {
-				style.decoration.thickness = thickness.max(0.0);
-			}
-		}
 		// パネル内 UI の状態（InspectorUi が処理済み）
 		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
+		// 文字単位の編集は上で処理済み
+		_ => {}
+	}
+}
+
+/// Edits that change a [`CharacterStyle`] (and so can target a selected range).
+fn is_character_edit(edit: &TextEdit) -> bool {
+	matches!(
+		edit,
+		TextEdit::SetFontFamily(_)
+			| TextEdit::SetFontWeight(_)
+			| TextEdit::ToggleItalic
+			| TextEdit::SetFontSize(_)
+			| TextEdit::SetTracking(_)
+			| TextEdit::SetHorizontalScale(_)
+			| TextEdit::SetVerticalScale(_)
+			| TextEdit::SetBaselineShift(_)
+			| TextEdit::SetFauxBold(_)
+			| TextEdit::SetFauxItalic(_)
+			| TextEdit::SetTextTransform(_)
+			| TextEdit::SetTextOrientation(_)
+			| TextEdit::ToggleTateChuYoko
+			| TextEdit::ToggleFeature(_)
+			| TextEdit::SetVariationAxis { .. }
+			| TextEdit::ResetVariationAxes
+			| TextEdit::ToggleUnderline
+			| TextEdit::ToggleStrikethrough
+			| TextEdit::SetDecorationThickness(_)
+	)
+}
+
+/// Effective (static) style of the character starting at `byte_offset`.
+fn static_style_at(document: &TextDocument, byte_offset: usize) -> CharacterStyle {
+	style_at(
+		&document.default_style,
+		&flatten_spans(&document.text, &document.spans),
+		byte_offset,
+	)
+}
+
+/// Applies a character-level edit to `range` as a style span.
+///
+/// The edit runs on the effective style of the first selected character (so toggles flip
+/// what the selection starts with); the fields it changed, plus the fields it sets outright,
+/// become the patch for the whole range. A value equal to the first character's still reaches
+/// the rest of a mixed selection that way.
+fn edit_selection_style(document: &mut TextDocument, range: Range<usize>, edit: TextEdit, catalog: &FontCatalog) {
+	let base = static_style_at(document, range.start);
+	let mut target = base.clone();
+	let forced = edit.clone();
+	edit_character_style(&mut target, edit, catalog);
+	let mut patch = CharacterStylePatch::diff(&base, &target);
+	match forced {
+		TextEdit::SetFontFamily(_) => {
+			patch.font_family = Some(target.font.family.clone());
+			patch.font_weight = Some(target.font.weight);
+			patch.italic = Some(target.font.italic);
+			patch.variations = Some(target.font.variations.clone());
+		}
+		TextEdit::SetFontWeight(_) | TextEdit::SetVariationAxis { .. } | TextEdit::ResetVariationAxes => {
+			patch.font_weight = Some(target.font.weight);
+			patch.variations = Some(target.font.variations.clone());
+		}
+		TextEdit::SetFontSize(_) => patch.font_size = Some(target.font_size),
+		TextEdit::SetTracking(_) => patch.tracking = Some(target.tracking),
+		TextEdit::SetHorizontalScale(_) => patch.horizontal_scale = Some(target.horizontal_scale),
+		TextEdit::SetVerticalScale(_) => patch.vertical_scale = Some(target.vertical_scale),
+		TextEdit::SetBaselineShift(_) => patch.baseline_shift = Some(target.baseline_shift),
+		TextEdit::SetFauxBold(_) => patch.faux_bold = Some(target.faux_bold),
+		TextEdit::SetFauxItalic(_) => patch.faux_italic = Some(target.faux_italic),
+		TextEdit::SetTextTransform(_) => patch.text_transform = Some(target.text_transform),
+		TextEdit::SetTextOrientation(_) => patch.text_orientation = Some(target.text_orientation),
+		TextEdit::SetDecorationThickness(_) => patch.decoration_thickness = Some(target.decoration.thickness),
+		// Toggles always differ from the first character's value.
+		_ => {}
+	}
+	document.apply_style_patch(range, patch);
+}
+
+/// Solid fill color edit (`SetFillChannel` / `SetFillRgb` / `HexSubmitted`) applied to `range`
+/// as a fill color override, starting from the color the first selected character shows.
+fn edit_selection_fill(document: &mut TextDocument, range: Range<usize>, msg: &InspectorMessage, hex: Option<&str>) {
+	let mut color = static_style_at(document, range.start)
+		.fill_color
+		.unwrap_or_else(|| document.appearance.fill.sample(0.0));
+	match msg {
+		InspectorMessage::SetFillChannel { index, value } => {
+			let Some(slot) = color.get_mut(*index) else {
+				return;
+			};
+			*slot = value.clamp(0.0, 1.0);
+		}
+		InspectorMessage::SetFillRgb(rgb) => color[..3].copy_from_slice(rgb),
+		InspectorMessage::HexSubmitted => {
+			let Some(rgb) = hex.and_then(parse_hex_color) else {
+				return;
+			};
+			color[..3].copy_from_slice(&rgb);
+		}
+		_ => return,
+	}
+	document.apply_style_patch(
+		range,
+		CharacterStylePatch {
+			fill_color: Some(clamp_color(color)),
+			..CharacterStylePatch::default()
+		},
+	);
+}
+
+/// Applies a character-level Text edit to `style` (the default style or a span's effective
+/// style). Other edits are ignored.
+fn edit_character_style(style: &mut CharacterStyle, edit: TextEdit, catalog: &FontCatalog) {
+	match edit {
+		TextEdit::SetFontFamily(family) => {
+			let family = catalog.canonical_family_name(&family).unwrap_or(family);
+			let font = &mut style.font;
+			font.family = family;
+			// カタログから選んだファミリーを優先する
+			font.custom_path = None;
+			let axes = catalog.variable_axes(font);
+			let has_weight_axis = axes.iter().any(|axis| axis.tag == FontTag::WEIGHT);
+			if !has_weight_axis
+				&& let Some((weight, italic)) =
+					closest_variant(&catalog.variants_for_family(&font.family), font.weight, font.italic)
+			{
+				font.weight = weight;
+				font.italic = italic;
+			}
+			// 新しいフォントにある軸だけ残し、範囲に収める
+			font.variations
+				.retain_mut(|variation| match axes.iter().find(|axis| axis.tag == variation.tag) {
+					Some(axis) => {
+						variation.value = clamp_to_axis(variation.value, axis);
+						true
+					}
+					None => false,
+				});
+		}
+		TextEdit::SetFontWeight(weight) => {
+			style.font.weight = weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
+			// 明示的な wght 座標を外し、ウェイトから軸を決めさせる
+			style
+				.font
+				.variations
+				.retain(|variation| variation.tag != FontTag::WEIGHT);
+		}
+		TextEdit::ToggleItalic => style.font.italic = !style.font.italic,
+		TextEdit::SetFontSize(size) => {
+			if size.is_finite() {
+				style.font_size = size.max(MIN_FONT_SIZE);
+			}
+		}
+		TextEdit::SetTracking(tracking) => {
+			if tracking.is_finite() {
+				style.tracking = tracking;
+			}
+		}
+		TextEdit::SetHorizontalScale(scale) => {
+			if scale.is_finite() {
+				style.horizontal_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
+			}
+		}
+		TextEdit::SetVerticalScale(scale) => {
+			if scale.is_finite() {
+				style.vertical_scale = scale.clamp(MIN_GLYPH_SCALE, MAX_GLYPH_SCALE);
+			}
+		}
+		TextEdit::SetBaselineShift(shift) => {
+			if shift.is_finite() {
+				style.baseline_shift = shift;
+			}
+		}
+		TextEdit::SetFauxBold(px) => {
+			if px.is_finite() {
+				style.faux_bold = px.clamp(0.0, MAX_FAUX_BOLD);
+			}
+		}
+		TextEdit::SetFauxItalic(degrees) => {
+			if degrees.is_finite() {
+				style.faux_italic = degrees.clamp(-MAX_FAUX_ITALIC, MAX_FAUX_ITALIC);
+			}
+		}
+		TextEdit::SetTextTransform(transform) => style.text_transform = transform,
+		TextEdit::SetTextOrientation(orientation) => style.text_orientation = orientation,
+		TextEdit::ToggleTateChuYoko => style.tate_chu_yoko = !style.tate_chu_yoko,
+		TextEdit::ToggleFeature(kind) => kind.toggle(&mut style.features),
+		TextEdit::SetVariationAxis { tag, value } => {
+			if !value.is_finite() {
+				return;
+			}
+			let value = catalog
+				.variable_axes(&style.font)
+				.iter()
+				.find(|axis| axis.tag == tag)
+				.map_or(value, |axis| clamp_to_axis(value, axis));
+			style.font.set_variation(tag, value);
+			if tag == FontTag::WEIGHT {
+				// ウェイト表示も軸に追従させる
+				style.font.weight = (value.round() as u16).clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
+			}
+		}
+		TextEdit::ResetVariationAxes => style.font.variations.clear(),
+		TextEdit::ToggleUnderline => style.decoration.underline = !style.decoration.underline,
+		TextEdit::ToggleStrikethrough => style.decoration.strikethrough = !style.decoration.strikethrough,
+		TextEdit::SetDecorationThickness(thickness) if thickness.is_finite() => {
+			style.decoration.thickness = thickness.max(0.0);
+		}
+		_ => {}
 	}
 }
 
@@ -713,6 +865,7 @@ mod tests {
 			scale_linked: true,
 			hex_draft: None,
 			frame: [1920.0, 1080.0],
+			text_selection: None,
 		}
 	}
 
@@ -984,7 +1137,12 @@ mod tests {
 		document.default_style.font.italic = true;
 		document.default_style.font.set_variation(FontTag::WIDTH, 75.0);
 
-		edit_text(&mut document, TextEdit::SetFontFamily("inter".to_string()), &catalog);
+		edit_text(
+			&mut document,
+			TextEdit::SetFontFamily("inter".to_string()),
+			&catalog,
+			None,
+		);
 
 		let font = &document.default_style.font;
 		assert_eq!(font.family, "Inter");
@@ -1557,5 +1715,149 @@ mod tests {
 		edit(&mut obj, TextEdit::ToggleUnderline);
 		assert!(!decoration(&obj).underline);
 		assert!(decoration(&obj).strikethrough);
+	}
+
+	// ---- Selection-span styling (inline text editing) ----------------------------------
+
+	fn selected_text_layer() -> Instance {
+		let mut obj = layer();
+		obj.set_content(InstanceContent::text_default());
+		obj.content_mut().text_document_mut().unwrap().text = "Hello world".to_string();
+		obj
+	}
+
+	fn selection_ctx() -> EditContext {
+		EditContext {
+			text_selection: Some(0..5),
+			..ctx()
+		}
+	}
+
+	fn style_of(obj: &Instance, byte_offset: usize) -> CharacterStyle {
+		document(obj).evaluate(0.0).style_at(byte_offset)
+	}
+
+	/// Asserts every span lies inside the selection.
+	fn assert_spans_inside_selection(obj: &Instance) {
+		let spans = &document(obj).spans;
+		assert!(!spans.is_empty(), "a span was created");
+		for span in spans {
+			assert!(span.end <= 5, "span {}..{} leaks", span.start, span.end);
+		}
+	}
+
+	/// Character edits on a selection become a span over it and leave the default style alone.
+	#[test]
+	fn selection_edits_apply_a_span_without_touching_the_default_style() {
+		let mut obj = selected_text_layer();
+		let defaults = document(&obj).default_style.clone();
+		let fill = document(&obj).appearance.fill.clone();
+		let ctx = selection_ctx();
+
+		for edit in [
+			TextEdit::SetFontSize(20.0),
+			TextEdit::SetFontWeight(700),
+			TextEdit::SetTracking(80.0),
+			TextEdit::ToggleTateChuYoko,
+			TextEdit::ToggleUnderline,
+		] {
+			apply_layer_edit(&mut obj, InspectorMessage::Text(edit), &ctx);
+		}
+		apply_layer_edit(&mut obj, InspectorMessage::SetFillRgb([1.0, 0.0, 0.0]), &ctx);
+
+		assert_eq!(document(&obj).default_style, defaults);
+		assert_eq!(document(&obj).appearance.fill, fill);
+		assert_spans_inside_selection(&obj);
+
+		let selected = style_of(&obj, 0);
+		assert_eq!(selected.font_size, 20.0);
+		assert_eq!(selected.font.weight, 700);
+		assert_eq!(selected.tracking, 80.0);
+		assert!(selected.tate_chu_yoko);
+		assert!(selected.decoration.underline);
+		assert_eq!(selected.fill_color, Some([1.0, 0.0, 0.0, 1.0]));
+		assert_eq!(style_of(&obj, 4), selected);
+		// Outside the selection: the default style.
+		assert_eq!(style_of(&obj, 6), defaults);
+	}
+
+	/// Fill channel edits and hex drafts start from the selected text's own color.
+	#[test]
+	fn selection_fill_channel_and_hex_edits() {
+		let mut obj = selected_text_layer();
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::SetFillChannel { index: 1, value: 0.25 },
+			&selection_ctx(),
+		);
+		assert_eq!(style_of(&obj, 0).fill_color, Some([1.0, 0.25, 1.0, 1.0]));
+
+		let ctx = EditContext {
+			hex_draft: Some("#0000FF".to_string()),
+			..selection_ctx()
+		};
+		apply_layer_edit(&mut obj, InspectorMessage::HexSubmitted, &ctx);
+		assert_eq!(style_of(&obj, 2).fill_color, Some([0.0, 0.0, 1.0, 1.0]));
+		assert_eq!(document(&obj).appearance.fill, FillStyle::Solid([1.0, 1.0, 1.0, 1.0]));
+	}
+
+	/// A value equal to the first selected character's still reaches the rest of the range.
+	#[test]
+	fn mixed_selections_take_the_value_everywhere() {
+		let mut obj = selected_text_layer();
+		let narrow = EditContext {
+			text_selection: Some(0..2),
+			..ctx()
+		};
+		apply_layer_edit(&mut obj, InspectorMessage::Text(TextEdit::SetFontSize(20.0)), &narrow);
+		assert_eq!(style_of(&obj, 3).font_size, 48.0);
+
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::SetFontSize(20.0)),
+			&selection_ctx(),
+		);
+		for offset in 0..5 {
+			assert_eq!(style_of(&obj, offset).font_size, 20.0, "offset {offset}");
+		}
+	}
+
+	/// Clear Span drops the styling of the selection only.
+	#[test]
+	fn clear_selection_style_removes_the_span() {
+		let mut obj = selected_text_layer();
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::SetFontSize(20.0)),
+			&selection_ctx(),
+		);
+		assert!(!document(&obj).spans.is_empty());
+
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::ClearSelectionStyle),
+			&selection_ctx(),
+		);
+		assert!(document(&obj).spans.is_empty());
+		assert_eq!(style_of(&obj, 0).font_size, 48.0);
+	}
+
+	/// Without a selection (or with a collapsed one) edits still change the default style.
+	#[test]
+	fn collapsed_selections_edit_the_default_style() {
+		let mut obj = selected_text_layer();
+		let ctx = EditContext {
+			text_selection: Some(3..3),
+			..ctx()
+		};
+		apply_layer_edit(&mut obj, InspectorMessage::Text(TextEdit::SetFontSize(30.0)), &ctx);
+		apply_layer_edit(&mut obj, InspectorMessage::SetFillRgb([0.0, 1.0, 0.0]), &ctx);
+		assert!(document(&obj).spans.is_empty());
+		assert_eq!(document(&obj).default_style.font_size, 30.0);
+		assert_eq!(document(&obj).appearance.fill, FillStyle::Solid([0.0, 1.0, 0.0, 1.0]));
+
+		// Clear Span without a selection is a no-op.
+		apply_layer_edit(&mut obj, InspectorMessage::Text(TextEdit::ClearSelectionStyle), &ctx);
+		assert_eq!(document(&obj).default_style.font_size, 30.0);
 	}
 }

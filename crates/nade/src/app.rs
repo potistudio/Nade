@@ -28,6 +28,7 @@ use nade_renderer::Scene;
 use nade_typography::{BoxMode, OverflowMode};
 
 use crate::history::History;
+use crate::inline_text::{InlineTextEdit, KeyInput, KeyOutcome, layout_document};
 use crate::message::{
 	AppPanelMessage, EditCommand, MenuMessage, Message, PreviewMessage, ShellMessage, TransportMessage, ViewerRequest,
 };
@@ -105,11 +106,15 @@ fn on_window_event(event: iced::Event, status: iced::event::Status, _id: iced::w
 		}) if !modifiers.command() && !modifiers.alt() && !modifiers.control() => {
 			Some(Message::EscapePressed(status == iced::event::Status::Ignored))
 		}
-		iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-			if status == iced::event::Status::Ignored =>
-		{
-			shortcut(&key, modifiers)
-		}
+		// ショートカットかインライン編集の入力かは update で振り分ける
+		iced::Event::Keyboard(keyboard::Event::KeyPressed {
+			key, modifiers, text, ..
+		}) if status == iced::event::Status::Ignored => Some(Message::KeyPressed(KeyInput {
+			key,
+			modifiers,
+			text: text.map(|text| text.to_string()),
+		})),
+		iced::Event::InputMethod(event) => Some(Message::InputMethod(event)),
 		_ => None,
 	}
 }
@@ -320,6 +325,8 @@ pub(super) struct NadeApp {
 	history: History,
 	/// コピーしたレイヤー（貼り付け時はクリップ群の先頭を再生ヘッドに合わせる）
 	clipboard: Vec<Instance>,
+	/// ビューア上でインライン編集中のテキストレイヤー
+	inline_text_edit: Option<InlineTextEdit>,
 	/// マウスボタン押下中（ドラッグ中は履歴を確定しない）
 	pointer_down: bool,
 	/// アセットブラウザからタイムラインへのドラッグ
@@ -387,6 +394,7 @@ impl NadeApp {
 			inspector_ui: nade_inspector_panel::InspectorUi::default(),
 			history: History::with_snapshot(project_for_history),
 			clipboard: Vec::new(),
+			inline_text_edit: None,
 			pointer_down: false,
 			asset_drag: None,
 			export: None,
@@ -547,20 +555,36 @@ impl NadeApp {
 	/// レンダリング要求をワーカーへ送る。キューが満杯なら `false` を返し、
 	/// 現在のフレームが描き終わった時点で描き直す。
 	fn spawn_render(&mut self, time: f32, _width: u32, _height: u32) -> bool {
-		let Some(comp) = self.active_composition.and_then(|id| self.project.composition(&id)) else {
+		// IME の変換中の文字は、確定前の文書を書き換えずに一時的に差し込んで描く
+		let composing = self.inline_preview_document();
+		let swapped = composing.and_then(|(_, preview)| {
+			let document = self.inline_text_document_mut()?;
+			Some(std::mem::replace(document, preview))
+		});
+		let scene = self
+			.active_composition
+			.and_then(|id| self.project.composition(&id))
+			.map(|comp| {
+				let model = &self.timeline.model;
+				Scene::from_composition(
+					comp,
+					time,
+					self.viewer.settings.resolution.factor(),
+					|track| {
+						// タイムライン未作成のトラックは描画する
+						track >= model.tracks.len() || model.is_track_rendered(track)
+					},
+					&self.project,
+				)
+			});
+		if let Some(original) = swapped
+			&& let Some(document) = self.inline_text_document_mut()
+		{
+			*document = original;
+		}
+		let Some(scene) = scene else {
 			return true;
 		};
-		let model = &self.timeline.model;
-		let scene = Scene::from_composition(
-			comp,
-			time,
-			self.viewer.settings.resolution.factor(),
-			|track| {
-				// タイムライン未作成のトラックは描画する
-				track >= model.tracks.len() || model.is_track_rendered(track)
-			},
-			&self.project,
-		);
 
 		let submitted = self.render_worker.try_submit(RenderJob { scene });
 		self.render_dirty = !submitted;
@@ -603,6 +627,8 @@ impl NadeApp {
 		#[cfg(target_os = "macos")]
 		let sync_menu = !matches!(message, Message::Tick | Message::RenderCompleted(_));
 		let task = self.update_inner(message);
+		// 編集中のレイヤーが消えた・選択が外れたらインライン編集を終える
+		self.sync_inline_text_edit();
 		// 名前の編集中に別パネルへ移ったら、Finder と同じく入力中の名前で確定する
 		let task = if self.asset_browser.rename.is_some()
 			&& !matches!(self.panel_system.focused_content(), Some(PanelContent::Assets))
@@ -658,6 +684,12 @@ impl NadeApp {
 					Task::none()
 				} else if self.asset_drag.is_some_and(|drag| drag.active) {
 					self.cancel_asset_drag();
+					Task::none()
+				} else if let Some(edit) = &self.inline_text_edit {
+					// 変換中の Esc は IME が取り消しに使う
+					if edit.preedit.is_empty() {
+						self.end_inline_text_edit();
+					}
 					Task::none()
 				} else if self.asset_browser.rename.is_some() {
 					// 編集欄は Esc で自分のフォーカスを外して処理済みにするため、未処理かどうかは問わない
@@ -845,6 +877,24 @@ impl NadeApp {
 			}
 
 			Message::Menu(message) => self.apply_menu_message(message),
+
+			Message::KeyPressed(input) => self.handle_key_press(input),
+
+			Message::InputMethod(event) => {
+				self.handle_input_method(&event);
+				Task::none()
+			}
+
+			Message::InlineTextPaste(text) => {
+				if let Some(text) = text
+					&& self
+						.with_inline_text(|edit, document| edit.insert(document, &text))
+						.unwrap_or(false)
+				{
+					self.request_preview_refresh();
+				}
+				Task::none()
+			}
 
 			Message::FileDropped(path) => {
 				self.asset_browser.drop_hover = false;
@@ -1394,7 +1444,11 @@ impl NadeApp {
 			MenuMessage::Native(id) => {
 				self.menu = None;
 				if let Some(action) = shell::native_menu::action(&id, |kind| self.menu_entries(kind)) {
-					return self.update_inner(action);
+					// ⌘D などのキー割り当てはメニュー経由で届くため、インライン編集中はここでも守る
+					return match self.inline_menu_action(action) {
+						Some(action) => self.update_inner(action),
+						None => Task::none(),
+					};
 				}
 			}
 		}
@@ -2441,6 +2495,7 @@ impl NadeApp {
 				self.add_text_layer_at(Some(position));
 				self.tool = Tool::Select;
 				self.tool_pill.go_mut(Tool::Select.index() as f32, self.now);
+				self.edit_new_text_layer();
 			}
 			Some(ViewerRequest::CreateAreaText {
 				position,
@@ -2450,6 +2505,17 @@ impl NadeApp {
 				self.add_text_layer(Some(position), Some([width, height]));
 				self.tool = Tool::Select;
 				self.tool_pill.go_mut(Tool::Select.index() as f32, self.now);
+				self.edit_new_text_layer();
+			}
+			Some(ViewerRequest::BeginTextEdit { id, local_pos }) => self.begin_inline_text_edit(id, Some(local_pos)),
+			Some(ViewerRequest::EndTextEdit) => self.end_inline_text_edit(),
+			Some(ViewerRequest::TextPointerDown {
+				local_pos,
+				extend_selection,
+			}) => self.place_inline_caret(local_pos, extend_selection),
+			Some(ViewerRequest::TextPointerDrag { local_pos }) => self.place_inline_caret(local_pos, true),
+			Some(ViewerRequest::ResizeTextArea { width, height, offset }) => {
+				self.resize_inline_text_area(width, height, offset);
 			}
 			None => {}
 		}
@@ -2568,6 +2634,8 @@ impl NadeApp {
 		let Some(comp) = self.active_composition.and_then(|id| self.project.composition(&id)) else {
 			return Vec::new();
 		};
+		// 変換中の文字はボックスにも含める
+		let composing = self.inline_preview_document();
 
 		comp.objects_in_draw_order()
 			.filter(|instance| time >= instance.start_time() && time < instance.end_time())
@@ -2580,8 +2648,13 @@ impl NadeApp {
 					.content()
 					.as_text_document()
 					.is_some_and(|document| matches!(document.paragraph.box_mode, BoxMode::Area { .. }));
+				let is_text = instance.content().as_text_document().is_some();
 				let (size, bounds_offset) = match instance.content() {
 					InstanceContent::Text(document) => {
+						let document = match &composing {
+							Some((id, preview)) if *id == instance.id() => preview,
+							_ => document,
+						};
 						let bounds = nade_renderer::measure_text_document(&document.evaluate(time));
 						if bounds.is_empty() {
 							centered([0.0, 0.0])
@@ -2606,6 +2679,7 @@ impl NadeApp {
 					bounds_offset,
 					anchor: [transform.anchor[0], transform.anchor[1]],
 					scale: [transform.scale[0], transform.scale[1]],
+					is_text,
 					is_area_text,
 				}
 			})
@@ -2633,6 +2707,7 @@ impl NadeApp {
 			settings: self.viewer.settings,
 			viewport_size: self.viewer.size,
 			loop_playback: self.loop_playback,
+			text_edit: self.inline_text_overlay(),
 		}
 	}
 
@@ -2706,6 +2781,7 @@ impl NadeApp {
 				.project
 				.composition(&composition)
 				.map_or([1920.0, 1080.0], |comp| [comp.width() as f32, comp.height() as f32]),
+			text_selection: self.inline_text_selection(instance),
 		};
 		let Some(obj) = self
 			.project
@@ -2743,6 +2819,247 @@ impl NadeApp {
 			Some(time) => self.seek_to(time),
 			None => self.request_preview_refresh(),
 		}
+	}
+
+	// -------------------------------------------------------------------------
+	// インライン テキスト編集
+	// -------------------------------------------------------------------------
+
+	/// Runs `f` on the inline edit and the document it edits.
+	fn with_inline_text<R>(
+		&mut self,
+		f: impl FnOnce(&mut InlineTextEdit, &mut nade_typography::TextDocument) -> R,
+	) -> Option<R> {
+		let edit = self.inline_text_edit.as_mut()?;
+		let document = self
+			.project
+			.composition_mut(&edit.composition)?
+			.get_mut(edit.instance)?
+			.content_mut()
+			.text_document_mut()?;
+		Some(f(edit, document))
+	}
+
+	fn inline_text_document_mut(&mut self) -> Option<&mut nade_typography::TextDocument> {
+		let edit = self.inline_text_edit.as_ref()?;
+		self.project
+			.composition_mut(&edit.composition)?
+			.get_mut(edit.instance)?
+			.content_mut()
+			.text_document_mut()
+	}
+
+	fn inline_text_document(&self) -> Option<&nade_typography::TextDocument> {
+		let edit = self.inline_text_edit.as_ref()?;
+		self.project
+			.composition(&edit.composition)?
+			.get(edit.instance)?
+			.content()
+			.as_text_document()
+	}
+
+	/// The edited document with the IME composition inserted, while composing.
+	fn inline_preview_document(&self) -> Option<(InstanceId, nade_typography::TextDocument)> {
+		let edit = self.inline_text_edit.as_ref()?;
+		let preview = edit.preview_document(self.inline_text_document()?)?;
+		Some((edit.instance, preview))
+	}
+
+	/// Caret, selection and composition geometry for the viewer.
+	fn inline_text_overlay(&self) -> Option<nade_viewer_panel::InlineTextOverlay> {
+		let edit = self.inline_text_edit.as_ref()?;
+		let document = self.inline_text_document()?;
+		let is_area = matches!(document.paragraph.box_mode, BoxMode::Area { .. });
+		Some(edit.overlay(document, self.current_model.preview.time, is_area))
+	}
+
+	/// Selected text of `instance` while it is edited inline (for the inspector).
+	fn inline_text_selection(&self, instance: InstanceId) -> Option<std::ops::Range<usize>> {
+		self.inline_text_edit
+			.as_ref()
+			.filter(|edit| edit.instance == instance && edit.has_selection())
+			.map(InlineTextEdit::selection)
+	}
+
+	/// Starts editing text layer `instance` of the open composition, with the caret at
+	/// `local_pos` (layer space) or at the end of the text.
+	fn begin_inline_text_edit(&mut self, instance: InstanceId, local_pos: Option<[f32; 2]>) {
+		let Some(composition) = self.active_composition else {
+			return;
+		};
+		let time = self.current_model.preview.time;
+		let Some(document) = self
+			.project
+			.composition(&composition)
+			.and_then(|comp| comp.get(instance))
+			.and_then(|layer| layer.content().as_text_document())
+		else {
+			return;
+		};
+		if !document.source_text.keys.is_empty() {
+			self.show_toast(Icon::ToolText, "Source Text is keyframed — edit it in Properties");
+			return;
+		}
+		let cursor = local_pos.map_or(document.text.len(), |local| {
+			layout_document(document, time).hit_test(local)
+		});
+		let target = ObjectId::Instance { composition, instance };
+		if self.project_pane.selected_id != Some(target) {
+			self.select_object(target);
+		}
+		if self.current_model.preview.is_playing {
+			self.apply_transport(TransportMessage::TogglePlay);
+		}
+		self.inline_text_edit = Some(InlineTextEdit::new(composition, instance, cursor));
+	}
+
+	/// Edits the text layer just placed with the type tool, its placeholder text selected so
+	/// typing replaces it.
+	fn edit_new_text_layer(&mut self) {
+		let Some(ObjectId::Instance { instance, .. }) = self.project_pane.selected_id else {
+			return;
+		};
+		self.begin_inline_text_edit(instance, None);
+		if let Some(edit) = &mut self.inline_text_edit {
+			edit.anchor = 0;
+		}
+	}
+
+	fn end_inline_text_edit(&mut self) {
+		if let Some(edit) = self.inline_text_edit.take()
+			&& !edit.preedit.is_empty()
+		{
+			// 変換中の文字はプレビューから消す
+			self.request_preview_refresh();
+		}
+	}
+
+	/// Press / drag on the edited text: caret to the hit position (`extend`: keep the anchor).
+	fn place_inline_caret(&mut self, local_pos: [f32; 2], extend: bool) {
+		let time = self.current_model.preview.time;
+		self.with_inline_text(|edit, document| {
+			if edit.preedit.is_empty() {
+				let offset = layout_document(document, time).hit_test(local_pos);
+				edit.place_caret(offset, extend);
+			}
+		});
+	}
+
+	/// Area box handle drag while editing: new box size, layer moved by `offset` (parent
+	/// space) so the opposite edge stays.
+	fn resize_inline_text_area(&mut self, width: f32, height: f32, offset: [f32; 2]) {
+		let resized = self
+			.with_inline_text(|_, document| {
+				let BoxMode::Area { overflow, .. } = document.paragraph.box_mode else {
+					return false;
+				};
+				document.paragraph.box_mode = BoxMode::Area {
+					width: width.max(1.0),
+					height: height.max(1.0),
+					overflow,
+				};
+				true
+			})
+			.unwrap_or(false);
+		if !resized {
+			return;
+		}
+		if offset != [0.0, 0.0] {
+			self.edit_selected_property(TransformProperty::PositionX, |value| value + offset[0]);
+			self.edit_selected_property(TransformProperty::PositionY, |value| value + offset[1]);
+		}
+		self.request_preview_refresh();
+	}
+
+	/// Ends inline editing once its layer is gone (deleted, undone), no longer selected, its
+	/// composition closed or a non-text tool picked; otherwise keeps the caret on the text.
+	fn sync_inline_text_edit(&mut self) {
+		let Some(edit) = &self.inline_text_edit else {
+			return;
+		};
+		let selected = self.project_pane.selected_id
+			== Some(ObjectId::Instance {
+				composition: edit.composition,
+				instance: edit.instance,
+			});
+		let valid = selected
+			&& self.active_composition == Some(edit.composition)
+			&& matches!(self.tool, Tool::Select | Tool::Text);
+		let text = valid
+			.then(|| self.inline_text_document())
+			.flatten()
+			.map(|document| document.text.clone());
+		match (text, &mut self.inline_text_edit) {
+			(Some(text), Some(edit)) => edit.clamp_to(&text),
+			_ => self.end_inline_text_edit(),
+		}
+	}
+
+	/// A key press nothing else handled: inline text input while editing, else a shortcut.
+	fn handle_key_press(&mut self, input: KeyInput) -> Task<Message> {
+		let time = self.current_model.preview.time;
+		let outcome = self.with_inline_text(|edit, document| {
+			edit.handle_key(document, |document| layout_document(document, time), &input)
+		});
+		match outcome {
+			None | Some(KeyOutcome::Shortcut) => match shortcut(&input.key, input.modifiers) {
+				Some(message) => self.update_inner(message),
+				None => Task::none(),
+			},
+			Some(KeyOutcome::Handled { changed }) => {
+				if changed {
+					self.request_preview_refresh();
+				}
+				Task::none()
+			}
+			Some(KeyOutcome::Copy { text, cut }) => {
+				if cut {
+					self.request_preview_refresh();
+				}
+				iced::clipboard::write(text)
+			}
+			Some(KeyOutcome::Paste) => iced::clipboard::read().map(Message::InlineTextPaste),
+		}
+	}
+
+	/// IME composition / commit for the edited text.
+	fn handle_input_method(&mut self, event: &iced::advanced::input_method::Event) {
+		let refresh = self.with_inline_text(|edit, document| {
+			let composing = edit.preedit.clone();
+			let changed = edit.handle_input_method(document, event);
+			changed || edit.preedit != composing
+		});
+		if refresh == Some(true) {
+			self.request_preview_refresh();
+		}
+	}
+
+	/// A native menu action while editing inline: Cut / Copy / Paste act on the text, layer
+	/// operations (whose ⌘ key equivalents the menu catches before the window sees them) are
+	/// dropped, the rest (undo, save, …) pass.
+	fn inline_menu_action(&self, action: Message) -> Option<Message> {
+		if self.inline_text_edit.is_none() {
+			return Some(action);
+		}
+		let key = match action {
+			Message::Edit(EditCommand::Cut) => "x",
+			Message::Edit(EditCommand::Copy) => "c",
+			Message::Edit(EditCommand::Paste) => "v",
+			Message::Edit(
+				EditCommand::Duplicate
+				| EditCommand::Split
+				| EditCommand::Delete
+				| EditCommand::Precompose
+				| EditCommand::EasyEase,
+			)
+			| Message::Shell(ShellMessage::NewSolid | ShellMessage::NewTextLayer) => return None,
+			action => return Some(action),
+		};
+		Some(Message::KeyPressed(KeyInput {
+			key: keyboard::Key::Character(key.into()),
+			modifiers: keyboard::Modifiers::COMMAND,
+			text: None,
+		}))
 	}
 
 	/// Parent picker: re-parent the selected layer keeping it in place.
@@ -2868,6 +3185,7 @@ impl NadeApp {
 					fps: self.composition_fps(),
 					parents,
 					nested,
+					text_selection: self.inline_text_selection(instance),
 				})
 			}
 			// 選択が無くても、開いているコンポの設定を出す
@@ -3394,8 +3712,50 @@ fn unique_numbered_name(base: &str, existing: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{EditCommand, Message, TransportMessage, shortcut};
+	use super::{EditCommand, Message, TransportMessage, on_window_event, shortcut};
 	use iced::keyboard::{Key, Modifiers};
+
+	fn key_event(key: &str, modifiers: Modifiers) -> iced::Event {
+		iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+			key: Key::Character(key.into()),
+			modified_key: Key::Character(key.into()),
+			physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+			location: iced::keyboard::Location::Standard,
+			modifiers,
+			text: Some(key.into()),
+			repeat: false,
+		})
+	}
+
+	/// Uncaptured keys reach `update` as raw input (it decides between inline text editing and
+	/// shortcuts); keys a widget captured never do. IME events always come through.
+	#[test]
+	fn key_presses_are_routed_through_update() {
+		let window = iced::window::Id::unique();
+		match on_window_event(key_event("v", Modifiers::empty()), iced::event::Status::Ignored, window) {
+			Some(Message::KeyPressed(input)) => {
+				assert_eq!(input.key, Key::Character("v".into()));
+				assert_eq!(input.text.as_deref(), Some("v"));
+			}
+			other => panic!("expected KeyPressed, got {other:?}"),
+		}
+		assert!(
+			on_window_event(
+				key_event("v", Modifiers::empty()),
+				iced::event::Status::Captured,
+				window
+			)
+			.is_none()
+		);
+		assert!(matches!(
+			on_window_event(
+				iced::Event::InputMethod(iced::advanced::input_method::Event::Commit("あ".into())),
+				iced::event::Status::Ignored,
+				window
+			),
+			Some(Message::InputMethod(_))
+		));
+	}
 
 	fn press(key: &str, modifiers: Modifiers) -> Option<Message> {
 		shortcut(&Key::Character(key.into()), modifiers)

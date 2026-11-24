@@ -39,7 +39,7 @@ impl Program<PreviewMessage> for ViewerOverlay {
 				Some(canvas::Action::capture())
 			}
 			Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if inside => {
-				self.press_left(state, &viewport, local?)
+				self.press_left(state, &viewport, local?, iced::time::Instant::now())
 			}
 			// 右クリック: 下のレイヤーを選択（メニューはアプリ側で開く）
 			Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if inside => {
@@ -117,8 +117,13 @@ impl Program<PreviewMessage> for ViewerOverlay {
 			);
 		}
 
-		if let Some(layer) = self.selected_layer() {
-			self.draw_gizmo(&mut frame, &viewport, layer);
+		match self.edited_layer() {
+			Some((layer, _)) => self.draw_text_edit(&mut frame, &viewport, layer),
+			None => {
+				if let Some(layer) = self.selected_layer() {
+					self.draw_gizmo(&mut frame, &viewport, layer);
+				}
+			}
 		}
 
 		self.draw_text_drag(&mut frame, state, &viewport);
@@ -134,11 +139,28 @@ impl Program<PreviewMessage> for ViewerOverlay {
 			Some(Drag::Scale { handle, .. }) => return Self::handle_cursor(handle),
 			Some(Drag::Anchor { .. }) => return mouse::Interaction::Crosshair,
 			Some(Drag::CreateTextArea { .. }) => return mouse::Interaction::Crosshair,
+			Some(Drag::SelectText { .. }) => return mouse::Interaction::Text,
+			Some(Drag::ResizeArea { handle, .. }) => return Self::handle_cursor(handle),
 			None => {}
 		}
 		let Some(point) = cursor.position_in(bounds) else {
 			return mouse::Interaction::None;
 		};
+		// インライン編集中: ボックスのハンドルはリサイズ、本文の上は I ビーム
+		if matches!(self.tool, Tool::Select | Tool::Text)
+			&& let Some((layer, edit)) = self.edited_layer()
+		{
+			let viewport = self.viewport(bounds.size());
+			if edit.is_area_text
+				&& let Some(handle) = Self::hit_handle_on(&viewport, layer, point)
+			{
+				return Self::handle_cursor(handle);
+			}
+			let slop = crate::widgets::viewer_overlay::HIT_SLOP / viewport.display_scale().max(f32::EPSILON);
+			if layer.contains(viewport.screen_to_comp(point), slop) {
+				return mouse::Interaction::Text;
+			}
+		}
 		match self.tool {
 			Tool::Hand => mouse::Interaction::Grab,
 			Tool::Zoom if state.modifiers.alt() => mouse::Interaction::ZoomOut,
