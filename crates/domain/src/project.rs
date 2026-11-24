@@ -372,7 +372,10 @@ impl Project {
 ///
 /// 2: media asset names no longer include the file extension.
 /// 3: text layers store a full `TextDocument` (the flat format 2 text still loads).
-const PROJECT_FORMAT: u32 = 3;
+/// 4: text styles and spans may carry effect stacks (`effects`, `effect_scope`); older files
+///    read with empty stacks, and older versions refuse these files instead of silently
+///    dropping the text effects.
+const PROJECT_FORMAT: u32 = 4;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
@@ -594,6 +597,59 @@ mod tests {
 		let content = opened.composition(&comp).unwrap().get(layer).unwrap().content();
 		assert_eq!(content.as_text_document(), Some(&document));
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Text effects survive a save, and format 3 files (written before them) open without any.
+	#[test]
+	fn text_effects_round_trip_and_format_3_opens_without_them() {
+		let dir = std::env::temp_dir().join(format!("nade-text-effects-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("Effects.nade");
+
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let node = project.create_node();
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_named(node, "Title");
+		let mut document = nade_typography::TextDocument::new("Glow");
+		document.default_style.effects.add(crate::EffectKind::Glow);
+		document.default_style.effect_scope = nade_typography::TextEffectScope::Glyph;
+		layer.set_content(crate::InstanceContent::from_text_document(document.clone()));
+		let layer = layer.id();
+		project.save_as(&path).unwrap();
+		let opened = Project::open(&path).unwrap();
+		let content = opened.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(content.as_text_document(), Some(&document));
+
+		// A format 3 file has no effect fields at all.
+		let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+		assert_eq!(file["format"], PROJECT_FORMAT);
+		file["format"] = 3.into();
+		strip_effects(&mut file);
+		std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+		let opened = Project::open(&path).unwrap();
+		let content = opened.composition(&comp).unwrap().get(layer).unwrap().content();
+		let style = &content.as_text_document().expect("text layer").default_style;
+		assert!(style.effects.is_empty());
+		assert_eq!(style.effect_scope, nade_typography::TextEffectScope::Span);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Drops every text style's `effects` / `effect_scope`, as format 3 never wrote them.
+	fn strip_effects(value: &mut serde_json::Value) {
+		match value {
+			serde_json::Value::Object(map) => {
+				if map.contains_key("font_size") {
+					map.remove("effects");
+					map.remove("effect_scope");
+				}
+				map.values_mut().for_each(strip_effects);
+			}
+			serde_json::Value::Array(items) => items.iter_mut().for_each(strip_effects),
+			_ => {}
+		}
 	}
 
 	/// Format 2 stored text layers as a flat `{ text, font_path, font_size, spacing, fill_color }`.
