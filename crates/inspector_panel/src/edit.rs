@@ -14,10 +14,10 @@ use nade_constants::icons::Icon;
 use nade_core::AnimationCurve;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
-	BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop,
-	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, StyleSpan, TextAnimator, TextDocument,
-	TextPropertyChannel, TextStroke, VariableAxisInfo, WHITE, builtin_preset, flatten_spans, normalize_spans,
-	sample_stops, style_at,
+	AnimatorChannel, BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag,
+	GradientScope, GradientStop, LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, StyleSpan,
+	TextAnimator, TextDocument, TextPropertyChannel, TextStroke, VariableAxisInfo, WHITE, builtin_preset,
+	flatten_spans, normalize_spans, sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -356,7 +356,9 @@ fn edit_text(
 			// (AE と同じ: キーが無ければ今の時刻に打つ)。最初のキーより前に見える
 			// ベースのテキストには触れない。
 			if document.source_text.is_empty() {
-				document.text = text;
+				// 変わった範囲だけ置き換え、前後のスタイル・カーニングを保つ
+				let (range, replacement) = common_edit_range(&document.text, &text);
+				document.replace_range(range, replacement);
 			} else {
 				let (shown, spans) = document.source_text.evaluate_at(time, &document.text, &document.spans);
 				let spans = respan_edited_text(shown, spans, &text);
@@ -506,10 +508,11 @@ fn edit_text(
 		TextEdit::SetStrokeWidth { id, width } => {
 			if width.is_finite() {
 				let channel = TextPropertyChannel::StrokeWidth(id);
+				let width = width.max(0.0);
 				if document.animation.is_animated(channel) {
 					document.set_property_at(channel, time, width);
 				} else if let Some(stroke) = document.appearance.stroke_mut(id) {
-					stroke.width = width.max(0.0);
+					stroke.width = width;
 				}
 			}
 		}
@@ -715,10 +718,10 @@ fn seed_unset_axis(document: &mut TextDocument, tag: FontTag, axes: &[VariableAx
 	document.set_property_base(channel, value);
 }
 
-/// Spans of a source text key whose text changed from `old` to `new`: the edit is located by
-/// the common prefix / suffix (on char boundaries) and applied like typing, so styled
-/// characters around it keep their spans.
-fn respan_edited_text(old: &str, spans: &[StyleSpan], new: &str) -> Vec<StyleSpan> {
+/// The edit that turns `old` into `new`: the byte range of `old` it replaces and its
+/// replacement in `new`, found from the common prefix / suffix on char boundaries (the suffix
+/// never overlaps the prefix).
+fn common_edit_range<'a>(old: &str, new: &'a str) -> (Range<usize>, &'a str) {
 	let prefix = old
 		.char_indices()
 		.zip(new.chars())
@@ -738,10 +741,17 @@ fn respan_edited_text(old: &str, spans: &[StyleSpan], new: &str) -> Vec<StyleSpa
 		.take_while(|total| *total <= max_suffix)
 		.last()
 		.unwrap_or(0);
+	(prefix..old.len() - suffix, &new[prefix..new.len() - suffix])
+}
 
+/// Spans of a source text key whose text changed from `old` to `new`: the edit
+/// ([`common_edit_range`]) is applied like typing, so styled characters around it keep their
+/// spans.
+fn respan_edited_text(old: &str, spans: &[StyleSpan], new: &str) -> Vec<StyleSpan> {
+	let (range, replacement) = common_edit_range(old, new);
 	let mut scratch = TextDocument::new(old);
 	scratch.spans = normalize_spans(old, spans);
-	scratch.replace_range(prefix..old.len() - suffix, &new[prefix..new.len() - suffix]);
+	scratch.replace_range(range, replacement);
 	debug_assert_eq!(scratch.text, new);
 	normalize_spans(new, &scratch.spans)
 }
@@ -851,7 +861,9 @@ fn edit_animator(
 			(None, None)
 		}
 		TextAnimatorEdit::SetChannel { channel, value } => {
-			animator.set_value_at(channel, time, value);
+			if value.is_finite() {
+				animator.set_value_at(channel, time, clamp_animator_value(channel, value));
+			}
 			(None, None)
 		}
 		TextAnimatorEdit::ToggleChannelGroupKey(group) => {
@@ -930,22 +942,37 @@ fn toggle_optional_property(animator: &mut TextAnimator, prop: AnimatorOptionalP
 	}
 }
 
-/// Writes the RGB of an optional animator color, keeping its alpha (enabling it if needed).
+/// An animator channel value in its valid range: colors and opacity `0..=1`, stroke width
+/// non-negative.
+fn clamp_animator_value(channel: AnimatorChannel, value: f32) -> f32 {
+	match channel {
+		AnimatorChannel::FillColor(_) | AnimatorChannel::StrokeColor(_) | AnimatorChannel::Opacity => {
+			value.clamp(0.0, 1.0)
+		}
+		AnimatorChannel::StrokeWidth => value.max(0.0),
+		_ => value,
+	}
+}
+
+/// Writes the RGB (clamped to `0..=1`) of an optional animator color. Its alpha, static or
+/// animated, is never written: a disabled color is enabled first with the default alpha.
 fn set_animator_color(animator: &mut TextAnimator, target: AnimatorColorTarget, rgb: [f32; 3], time: f32) {
-	let (base, channels) = match target {
+	let (color, default, channels) = match target {
 		AnimatorColorTarget::Fill => (
-			animator.properties.fill_color.unwrap_or(WHITE),
+			&mut animator.properties.fill_color,
+			WHITE,
 			AnimatorKeyGroup::FillColor.channels(),
 		),
 		AnimatorColorTarget::Stroke => (
-			animator.properties.stroke_color.unwrap_or(BLACK),
+			&mut animator.properties.stroke_color,
+			BLACK,
 			AnimatorKeyGroup::StrokeColor.channels(),
 		),
 	};
-	for (component, channel) in channels.iter().enumerate() {
-		let value = if component < 3 { rgb[component] } else { base[3] };
+	color.get_or_insert(default);
+	for (channel, value) in channels[..3].iter().zip(rgb) {
 		if value.is_finite() {
-			animator.set_value_at(*channel, time, value);
+			animator.set_value_at(*channel, time, value.clamp(0.0, 1.0));
 		}
 	}
 }
@@ -2965,6 +2992,208 @@ mod tests {
 			},
 		);
 		assert_eq!(animator(&obj, id).properties.stroke_color, Some([1.0, 1.0, 0.0, 1.0]));
+	}
+
+	/// Recoloring an animator color writes RGB only: animated and static alpha are kept, no
+	/// alpha key is added, and RGB is clamped to `0..=1`.
+	#[test]
+	fn animator_color_edits_keep_animated_alpha() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+		let alpha = AnimatorChannel::FillColor(3);
+
+		// A disabled color starts from the default alpha, clamped RGB, no keys.
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Stroke,
+				rgb: [-1.0, 2.0, 0.5],
+			},
+		);
+		assert_eq!(animator(&obj, id).properties.stroke_color, Some([0.0, 1.0, 0.5, 1.0]));
+		assert!(
+			animator(&obj, id)
+				.properties
+				.stroke_color_curves
+				.iter()
+				.all(|curve| curve.is_empty())
+		);
+
+		// Static alpha.
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: alpha,
+				value: 0.5,
+			},
+		);
+		animator_edit(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetColorRgb {
+				target: AnimatorColorTarget::Fill,
+				rgb: [0.2, 0.4, 0.6],
+			},
+		);
+		assert_eq!(animator(&obj, id).properties.fill_color, Some([0.2, 0.4, 0.6, 0.5]));
+
+		// Animated alpha: 0.5 at 1 s, 0.25 at 2 s.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::FillColor),
+			1.0,
+		);
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::SetChannel {
+				channel: alpha,
+				value: 0.25,
+			},
+			2.0,
+		);
+		for time in [1.5, 2.0, 3.0] {
+			animator_edit_at(
+				&mut obj,
+				id,
+				TextAnimatorEdit::SetColorRgb {
+					target: AnimatorColorTarget::Fill,
+					rgb: [1.0, 0.0, 0.0],
+				},
+				time,
+			);
+		}
+		let current = animator(&obj, id);
+		assert!(current.has_key_at(AnimatorChannel::FillColor(0), 3.0));
+		assert!(!current.has_key_at(alpha, 1.5), "no alpha key from a recolor");
+		assert!(!current.has_key_at(alpha, 3.0));
+		assert_eq!(current.value_at(alpha, 1.0), Some(0.5));
+		assert_eq!(current.value_at(alpha, 2.0), Some(0.25));
+		assert_eq!(current.value_at(alpha, 3.0), Some(0.25));
+	}
+
+	/// Animator channel edits keep colors and opacity in `0..=1` and stroke widths
+	/// non-negative, static or keyed; non-finite values are ignored.
+	#[test]
+	fn animator_channel_edits_are_clamped() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddAnimator, 1.0);
+		let id = document(&obj).animators[0].id;
+		let set = |obj: &mut Instance, channel, value, time| {
+			animator_edit_at(obj, id, TextAnimatorEdit::SetChannel { channel, value }, time);
+		};
+
+		set(&mut obj, AnimatorChannel::FillColor(0), 3.0, 1.0);
+		set(&mut obj, AnimatorChannel::FillColor(1), -1.0, 1.0);
+		set(&mut obj, AnimatorChannel::StrokeColor(3), 1.5, 1.0);
+		set(&mut obj, AnimatorChannel::Opacity, 2.0, 1.0);
+		set(&mut obj, AnimatorChannel::StrokeWidth, -4.0, 1.0);
+		set(&mut obj, AnimatorChannel::PositionX, -40.0, 1.0);
+		let properties = &animator(&obj, id).properties;
+		assert_eq!(
+			properties.fill_color.map(|color| [color[0], color[1]]),
+			Some([1.0, 0.0])
+		);
+		assert_eq!(properties.stroke_color.map(|color| color[3]), Some(1.0));
+		assert_eq!(properties.opacity, Some(1.0));
+		assert_eq!(properties.stroke_width, Some(0.0));
+		assert_eq!(properties.position[0], -40.0, "unbounded channels pass through");
+
+		// Keyed channels get clamped keys.
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::FillColor),
+			1.0,
+		);
+		animator_edit_at(
+			&mut obj,
+			id,
+			TextAnimatorEdit::ToggleChannelGroupKey(AnimatorKeyGroup::StrokeWidth),
+			1.0,
+		);
+		set(&mut obj, AnimatorChannel::FillColor(2), 7.0, 2.0);
+		set(&mut obj, AnimatorChannel::StrokeWidth, -3.0, 2.0);
+		let current = animator(&obj, id);
+		let key = |channel| {
+			current
+				.curve(channel)
+				.and_then(|curve| curve.key_at(2.0))
+				.map(|key| key.value)
+		};
+		assert_eq!(key(AnimatorChannel::FillColor(2)), Some(1.0));
+		assert_eq!(key(AnimatorChannel::StrokeWidth), Some(0.0));
+
+		set(&mut obj, AnimatorChannel::PositionY, f32::NAN, 1.0);
+		assert_eq!(animator(&obj, id).properties.position[1], 0.0);
+	}
+
+	/// A negative width never reaches a keyed stroke width either.
+	#[test]
+	fn animated_stroke_widths_are_clamped() {
+		let mut obj = text_layer();
+		text_edit_at(&mut obj, TextEdit::AddStroke, 1.0);
+		let id = document(&obj).appearance.strokes[0].id;
+		let width = TextPropertyChannel::StrokeWidth(id);
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::StrokeWidth(id)),
+			1.0,
+		);
+		text_edit_at(&mut obj, TextEdit::SetStrokeWidth { id, width: -5.0 }, 2.0);
+		let doc = document(&obj);
+		let key = doc.animation.curve(width).and_then(|curve| curve.key_at(2.0));
+		assert_eq!(key.map(|key| key.value), Some(0.0));
+		// Halfway to the clamped key stays non-negative without relying on evaluation clamps.
+		assert!(doc.animation.curve(width).unwrap().evaluate(4.0, 1.5) >= 0.0);
+	}
+
+	/// Content edits of a non-keyed layer replace only the changed range, so spans and manual
+	/// kerning stay on their characters (multi-byte text included).
+	#[test]
+	fn set_text_keeps_spans_and_kerning_on_their_characters() {
+		let mut obj = text_layer();
+		let doc = document_mut(&mut obj);
+		doc.text = "Hello 世界!".to_string();
+		doc.spans.push(nade_typography::StyleSpan::new(
+			6,
+			12,
+			nade_typography::CharacterStylePatch {
+				font_weight: Some(700),
+				..nade_typography::CharacterStylePatch::default()
+			},
+		));
+		// Pairs "lo" and "界!" (a kerning override sits on the pair's first character).
+		doc.kerning_overrides = vec![
+			nade_typography::KerningOverride::new(3, 30.0),
+			nade_typography::KerningOverride::new(9, -20.0),
+		];
+		let kerned = |doc: &TextDocument| -> Vec<(String, f32)> {
+			doc.kerning_overrides
+				.iter()
+				.map(|kern| (doc.text[kern.byte_offset..].chars().take(2).collect(), kern.value))
+				.collect()
+		};
+		let expected = vec![("lo".to_string(), 30.0), ("界!".to_string(), -20.0)];
+
+		// "e" → "é" (one byte longer) before both.
+		edit(&mut obj, TextEdit::SetText("Héllo 世界!".to_string()));
+		let doc = document(&obj);
+		assert_eq!(doc.text, "Héllo 世界!");
+		assert_eq!(doc.spans.len(), 1);
+		assert_eq!(&doc.text[doc.spans[0].start..doc.spans[0].end], "世界");
+		assert_eq!(kerned(doc), expected);
+
+		// Multi-byte text typed between the kerned pairs moves only what follows it.
+		edit(&mut obj, TextEdit::SetText("Héllo, ünd 世界!".to_string()));
+		let doc = document(&obj);
+		assert_eq!(&doc.text[doc.spans[0].start..doc.spans[0].end], "世界");
+		assert_eq!(kerned(doc), expected);
+		assert_eq!(doc.kerning_at(doc.text.find('!').unwrap()), -20.0);
 	}
 
 	/// Without a selection (or with a collapsed one) edits still change the default style.

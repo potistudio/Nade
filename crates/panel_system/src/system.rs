@@ -374,6 +374,31 @@ impl<C: AreaKind> PanelSystem<C> {
 		self.focused_area = Some(area_id);
 	}
 
+	/// Focuses the area showing `content`, preferring one where it is the active tab; an area
+	/// that only holds it in a background tab activates that tab first. Returns `false` (focus
+	/// unchanged) when no area holds `content`.
+	pub fn focus_content(&mut self, content: C) -> bool {
+		let area_id = Self::find_area_id(&self.root, &|area| *area.content() == content)
+			.or_else(|| Self::find_area_id(&self.root, &|area| area.tabs().contains(&content)));
+		let Some(area_id) = area_id else {
+			return false;
+		};
+		self.set_area_content(area_id, content);
+		self.focus_area(area_id);
+		true
+	}
+
+	/// Id of the first area (depth first) matching `matches`.
+	fn find_area_id(node: &DockNode<C>, matches: &dyn Fn(&Area<C>) -> bool) -> Option<usize> {
+		match node {
+			DockNode::Leaf(area) if matches(area) => Some(area.id),
+			DockNode::Split { first, second, .. } => {
+				Self::find_area_id(first, matches).or_else(|| Self::find_area_id(second, matches))
+			}
+			_ => None,
+		}
+	}
+
 	/// Toggles the menu for `area_id` in `mode`; another open menu is replaced.
 	fn toggle_editor_menu(&mut self, area_id: usize, mode: EditorMenuMode) {
 		if let Some(menu) = self

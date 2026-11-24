@@ -9,7 +9,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::text::{self as advanced_text};
 use iced::advanced::widget::{self, Widget};
-use iced::advanced::{Clipboard, Shell, mouse};
+use iced::advanced::{Clipboard, Shell, input_method, mouse};
 use iced::event::Event;
 use iced::keyboard::{self, key::Named};
 use iced::mouse::Cursor;
@@ -353,22 +353,21 @@ where
 						}
 						_ => {
 							if let Some(text) = text {
-								let accepted: String = text
-									.chars()
-									.filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
-									.collect();
-								if !accepted.is_empty() {
-									if *replace {
-										draft.clear();
-									}
-									draft.push_str(&accepted);
-									*replace = false;
-								}
+								type_numeric(draft, replace, text);
 							}
 						}
 					}
 					shell.capture_event();
 					shell.request_redraw();
+				}
+				// 入力中の IME イベントはここで止め、キャンバスのテキストへ漏らさない
+				Event::InputMethod(ime) => {
+					if let input_method::Event::Commit(text) = ime
+						&& type_numeric(draft, replace, text)
+					{
+						shell.request_redraw();
+					}
+					shell.capture_event();
 				}
 				Event::Keyboard(keyboard::Event::KeyReleased { .. }) => shell.capture_event(),
 				Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
@@ -456,6 +455,34 @@ where
 	}
 }
 
+/// Appends the numeric characters of `text` to `draft` (replacing it while `replace` is set):
+/// ASCII digits, `.`, `-`, `+`, `e` / `E`, and their fullwidth forms typed through a CJK input
+/// method. Returns whether anything was typed.
+fn type_numeric(draft: &mut String, replace: &mut bool, text: &str) -> bool {
+	let accepted: String = text.chars().filter_map(numeric_char).collect();
+	if accepted.is_empty() {
+		return false;
+	}
+	if *replace {
+		draft.clear();
+	}
+	draft.push_str(&accepted);
+	*replace = false;
+	true
+}
+
+/// `c` as a character of a typed number, fullwidth forms folded to ASCII.
+fn numeric_char(c: char) -> Option<char> {
+	match c {
+		'0'..='9' | '.' | '-' | '+' | 'e' | 'E' => Some(c),
+		'０'..='９' => char::from_u32(u32::from(c) - u32::from('０') + u32::from('0')),
+		'．' => Some('.'),
+		'－' => Some('-'),
+		'＋' => Some('+'),
+		_ => None,
+	}
+}
+
 fn text_spec(
 	content: String,
 	bounds: Rectangle,
@@ -484,5 +511,120 @@ where
 {
 	fn from(widget: NumberField<'a, Message>) -> Self {
 		Element::new(widget)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[derive(Debug, Clone, PartialEq)]
+	enum Changed {
+		Value(f32),
+	}
+
+	fn editing_tree(draft: &str) -> widget::Tree {
+		widget::Tree {
+			tag: widget::tree::Tag::of::<State>(),
+			state: widget::tree::State::new(State {
+				mode: Mode::Editing {
+					draft: draft.to_string(),
+					replace: true,
+				},
+				modifiers: keyboard::Modifiers::default(),
+			}),
+			children: Vec::new(),
+		}
+	}
+
+	/// Feeds `event` to an editing field; returns whether it was captured and the messages.
+	fn feed(tree: &mut widget::Tree, event: Event) -> (bool, Vec<Changed>) {
+		let mut field = NumberField::new(1.0, Changed::Value);
+		let node = layout::Node::new(Size::new(80.0, INPUT_HEIGHT));
+		let mut messages = Vec::new();
+		let mut shell = Shell::new(&mut messages);
+		let viewport = Rectangle::new(Point::ORIGIN, Size::new(80.0, INPUT_HEIGHT));
+		Widget::<Changed, iced::Theme, ()>::update(
+			&mut field,
+			tree,
+			&event,
+			Layout::new(&node),
+			Cursor::Unavailable,
+			&(),
+			&mut iced::advanced::clipboard::Null,
+			&mut shell,
+			&viewport,
+		);
+		let captured = shell.is_event_captured();
+		(captured, messages)
+	}
+
+	fn draft(tree: &widget::Tree) -> (String, bool) {
+		match &tree.state.downcast_ref::<State>().mode {
+			Mode::Editing { draft, replace } => (draft.clone(), *replace),
+			mode => panic!("not editing: {mode:?}"),
+		}
+	}
+
+	#[test]
+	fn fullwidth_characters_fold_to_ascii() {
+		let typed: String = "１２．５ｅ－３＋x".chars().filter_map(numeric_char).collect();
+		assert_eq!(typed, "12.5-3+");
+		assert_eq!(numeric_char('ｅ'), None, "fullwidth letters are not numeric");
+	}
+
+	/// IME events never pass an editing field (they would reach the canvas text otherwise).
+	#[test]
+	fn editing_captures_every_input_method_event() {
+		let mut tree = editing_tree("1");
+		for event in [
+			input_method::Event::Opened,
+			input_method::Event::Preedit("１".to_string(), None),
+			input_method::Event::Closed,
+		] {
+			let (captured, messages) = feed(&mut tree, Event::InputMethod(event));
+			assert!(captured);
+			assert!(messages.is_empty());
+		}
+		assert_eq!(draft(&tree), ("1".to_string(), true), "a composition types nothing");
+
+		let (captured, _) = feed(
+			&mut tree,
+			Event::InputMethod(input_method::Event::Commit("１２．５".to_string())),
+		);
+		assert!(captured);
+		assert_eq!(draft(&tree), ("12.5".to_string(), false));
+
+		// Committed text without numbers is still swallowed.
+		let (captured, _) = feed(
+			&mut tree,
+			Event::InputMethod(input_method::Event::Commit("あ".to_string())),
+		);
+		assert!(captured);
+		assert_eq!(draft(&tree), ("12.5".to_string(), false));
+
+		let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+			key: keyboard::Key::Named(Named::Enter),
+			modified_key: keyboard::Key::Named(Named::Enter),
+			physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+			location: keyboard::Location::Standard,
+			modifiers: keyboard::Modifiers::default(),
+			text: None,
+			repeat: false,
+		});
+		let (_, messages) = feed(&mut tree, enter);
+		assert_eq!(messages, vec![Changed::Value(12.5)]);
+	}
+
+	/// An idle field leaves IME events to the rest of the window.
+	#[test]
+	fn idle_fields_ignore_input_method_events() {
+		let mut tree = editing_tree("");
+		tree.state.downcast_mut::<State>().mode = Mode::Idle;
+		let (captured, _) = feed(
+			&mut tree,
+			Event::InputMethod(input_method::Event::Commit("1".to_string())),
+		);
+		assert!(!captured);
 	}
 }

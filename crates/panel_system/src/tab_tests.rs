@@ -477,3 +477,30 @@ fn tab_geometry_shares_width_and_caps_it() {
 	assert_eq!(narrow.slot_at(-50.0), 0);
 	assert_eq!(narrow.slot_at(10_000.0), 4);
 }
+
+#[test]
+fn focus_content_prefers_the_area_showing_it() {
+	let mut system = system(tabs(0, vec![Kind::A, Kind::B], 0), tabs(1, vec![Kind::B], 0));
+	assert_eq!(system.focused_content(), None);
+	assert!(system.focus_content(Kind::B));
+	assert_eq!(system.focused_area, Some(1));
+	assert_eq!(system.focused_content(), Some(Kind::B));
+	assert_eq!(
+		area(&system, 0),
+		(vec![Kind::A, Kind::B], 0),
+		"the other area keeps its tab"
+	);
+}
+
+#[test]
+fn focus_content_activates_a_background_tab() {
+	let mut system = system(tabs(0, vec![Kind::A, Kind::B], 0), tabs(1, vec![Kind::A], 0));
+	assert!(system.focus_content(Kind::B));
+	assert_eq!(system.focused_area, Some(0));
+	assert_eq!(area(&system, 0), (vec![Kind::A, Kind::B], 1));
+	assert_eq!(system.focused_content(), Some(Kind::B));
+
+	// No area holds it: focus stays where it was.
+	assert!(!system.focus_content(Kind::C));
+	assert_eq!(system.focused_content(), Some(Kind::B));
+}

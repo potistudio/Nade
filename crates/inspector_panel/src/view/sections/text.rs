@@ -403,7 +403,22 @@ pub(crate) fn property_key_cluster<'a>(
 	})
 }
 
-/// A labelled row with `group`'s key cluster in front (or an empty gap while text is selected).
+/// Whether `group`'s key cluster is shown. Character groups (size, tracking, axes, fill) only
+/// key the layer's default style, so they hide it while text is selected (`keyframed` false:
+/// the row then shows the selection's static span style); layer-level groups (leading,
+/// strokes) never change with the selection and always show it.
+pub(crate) fn shows_key_cluster(group: TextPropertyKeyGroup, keyframed: bool) -> bool {
+	keyframed
+		|| matches!(
+			group,
+			TextPropertyKeyGroup::LineHeight
+				| TextPropertyKeyGroup::StrokeWidth(_)
+				| TextPropertyKeyGroup::StrokeColor(_)
+		)
+}
+
+/// A labelled row with `group`'s key cluster in front (or an empty gap while text is selected,
+/// see [`shows_key_cluster`]).
 fn property_row<'a>(
 	document: &TextDocument,
 	group: TextPropertyKeyGroup,
@@ -412,7 +427,7 @@ fn property_row<'a>(
 	label: impl iced::widget::text::IntoFragment<'a>,
 	content: Element<'a, InspectorMessage>,
 ) -> Element<'a, InspectorMessage> {
-	if keyframed {
+	if shows_key_cluster(group, keyframed) {
 		keyed(property_key_cluster(document, group, time), label, content)
 	} else {
 		labelled(label, content)
@@ -1264,6 +1279,40 @@ mod tests {
 		// Without a selection the layer default (and its keys) show.
 		let size = style_readout(&document, TextPropertyChannel::FontSize, span.font_size, 0.0, true);
 		assert_eq!(size, (document.default_style.font_size, KeyState::OnKey));
+	}
+
+	/// Layer-level rows (leading, strokes) keep their key cluster while text is selected;
+	/// character rows (size, tracking, axes, fill) show the selection's static style instead.
+	#[test]
+	fn layer_level_rows_keep_their_keys_during_span_selection() {
+		for group in [
+			TextPropertyKeyGroup::LineHeight,
+			TextPropertyKeyGroup::StrokeWidth(3),
+			TextPropertyKeyGroup::StrokeColor(3),
+		] {
+			assert!(shows_key_cluster(group, false), "{group:?}");
+			assert!(shows_key_cluster(group, true), "{group:?}");
+		}
+		for group in [
+			TextPropertyKeyGroup::FontSize,
+			TextPropertyKeyGroup::Tracking,
+			TextPropertyKeyGroup::FillColor,
+			TextPropertyKeyGroup::Variation(FontTag::WIDTH),
+		] {
+			assert!(!shows_key_cluster(group, false), "{group:?}");
+			assert!(shows_key_cluster(group, true), "{group:?}");
+		}
+	}
+
+	/// The solid fill's opacity field follows the fill color keys like the stroke alpha does.
+	#[test]
+	fn fill_alpha_key_state_follows_the_fill_color_keys() {
+		let mut document = TextDocument::new("Hello");
+		let group = TextPropertyKeyGroup::FillColor;
+		assert_eq!(group_key_state(&document, group, 1.0), KeyState::Static);
+		document.toggle_property_key(TextPropertyChannel::FILL_COLOR[3], 1.0);
+		assert_eq!(group_key_state(&document, group, 1.0), KeyState::OnKey);
+		assert_eq!(group_key_state(&document, group, 2.0), KeyState::Animated);
 	}
 
 	#[test]

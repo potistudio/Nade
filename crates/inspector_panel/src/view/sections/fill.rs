@@ -28,16 +28,18 @@ pub(crate) fn to_hex(color: [f32; 4]) -> String {
 
 /// Fill color rows of a solid layer.
 pub(crate) fn fill_rows<'a>(fill: [f32; 4], ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
-	color_rows("Fill", fill, ui, None)
+	color_rows("Fill", fill, ui, None, KeyState::Static)
 }
 
 /// Swatch, hex, opacity row and the color wells, labeled `label` and prefixed by the key
-/// cluster of `keys` when the color is keyframeable.
+/// cluster of `keys` when the color is keyframeable; the opacity field is tinted by
+/// `alpha_key_state`.
 pub(crate) fn color_rows<'a>(
 	label: &'a str,
 	fill: [f32; 4],
 	ui: &'a InspectorUi,
 	keys: Option<Element<'a, InspectorMessage>>,
+	alpha_key_state: KeyState,
 ) -> Vec<Element<'a, InspectorMessage>> {
 	let hex = ui.hex_draft.clone().unwrap_or_else(|| to_hex(fill));
 	let fill_row = row![
@@ -51,7 +53,10 @@ pub(crate) fn color_rows<'a>(
 			.padding([2, 6])
 			.width(Length::Fill)
 			.style(widgets::text_input),
-		alpha_field(fill[3], |value| InspectorMessage::SetFillChannel { index: 3, value }),
+		keyed_alpha_field(fill[3], alpha_key_state, |value| InspectorMessage::SetFillChannel {
+			index: 3,
+			value
+		}),
 	]
 	.spacing(SPACE_2)
 	.align_y(Alignment::Center);

@@ -71,7 +71,9 @@ impl History {
 	/// [`Self::checkpoint`] for a rapid, repeated edit (typing, kerning nudges, renaming): when
 	/// the previous step was the same `key` less than [`COALESCE_WINDOW`] before `now`, the change
 	/// joins that step instead of adding one. Any other step, an undo / redo, a pause or
-	/// [`Self::break_coalescing`] starts a fresh one. Returns `true` when a new step was recorded.
+	/// [`Self::break_coalescing`] starts a fresh one. A burst that returns to the state before it
+	/// (typing, then deleting it again) drops its step. Returns `true` when a new step was
+	/// recorded.
 	pub fn checkpoint_coalesced(&mut self, project: &Project, key: CoalesceKey, now: Instant) -> bool {
 		let snapshot = project.snapshot();
 		if snapshot == self.current {
@@ -83,8 +85,13 @@ impl History {
 		self.coalescing = Some((key, now));
 		if joins {
 			// 直前のステップに含める: 取り消し先（undo の先頭）はそのまま、現在の状態だけ進める
-			self.current = snapshot;
 			self.redo.clear();
+			if self.undo.last() == Some(&snapshot) {
+				// 打って消して元に戻った: 何もしない取り消しステップは残さない
+				self.undo.pop();
+				self.coalescing = None;
+			}
+			self.current = snapshot;
 			return false;
 		}
 		self.push_step(snapshot);
@@ -244,6 +251,41 @@ mod tests {
 		}
 		assert_eq!(steps, 6);
 		assert_eq!(project.composition(&comp).unwrap().duration(), original);
+	}
+
+	/// Typing and deleting back to the state before the burst leaves no empty undo step.
+	#[test]
+	fn a_burst_back_to_its_start_leaves_no_step() {
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		set_duration(&mut project, comp, 10.0);
+		let key = CoalesceKey {
+			composition: comp,
+			instance: InstanceId::new(0),
+			kind: CoalesceKind::Typing,
+		};
+		// One earlier, unrelated step stays.
+		let mut history = History::new(&project);
+		set_duration(&mut project, comp, 20.0);
+		assert!(history.checkpoint(&project));
+		let start = Instant::now();
+
+		for (index, duration) in [21.0, 22.0, 21.0, 20.0].into_iter().enumerate() {
+			set_duration(&mut project, comp, duration);
+			let now = start + Duration::from_millis(100 * index as u64);
+			assert_eq!(history.checkpoint_coalesced(&project, key, now), index == 0);
+		}
+		assert_eq!(history.undo.len(), 1, "the no-op burst left no step");
+		assert!(history.redo.is_empty());
+
+		// Typing again starts a fresh step, even inside the window.
+		set_duration(&mut project, comp, 23.0);
+		assert!(history.checkpoint_coalesced(&project, key, start + Duration::from_millis(450)));
+		assert!(history.undo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().duration(), 20.0);
+		assert!(history.undo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().duration(), 10.0);
+		assert!(!history.undo(&mut project));
 	}
 
 	#[test]

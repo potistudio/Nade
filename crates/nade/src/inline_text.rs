@@ -37,8 +37,8 @@ use iced::advanced::input_method;
 use iced::keyboard::{self, Modifiers, key::Named};
 use nade_core::{CompositionId, InstanceId};
 use nade_typography::{
-	CharacterStylePatch, CursorMove, FontCatalog, TextDocument, TextLayout, TextLayoutCache, flatten_spans,
-	snap_char_boundary, style_at,
+	Caret, CaretAffinity, CharacterStylePatch, CursorMove, FontCatalog, TextDocument, TextLayout, TextLayoutCache,
+	flatten_spans, snap_char_boundary, style_at,
 };
 use nade_viewer_panel::InlineTextOverlay;
 
@@ -56,6 +56,9 @@ pub struct InlineTextEdit {
 	pub instance: InstanceId,
 	/// Caret byte offset into the committed text.
 	pub cursor: usize,
+	/// Side of `cursor` the caret is drawn on where a direction boundary gives the offset two
+	/// positions (set by clicks and arrow keys, reset to downstream by edits).
+	pub affinity: CaretAffinity,
 	/// Other end of the selection (`== cursor` when collapsed).
 	pub anchor: usize,
 	/// IME composition shown at the caret, not yet part of the document.
@@ -111,12 +114,13 @@ pub fn layout_document(document: &TextDocument, time: f32) -> Arc<TextLayout> {
 }
 
 impl InlineTextEdit {
-	pub fn new(composition: CompositionId, instance: InstanceId, cursor: usize) -> Self {
+	pub fn new(composition: CompositionId, instance: InstanceId, caret: Caret) -> Self {
 		Self {
 			composition,
 			instance,
-			cursor,
-			anchor: cursor,
+			cursor: caret.offset,
+			affinity: caret.affinity,
+			anchor: caret.offset,
 			preedit: String::new(),
 			preedit_selection: None,
 			ime_suspended: false,
@@ -138,23 +142,37 @@ impl InlineTextEdit {
 		self.cursor != self.anchor
 	}
 
+	/// The caret: its offset and the side it is drawn on.
+	pub fn caret(&self) -> Caret {
+		Caret {
+			offset: self.cursor,
+			affinity: self.affinity,
+		}
+	}
+
 	fn collapse(&mut self, at: usize) {
 		self.cursor = at;
 		self.anchor = at;
+		self.affinity = CaretAffinity::Downstream;
 	}
 
 	/// Keeps the caret and the anchor inside `text` on char boundaries (after undo / redo or an
-	/// edit from elsewhere).
+	/// edit from elsewhere). A caret that had to move loses its affinity.
 	pub fn clamp_to(&mut self, text: &str) {
-		self.cursor = snap_char_boundary(text, self.cursor);
+		let cursor = snap_char_boundary(text, self.cursor);
+		if cursor != self.cursor {
+			self.affinity = CaretAffinity::Downstream;
+		}
+		self.cursor = cursor;
 		self.anchor = snap_char_boundary(text, self.anchor);
 	}
 
-	/// Places the caret at `offset`; `extend` keeps the anchor (Shift + click, drags).
-	pub fn place_caret(&mut self, offset: usize, extend: bool) {
-		self.cursor = offset;
+	/// Places the caret at `caret`; `extend` keeps the anchor (Shift + click, drags).
+	pub fn place_caret(&mut self, caret: Caret, extend: bool) {
+		self.cursor = caret.offset;
+		self.affinity = caret.affinity;
 		if !extend {
-			self.anchor = offset;
+			self.anchor = caret.offset;
 		}
 	}
 
@@ -194,6 +212,31 @@ impl InlineTextEdit {
 		let mut preview = document.clone();
 		preview.insert_str(self.cursor, &self.preedit);
 		Some(preview)
+	}
+
+	/// Whether the canvas text takes IME input: the viewer has the panel focus and no other text
+	/// field suspended it. Only a click on the text or a key the editor receives resumes it.
+	pub fn accepts_ime(&self, viewer_focused: bool) -> bool {
+		viewer_focused && !self.ime_suspended
+	}
+
+	/// [`Self::handle_input_method`] while the canvas text owns the IME
+	/// ([`Self::accepts_ime`]); `None` (nothing touched, not even the suspension) otherwise.
+	///
+	/// Returns `(changed, refresh)`: whether the committed document changed, and whether the
+	/// shown text (committed or composing) did.
+	pub fn route_input_method(
+		&mut self,
+		document: &mut TextDocument,
+		event: &input_method::Event,
+		viewer_focused: bool,
+	) -> Option<(bool, bool)> {
+		if !self.accepts_ime(viewer_focused) {
+			return None;
+		}
+		let composing = self.preedit.clone();
+		let changed = self.handle_input_method(document, event);
+		Some((changed, changed || self.preedit != composing))
 	}
 
 	/// Handles an IME event. Returns whether the committed document changed.
@@ -307,6 +350,7 @@ impl InlineTextEdit {
 			("a", false) => {
 				self.anchor = 0;
 				self.cursor = document.text.len();
+				self.affinity = CaretAffinity::Downstream;
 				KeyOutcome::Handled { changed: false }
 			}
 			("c", false) | ("x", false) if self.has_selection() => {
@@ -350,8 +394,8 @@ impl InlineTextEdit {
 			}
 			Navigation::Move(movement) => movement,
 		};
-		let offset = layout(document).move_cursor(&document.text, self.cursor, movement);
-		self.place_caret(offset, extend);
+		let caret = layout(document).move_caret(&document.text, self.caret(), movement);
+		self.place_caret(caret, extend);
 		KeyOutcome::Handled { changed: false }
 	}
 
@@ -382,7 +426,16 @@ impl InlineTextEdit {
 	}
 
 	/// Overlay geometry for the viewer: caret, selection and composition of the shown text.
-	pub fn overlay(&self, document: &TextDocument, time: f32, is_area_text: bool) -> InlineTextOverlay {
+	///
+	/// The viewer only asks for the IME while it has the panel focus (`viewer_focused`) and no
+	/// other text field took over, so a composition never lands on the canvas from elsewhere.
+	pub fn overlay(
+		&self,
+		document: &TextDocument,
+		time: f32,
+		is_area_text: bool,
+		viewer_focused: bool,
+	) -> InlineTextOverlay {
 		let preview = self.preview_document(document);
 		let shown = preview.as_ref().unwrap_or(document);
 		let layout = layout_document(shown, time);
@@ -392,10 +445,19 @@ impl InlineTextEdit {
 			_ if composing => self.cursor + self.preedit.len(),
 			_ => self.cursor,
 		};
+		let caret = Caret {
+			offset: caret,
+			// 変換中のキャレットは変換文字列の中にある
+			affinity: if composing {
+				CaretAffinity::Downstream
+			} else {
+				self.affinity
+			},
+		};
 		let preedit = self.cursor..self.cursor + self.preedit.len();
 		InlineTextOverlay {
 			instance: self.instance,
-			caret: layout.caret_segment(caret),
+			caret: layout.caret_segment_for(caret),
 			selection_rects: if composing {
 				Vec::new()
 			} else {
@@ -414,7 +476,7 @@ impl InlineTextEdit {
 			},
 			writing_mode: shown.paragraph.writing_mode,
 			is_area_text,
-			requests_ime: !self.ime_suspended,
+			requests_ime: self.accepts_ime(viewer_focused),
 		}
 	}
 }
@@ -517,7 +579,7 @@ mod tests {
 	use nade_typography::WritingMode;
 
 	fn edit_at(cursor: usize) -> InlineTextEdit {
-		InlineTextEdit::new(CompositionId::new(0), InstanceId::new(0), cursor)
+		InlineTextEdit::new(CompositionId::new(0), InstanceId::new(0), Caret::downstream(cursor))
 	}
 
 	fn document(text: &str) -> TextDocument {
@@ -593,9 +655,13 @@ mod tests {
 	fn suspended_sessions_do_not_request_the_ime() {
 		let doc = document("Hi");
 		let mut edit = edit_at(1);
-		assert!(edit.overlay(&doc, 0.0, false).requests_ime);
+		assert!(edit.overlay(&doc, 0.0, false, true).requests_ime);
+		assert!(
+			!edit.overlay(&doc, 0.0, false, false).requests_ime,
+			"another panel has the focus"
+		);
 		edit.ime_suspended = true;
-		assert!(!edit.overlay(&doc, 0.0, false).requests_ime);
+		assert!(!edit.overlay(&doc, 0.0, false, true).requests_ime);
 
 		edit.preedit = "か".to_string();
 		edit.preedit_selection = Some(0..3);
@@ -862,7 +928,7 @@ mod tests {
 		);
 		assert_eq!(doc.text, "ab");
 
-		let overlay = edit.overlay(&doc, 0.0, false);
+		let overlay = edit.overlay(&doc, 0.0, false, true);
 		assert!(!overlay.preedit_rects.is_empty());
 		assert!(!overlay.preedit_focus_rects.is_empty());
 		assert!(overlay.selection_rects.is_empty());
@@ -872,7 +938,7 @@ mod tests {
 		assert_eq!(doc.text, "a日本b");
 		assert_eq!(edit.cursor, 1 + "日本".len());
 		assert!(edit.preview_document(&doc).is_none());
-		assert!(edit.overlay(&doc, 0.0, false).preedit_rects.is_empty());
+		assert!(edit.overlay(&doc, 0.0, false, true).preedit_rects.is_empty());
 	}
 
 	/// A composition replaces the selection; closing the IME drops an unfinished one.
@@ -888,6 +954,125 @@ mod tests {
 		edit.handle_input_method(&mut doc, &input_method::Event::Closed);
 		assert!(edit.preedit.is_empty());
 		assert_eq!(doc.text, "");
+	}
+
+	/// While another panel (the Inspector) has the focus, IME events never reach the canvas
+	/// text: a composition does not delete its selection, a commit inserts nothing.
+	#[test]
+	fn unfocused_viewers_ignore_the_ime() {
+		let mut doc = document("Hello");
+		let mut edit = InlineTextEdit {
+			anchor: 0,
+			..edit_at(5)
+		};
+		let before = edit.clone();
+		for event in [
+			input_method::Event::Opened,
+			input_method::Event::Preedit("か".to_string(), Some(0..3)),
+			input_method::Event::Commit("か".to_string()),
+			input_method::Event::Closed,
+		] {
+			assert_eq!(edit.route_input_method(&mut doc, &event, false), None, "{event:?}");
+		}
+		assert_eq!(doc.text, "Hello");
+		assert_eq!(edit, before, "selection and composition untouched");
+
+		// Focused, the same composition replaces the selection.
+		assert_eq!(
+			edit.route_input_method(&mut doc, &input_method::Event::Preedit("か".to_string(), None), true),
+			Some((true, true))
+		);
+		assert_eq!(doc.text, "");
+		assert_eq!(
+			edit.route_input_method(&mut doc, &input_method::Event::Commit("か".to_string()), true),
+			Some((true, true))
+		);
+		assert_eq!(doc.text, "か");
+	}
+
+	/// IME open / close (and any other IME event) never resume a suspended session; only a
+	/// click on the text or a key the editor receives does.
+	#[test]
+	fn ime_events_never_resume_a_suspended_session() {
+		let mut doc = document("Hi");
+		let mut edit = edit_at(2);
+		edit.ime_suspended = true;
+		for event in [
+			input_method::Event::Opened,
+			input_method::Event::Closed,
+			input_method::Event::Preedit("か".to_string(), None),
+			input_method::Event::Commit("か".to_string()),
+		] {
+			assert_eq!(edit.route_input_method(&mut doc, &event, true), None, "{event:?}");
+			assert!(edit.ime_suspended);
+		}
+		assert_eq!(doc.text, "Hi");
+
+		// Even unrouted, the editor itself never touches the suspension.
+		let mut edit = edit_at(2);
+		edit.ime_suspended = true;
+		edit.handle_input_method(&mut doc, &input_method::Event::Opened);
+		edit.handle_input_method(&mut doc, &input_method::Event::Closed);
+		assert!(edit.ime_suspended);
+	}
+
+	/// Drawn caret x of `edit`.
+	fn caret_x(edit: &InlineTextEdit, doc: &TextDocument) -> f32 {
+		edit.overlay(doc, 0.0, false, true).caret.0[0]
+	}
+
+	/// ← / → walk every visual edge of a mixed-direction line in screen order (through the
+	/// right-to-left run), and a click on a direction boundary draws the caret where it landed.
+	#[test]
+	fn arrows_and_clicks_follow_mixed_direction_carets() {
+		let mut doc = document("abc אבג def");
+		let mut edit = edit_at(0);
+		let mut xs = vec![caret_x(&edit, &doc)];
+		let mut carets = vec![edit.caret()];
+		for _ in 0..20 {
+			press(&mut edit, &mut doc, named(Named::ArrowRight, Modifiers::empty()));
+			if edit.caret() == *carets.last().unwrap() {
+				break;
+			}
+			let x = caret_x(&edit, &doc);
+			assert!(x > xs.last().unwrap() + 1e-3, "{carets:?} → {:?}", edit.caret());
+			xs.push(x);
+			carets.push(edit.caret());
+		}
+		assert_eq!(xs.len(), 12, "11 graphemes, 12 caret stops: {carets:?}");
+		// The run "ג ב א" is entered at ג's left edge, the space's upstream side.
+		assert_eq!(carets[4], Caret::upstream(4));
+		assert_eq!(carets[5], Caret::downstream(8));
+		assert_eq!(edit.cursor, doc.text.len());
+
+		let mut back = vec![caret_x(&edit, &doc)];
+		for _ in 0..20 {
+			let caret = edit.caret();
+			press(&mut edit, &mut doc, named(Named::ArrowLeft, Modifiers::empty()));
+			if edit.caret() == caret {
+				break;
+			}
+			let x = caret_x(&edit, &doc);
+			assert!(x < back.last().unwrap() - 1e-3, "{caret:?} → {:?}", edit.caret());
+			back.push(x);
+		}
+		assert_eq!(back.len(), xs.len());
+		for (left, right) in back.iter().rev().zip(&xs) {
+			assert!((left - right).abs() < 1e-3, "{back:?} vs {xs:?}");
+		}
+		assert_eq!(edit.cursor, 0);
+
+		// A click just right of ג's left edge (like `place_inline_caret`).
+		let edge = xs[4];
+		let overlay = edit.overlay(&doc, 0.0, false, true);
+		let y = (overlay.caret.0[1] + overlay.caret.1[1]) * 0.5;
+		let layout = layout_document(&doc, 0.0);
+		edit.place_caret(layout.hit_test_caret([edge + (xs[5] - edge) * 0.2, y]), false);
+		assert_eq!(edit.caret(), Caret::upstream(10));
+		assert!((caret_x(&edit, &doc) - edge).abs() < 1e-3, "drawn at ג's left edge");
+		// Typing there resets the affinity.
+		press(&mut edit, &mut doc, typed("x"));
+		assert_eq!(edit.affinity, CaretAffinity::Downstream);
 	}
 
 	#[test]

@@ -17,7 +17,7 @@ use nade_typography::{
 	TextBackground, TextDecoration, TextDocument, TextPropertyChannel, TextStroke,
 };
 
-use crate::draggable_number::number_field;
+use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::view::ROW_HEIGHT;
 use crate::view::labelled;
@@ -25,7 +25,9 @@ use crate::view::sections::effect_block::small_button;
 use crate::view::sections::fill::{
 	SWATCH_WIDTH, alpha_field, color_rows, color_swatch, color_wells, keyed_alpha_field, wells_row,
 };
-use crate::view::sections::text::{fill_segment, group_key_state, property_key_cluster, segment, toggle_button};
+use crate::view::sections::text::{
+	fill_segment, group_key_state, property_key_cluster, segment, shows_key_cluster, toggle_button,
+};
 use crate::{FillKind, InspectorMessage, TextEdit, TextPropertyKeyGroup};
 
 /// Width of a gradient stop offset field.
@@ -57,7 +59,7 @@ pub(crate) fn appearance_groups<'a>(
 	let appearance = &document.appearance;
 	let mut fill = fill_mode_rows(appearance);
 	match (selected_fill, &appearance.fill) {
-		(Some(color), FillStyle::Solid(_)) => fill.extend(color_rows("Color", color, ui, None)),
+		(Some(color), FillStyle::Solid(_)) => fill.extend(color_rows("Color", color, ui, None, KeyState::Static)),
 		_ => fill.extend(fill_detail_rows(document, time, keyed, ui)),
 	}
 
@@ -111,8 +113,9 @@ fn fill_detail_rows<'a>(
 		FillStyle::Solid(_) => {
 			let color =
 				TextPropertyChannel::FILL_COLOR.map(|channel| document.property_at(channel, time).unwrap_or(1.0));
-			let keys = keyed.then(|| property_key_cluster(document, TextPropertyKeyGroup::FillColor, time));
-			color_rows("Color", color, ui, keys)
+			let group = TextPropertyKeyGroup::FillColor;
+			let keys = shows_key_cluster(group, keyed).then(|| property_key_cluster(document, group, time));
+			color_rows("Color", color, ui, keys, group_key_state(document, group, time))
 		}
 		FillStyle::LinearGradient {
 			angle_deg,
@@ -555,7 +558,7 @@ fn key_row<'a>(
 	label: &'a str,
 	content: Element<'a, InspectorMessage>,
 ) -> Element<'a, InspectorMessage> {
-	if keyed {
+	if shows_key_cluster(group, keyed) {
 		crate::view::keyed(property_key_cluster(document, group, time), label, content)
 	} else {
 		labelled(label, content)

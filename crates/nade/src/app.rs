@@ -27,7 +27,7 @@ use nade_domain::{
 };
 use nade_renderer::Scene;
 use nade_typography::{
-	BoxMode, OverflowMode, SubtitleCue, clean_subtitle_preset, cues_to_clips, cues_to_source_text_document,
+	BoxMode, Caret, OverflowMode, SubtitleCue, clean_subtitle_preset, cues_to_clips, cues_to_source_text_document,
 };
 
 use crate::history::{CoalesceKey, CoalesceKind, History};
@@ -146,6 +146,24 @@ fn inspector_text_focus(msg: &InspectorMessage) -> Option<InspectorTextFocus> {
 		}
 		_ => None,
 	}
+}
+
+/// Whether an action of the Properties content editor ends a typing burst: caret moves and
+/// selections start the next keystroke's own undo step, line breaks and pastes are steps of
+/// their own (like inline `Enter` / `⌘V`).
+fn editor_action_breaks_typing(action: &iced::widget::text_editor::Action) -> bool {
+	use iced::widget::text_editor::{Action, Edit};
+	matches!(
+		action,
+		Action::Move(_)
+			| Action::Click(_)
+			| Action::Drag(_)
+			| Action::Select(_)
+			| Action::SelectWord
+			| Action::SelectLine
+			| Action::SelectAll
+			| Action::Edit(Edit::Enter | Edit::Paste(_))
+	)
 }
 
 /// Whether text layer `layer` can stay in inline editing at `time`: not while playing, only
@@ -2784,12 +2802,24 @@ impl NadeApp {
 			}
 			None => {}
 		}
+		// キャレット移動・選択・改行・貼り付けのあとは別の取り消しステップ
+		let breaks_typing = match &msg {
+			InspectorMessage::Text(nade_inspector_panel::TextEdit::EditorAction(action)) => {
+				editor_action_breaks_typing(action)
+			}
+			_ => false,
+		};
+		if breaks_typing {
+			self.history.break_coalescing();
+		}
 		let Some(msg) = self.inspector_ui.apply(msg, self.now, selected) else {
 			return;
 		};
 		// 本文・名前の連続した入力は 1 つの取り消しステップにまとめる
 		let coalesce = match &msg {
-			InspectorMessage::Text(nade_inspector_panel::TextEdit::SetText(_)) => Some(CoalesceKind::Typing),
+			InspectorMessage::Text(nade_inspector_panel::TextEdit::SetText(_)) if !breaks_typing => {
+				Some(CoalesceKind::Typing)
+			}
 			InspectorMessage::Rename(_) => Some(CoalesceKind::Rename),
 			_ => None,
 		};
@@ -2973,7 +3003,22 @@ impl NadeApp {
 		let edit = self.inline_text_edit.as_ref()?;
 		let document = self.inline_text_document()?;
 		let is_area = matches!(document.paragraph.box_mode, BoxMode::Area { .. });
-		Some(edit.overlay(document, self.current_model.preview.time, is_area))
+		Some(edit.overlay(
+			document,
+			self.current_model.preview.time,
+			is_area,
+			self.viewer_focused(),
+		))
+	}
+
+	/// Whether the viewer (the canvas the inline text lives on) has the panel focus.
+	fn viewer_focused(&self) -> bool {
+		self.panel_system.focused_content() == Some(PanelContent::MainPreview)
+	}
+
+	/// Gives the viewer the panel focus, so the canvas text asks for the IME again.
+	fn focus_viewer(&mut self) {
+		self.panel_system.focus_content(PanelContent::MainPreview);
 	}
 
 	/// Selected text of `instance` while it is edited inline (for the inspector).
@@ -3003,8 +3048,8 @@ impl NadeApp {
 			self.show_toast(Icon::ToolText, "Source Text is keyframed — edit it in Properties");
 			return;
 		}
-		let cursor = local_pos.map_or(document.text.len(), |local| {
-			layout_document(document, time).hit_test(local)
+		let caret = local_pos.map_or(Caret::downstream(document.text.len()), |local| {
+			layout_document(document, time).hit_test_caret(local)
 		});
 		let target = ObjectId::Instance { composition, instance };
 		if self.project_pane.selected_id != Some(target) {
@@ -3013,7 +3058,9 @@ impl NadeApp {
 		if self.current_model.preview.is_playing {
 			self.apply_transport(TransportMessage::TogglePlay);
 		}
-		self.inline_text_edit = Some(InlineTextEdit::new(composition, instance, cursor));
+		self.inline_text_edit = Some(InlineTextEdit::new(composition, instance, caret));
+		// メニュー・ショートカットから始めても、すぐにキャンバスで IME を使えるように
+		self.focus_viewer();
 	}
 
 	/// Edits the text layer just placed with the type tool, its placeholder text selected so
@@ -3045,8 +3092,8 @@ impl NadeApp {
 		let placed = self.with_inline_text(|edit, document| {
 			edit.ime_suspended = false;
 			if edit.preedit.is_empty() {
-				let offset = layout_document(document, time).hit_test(local_pos);
-				edit.place_caret(offset, extend);
+				let caret = layout_document(document, time).hit_test_caret(local_pos);
+				edit.place_caret(caret, extend);
 			}
 		});
 		if placed.is_some() {
@@ -3120,6 +3167,13 @@ impl NadeApp {
 			(outcome, caret != (edit.cursor, edit.anchor))
 		});
 		let moved = outcome.as_ref().is_some_and(|(_, moved)| *moved);
+		if outcome
+			.as_ref()
+			.is_some_and(|(outcome, _)| *outcome != KeyOutcome::Shortcut)
+		{
+			// ボタンなどを押した後に打ち直したら、キャンバスの IME を取り戻す
+			self.focus_viewer();
+		}
 		match outcome.map(|(outcome, _)| outcome) {
 			None | Some(KeyOutcome::Shortcut) => match shortcut(&input.key, input.modifiers) {
 				Some(message) => self.update_inner(message),
@@ -3152,16 +3206,15 @@ impl NadeApp {
 		}
 	}
 
-	/// IME composition / commit for the edited text.
+	/// IME composition / commit for the edited text, only while the canvas owns the IME (the
+	/// viewer is focused and no other field suspended it): stray events from elsewhere never
+	/// touch the canvas selection, and never resume a suspended session.
 	fn handle_input_method(&mut self, event: &iced::advanced::input_method::Event) {
-		let outcome = self.with_inline_text(|edit, document| {
-			// IME を使った入力は、キャンバスでの編集に戻ったということ
-			edit.ime_suspended = false;
-			let composing = edit.preedit.clone();
-			let changed = edit.handle_input_method(document, event);
-			(changed, changed || edit.preedit != composing)
-		});
-		let Some((changed, refresh)) = outcome else {
+		let viewer_focused = self.viewer_focused();
+		let Some((changed, refresh)) = self
+			.with_inline_text(|edit, document| edit.route_input_method(document, event, viewer_focused))
+			.flatten()
+		else {
 			return;
 		};
 		if changed {
@@ -4218,6 +4271,38 @@ mod tests {
 			inspector_text_focus(&InspectorMessage::Text(TextEdit::SetFontSize(12.0))),
 			None
 		);
+	}
+
+	/// Caret moves and selections in the Properties content editor end a typing burst; line
+	/// breaks and pastes are steps of their own; typed characters and deletions continue it.
+	#[test]
+	fn inspector_editor_actions_break_typing_bursts() {
+		use super::editor_action_breaks_typing;
+		use iced::widget::text_editor::{Action, Edit, Motion};
+		use std::sync::Arc;
+
+		let point = iced::Point::ORIGIN;
+		for action in [
+			Action::Move(Motion::Left),
+			Action::Select(Motion::WordRight),
+			Action::Click(point),
+			Action::Drag(point),
+			Action::SelectWord,
+			Action::SelectLine,
+			Action::SelectAll,
+			Action::Edit(Edit::Enter),
+			Action::Edit(Edit::Paste(Arc::new("pasted".to_string()))),
+		] {
+			assert!(editor_action_breaks_typing(&action), "{action:?}");
+		}
+		for action in [
+			Action::Edit(Edit::Insert('a')),
+			Action::Edit(Edit::Backspace),
+			Action::Edit(Edit::Delete),
+			Action::Scroll { lines: 1 },
+		] {
+			assert!(!editor_action_breaks_typing(&action), "{action:?}");
+		}
 	}
 
 	fn press(key: &str, modifiers: Modifiers) -> Option<Message> {
