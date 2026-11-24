@@ -20,13 +20,15 @@ use nade_timeline_panel::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, update};
+use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, NodeId, update};
 use nade_domain::{
-	AssetType, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project, TransformAnimation,
-	TransformProperty,
+	AssetType, Composition, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project,
+	TransformAnimation, TransformProperty,
 };
 use nade_renderer::Scene;
-use nade_typography::{BoxMode, OverflowMode};
+use nade_typography::{
+	BoxMode, OverflowMode, SubtitleCue, clean_subtitle_preset, cues_to_clips, cues_to_source_text_document,
+};
 
 use crate::history::History;
 use crate::inline_text::{InlineTextEdit, KeyInput, KeyOutcome, layout_document};
@@ -853,6 +855,13 @@ impl NadeApp {
 				Task::batch(tasks)
 			}
 
+			Message::SrtPicked { as_clips, path } => {
+				if let Some(path) = path {
+					self.import_subtitles(path, as_clips);
+				}
+				Task::none()
+			}
+
 			Message::MediaProbed(ticket, path, info) => {
 				// 別のプロジェクトを開いた後に届いた結果は捨てる
 				if let Some(pending) = self.asset_browser.finish_import(ticket) {
@@ -965,6 +974,8 @@ impl NadeApp {
 				Task::none()
 			}
 			ShellMessage::ImportMedia => Self::pick_media_file(),
+			ShellMessage::ImportSubtitles => Self::pick_subtitle_file(false),
+			ShellMessage::ImportSubtitlesAsClips => Self::pick_subtitle_file(true),
 			ShellMessage::OpenProject => Task::perform(
 				async {
 					rfd::AsyncFileDialog::new()
@@ -1486,16 +1497,19 @@ impl NadeApp {
 		)));
 
 		match kind {
-			MenuKind::File => vec![
-				Entry::item("New Composition", "", shell(ShellMessage::NewComposition)),
-				Entry::Separator,
-				Entry::item("Open Project…", "⌘O", shell(ShellMessage::OpenProject)),
-				Entry::item("Save", "⌘S", shell(ShellMessage::SaveProject)),
-				Entry::item("Save As…", "⇧⌘S", shell(ShellMessage::SaveProjectAs)),
-				Entry::Separator,
-				Entry::item("Import Media…", "⌘I", shell(ShellMessage::ImportMedia)),
-				Entry::when(has_comp, "Export…", "⌘M", shell(ShellMessage::Export)),
-			],
+			MenuKind::File => {
+				let mut entries = vec![
+					Entry::item("New Composition", "", shell(ShellMessage::NewComposition)),
+					Entry::Separator,
+					Entry::item("Open Project…", "⌘O", shell(ShellMessage::OpenProject)),
+					Entry::item("Save", "⌘S", shell(ShellMessage::SaveProject)),
+					Entry::item("Save As…", "⇧⌘S", shell(ShellMessage::SaveProjectAs)),
+					Entry::Separator,
+				];
+				entries.extend(menu::import_entries(shell));
+				entries.push(Entry::when(has_comp, "Export…", "⌘M", shell(ShellMessage::Export)));
+				entries
+			}
 			MenuKind::Edit => vec![
 				Entry::item("Undo", "⌘Z", edit(EditCommand::Undo)),
 				Entry::item("Redo", "⇧⌘Z", edit(EditCommand::Redo)),
@@ -2764,6 +2778,7 @@ impl NadeApp {
 				.composition(&composition)
 				.map_or([1920.0, 1080.0], |comp| [comp.width() as f32, comp.height() as f32]),
 			text_selection: self.inline_text_selection(instance),
+			preset_dir: Some(self.inspector_ui.preset_dir()),
 		};
 		let Some(obj) = self
 			.project
@@ -2796,6 +2811,9 @@ impl NadeApp {
 		}
 		if let Some(animator) = outcome.added_animator {
 			self.inspector_ui.expand_animator(instance, animator);
+		}
+		if outcome.presets_changed {
+			self.inspector_ui.reload_presets();
 		}
 		if let Some((icon, text)) = outcome.toast {
 			self.show_toast(icon, text);
@@ -3475,6 +3493,86 @@ impl NadeApp {
 		self.show_toast(Icon::Insert, format!("Added “{name}” to the timeline"));
 	}
 
+	// -------------------------------------------------------------------------
+	// 字幕取り込み
+	// -------------------------------------------------------------------------
+
+	/// 字幕ファイルを選ぶ（`as_clips` ならキューごとのクリップとして取り込む）。
+	fn pick_subtitle_file(as_clips: bool) -> Task<Message> {
+		Task::perform(
+			async move {
+				rfd::AsyncFileDialog::new()
+					.set_title(if as_clips {
+						"Import Subtitles as Clips"
+					} else {
+						"Import Subtitles"
+					})
+					.add_filter("SubRip Subtitles", &["srt"])
+					.pick_file()
+					.await
+					.map(|handle| handle.path().to_path_buf())
+			},
+			move |path| Message::SrtPicked { as_clips, path },
+		)
+	}
+
+	/// Reads `path` and imports its cues into the open composition.
+	///
+	/// The whole import is one undo step; the new layer (or the first new clip) is selected
+	/// afterwards.
+	fn import_subtitles(&mut self, path: PathBuf, as_clips: bool) {
+		let Some(composition_id) = self.active_composition else {
+			self.show_toast(Icon::Close, "Open a composition first");
+			return;
+		};
+		let cues = match std::fs::read_to_string(&path) {
+			Ok(text) => nade_typography::parse_srt(&text),
+			Err(error) => {
+				log::error!("Subtitle import failed for {}: {error}", path.display());
+				self.show_toast(Icon::Close, "Could not read the subtitle file");
+				return;
+			}
+		};
+		if cues.is_empty() {
+			self.show_toast(Icon::Close, "No subtitle cues found");
+			return;
+		}
+
+		// 取り込み全体で 1 ステップの取り消しになるよう、レイヤーを追加する前に記録する
+		self.history.checkpoint(&self.project);
+		let imported = if as_clips {
+			import_srt_as_clips(&mut self.project, composition_id, &cues)
+		} else {
+			import_srt_as_track(&mut self.project, composition_id, &cues)
+		};
+		let Some(imported) = imported else {
+			self.show_toast(Icon::Close, "No subtitle cues found");
+			return;
+		};
+
+		self.rebuild_timeline_for_composition(composition_id);
+		self.project_pane.expanded_ids.insert(composition_id);
+		self.select_object(ObjectId::Instance {
+			composition: composition_id,
+			instance: imported.first,
+		});
+		self.request_preview_refresh();
+		log::info!(
+			"Imported {} subtitle cue(s) from {} as {}",
+			imported.count,
+			path.display(),
+			if as_clips { "clips" } else { "one layer" }
+		);
+		self.show_toast(
+			Icon::Insert,
+			format!(
+				"Imported {} subtitle cue{}",
+				imported.count,
+				if imported.count == 1 { "" } else { "s" }
+			),
+		);
+	}
+
 	/// コンポジションと同じ大きさの平面レイヤーを追加する
 	fn add_solid_layer(&mut self) {
 		let Some(composition_id) = self.active_composition else {
@@ -3656,6 +3754,122 @@ fn editor_text(document: &nade_typography::TextDocument, time: f32) -> String {
 		.to_string()
 }
 
+// =============================================================================
+// 字幕取り込み
+// =============================================================================
+
+/// Lower third of the frame: imported subtitles sit this far below its center (36 % of the
+/// composition height).
+const SUBTITLE_POSITION_Y: f32 = 0.36;
+/// Safe-area width of the subtitle box (84 % of the frame).
+const SUBTITLE_BOX_WIDTH: f32 = 0.84;
+/// Safe-area height of the subtitle box (22 % of the frame, about two lines).
+const SUBTITLE_BOX_HEIGHT: f32 = 0.22;
+/// Smallest subtitle box sides, so tiny compositions still get a usable box.
+const MIN_SUBTITLE_BOX: [f32; 2] = [100.0, 60.0];
+
+/// What an SRT import added to a composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubtitleImport {
+	/// Layer to select afterwards (the only layer in track mode, the first clip otherwise).
+	first: InstanceId,
+	/// Number of imported cues.
+	count: usize,
+}
+
+/// Where imported subtitles sit: centered horizontally, in the lower third.
+fn subtitle_position(comp: &Composition) -> [f32; 3] {
+	[0.0, comp.height() as f32 * SUBTITLE_POSITION_Y, 0.0]
+}
+
+/// The box imported subtitles wrap in: safe-area wide, tall enough for two lines, with the
+/// overflow left visible so a long cue is never clipped.
+fn subtitle_box_mode(comp: &Composition) -> BoxMode {
+	BoxMode::Area {
+		width: (comp.width() as f32 * SUBTITLE_BOX_WIDTH).max(MIN_SUBTITLE_BOX[0]),
+		height: (comp.height() as f32 * SUBTITLE_BOX_HEIGHT).max(MIN_SUBTITLE_BOX[1]),
+		overflow: OverflowMode::Visible,
+	}
+}
+
+/// Imports `cues` as one text layer: its Source Text holds every cue as a Hold key and the
+/// gaps stay blank.
+///
+/// The layer is styled with [`clean_subtitle_preset`], placed in the lower third and opens a
+/// new front-most track, so the subtitles sit above the picture.
+fn import_srt_as_track(
+	project: &mut Project,
+	composition_id: CompositionId,
+	cues: &[SubtitleCue],
+) -> Option<SubtitleImport> {
+	let preset = clean_subtitle_preset();
+	let (start, duration, mut document) = cues_to_source_text_document(cues, Some(&preset))?;
+	let node_id = project.create_node();
+	let comp = project.composition_mut(&composition_id)?;
+	let position = subtitle_position(comp);
+	document.paragraph.box_mode = subtitle_box_mode(comp);
+	let name = unique_layer_name(comp, "Subtitles");
+	comp.insert_track(0);
+	let instance = comp.add_instance_on_track(node_id, name, start, duration, 0);
+	instance.transform_mut().position = position;
+	instance.set_content(InstanceContent::from_text_document(document));
+	let first = instance.id();
+	if start + duration > comp.duration() {
+		comp.set_duration(start + duration);
+	}
+	Some(SubtitleImport {
+		first,
+		count: cues.len(),
+	})
+}
+
+/// Imports `cues` as one text clip per cue, all on one shared subtitle track (cues that
+/// overlap in time spill onto the next free track instead of covering each other).
+fn import_srt_as_clips(
+	project: &mut Project,
+	composition_id: CompositionId,
+	cues: &[SubtitleCue],
+) -> Option<SubtitleImport> {
+	let preset = clean_subtitle_preset();
+	let clips = cues_to_clips(cues, Some(&preset));
+	if clips.is_empty() {
+		return None;
+	}
+	let node_ids: Vec<NodeId> = clips.iter().map(|_| project.create_node()).collect();
+	let comp = project.composition_mut(&composition_id)?;
+	let position = subtitle_position(comp);
+	let box_mode = subtitle_box_mode(comp);
+	let mut existing: Vec<String> = comp.all_objects().map(|layer| layer.name().to_string()).collect();
+	comp.insert_track(0);
+	let mut first = None;
+	let mut end: f32 = 0.0;
+	for (clip, node_id) in clips.iter().zip(node_ids) {
+		let name = unique_numbered_name(&clip.name, &existing);
+		existing.push(name.clone());
+		let mut document = clip.document.clone();
+		document.paragraph.box_mode = box_mode;
+		let instance = comp.add_instance_on_track(node_id, name, clip.start_time, clip.duration, 0);
+		instance.transform_mut().position = position;
+		instance.set_content(InstanceContent::from_text_document(document));
+		first.get_or_insert(instance.id());
+		end = end.max(clip.start_time + clip.duration);
+	}
+	let first = first?;
+	if end > comp.duration() {
+		comp.set_duration(end);
+	}
+	Some(SubtitleImport {
+		first,
+		count: clips.len(),
+	})
+}
+
+/// `base`, numbered so it does not clash with the layers already in `comp`.
+fn unique_layer_name(comp: &Composition, base: &str) -> String {
+	let existing: Vec<String> = comp.all_objects().map(|layer| layer.name().to_string()).collect();
+	unique_numbered_name(base, &existing)
+}
+
 /// `#RRGGBB` / `RRGGBB` / `#RGB` → linear 0..1 RGB.
 /// Apply an inspector edit to effect `id` of `layer`. Returns the toast to
 /// show and the time to jump to, if any.
@@ -3707,8 +3921,15 @@ fn unique_numbered_name(base: &str, existing: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::{EditCommand, Message, TransportMessage, on_window_event, shortcut};
+	use super::{
+		EditCommand, Message, TransportMessage, import_srt_as_clips, import_srt_as_track, on_window_event, shortcut,
+		subtitle_box_mode, subtitle_position,
+	};
+	use crate::history::History;
 	use iced::keyboard::{Key, Modifiers};
+	use nade_core::CompositionId;
+	use nade_domain::{Instance, Project};
+	use nade_typography::{BoxMode, OverflowMode, SubtitleCue, parse_srt};
 
 	fn key_event(key: &str, modifiers: Modifiers) -> iced::Event {
 		iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
@@ -3831,5 +4052,180 @@ mod tests {
 				nade_viewer_panel::Tool::Anchor
 			)))
 		));
+	}
+
+	// ---- SRT subtitle import -----------------------------------------------------------
+
+	fn subtitle_project() -> (Project, CompositionId) {
+		let mut project = Project::default();
+		let id = project.create_composition("Main", 1920, 1080, 30.0);
+		(project, id)
+	}
+
+	/// Two cues with a gap between them; the first one carries an inline bold tag.
+	fn subtitle_cues() -> Vec<SubtitleCue> {
+		parse_srt(
+			"1\n00:00:01,000 --> 00:00:03,000\n<b>First</b>\n\n\
+			 2\n00:00:05,000 --> 00:00:06,000\nSecond line\n",
+		)
+	}
+
+	fn layer(project: &Project, id: CompositionId, instance: nade_core::InstanceId) -> &Instance {
+		project
+			.composition(&id)
+			.expect("composition")
+			.get(instance)
+			.expect("layer")
+	}
+
+	/// The source text of `layer` at `time`.
+	fn cue_text(layer: &Instance, time: f32) -> String {
+		let document = layer.content().as_text_document().expect("text layer");
+		document
+			.source_text
+			.evaluate_at(time, &document.text, &document.spans)
+			.0
+			.to_string()
+	}
+
+	/// Track mode: one layer, lower third, safe-area box, cues held by the Source Text.
+	#[test]
+	fn import_srt_as_track_builds_one_lower_third_layer() {
+		let (mut project, id) = subtitle_project();
+		let cues = subtitle_cues();
+		assert_eq!(cues.len(), 2);
+
+		let imported = import_srt_as_track(&mut project, id, &cues).expect("import");
+		assert_eq!(imported.count, 2);
+
+		let comp = project.composition(&id).expect("composition");
+		assert_eq!(comp.len(), 1, "every cue lives in one layer");
+		let instance = layer(&project, id, imported.first);
+		assert_eq!(instance.track_index(), 0, "the subtitles get their own front track");
+		assert_eq!(instance.start_time(), 1.0);
+		assert_eq!(instance.duration(), 5.0);
+		assert_eq!(instance.name(), "Subtitles");
+		assert_eq!(instance.transform().position, subtitle_position(comp));
+		// 36 % below the center: the lower third of a 1080p frame.
+		assert_eq!(instance.transform().position, [0.0, 1080.0 * 0.36, 0.0]);
+
+		let document = instance.content().as_text_document().expect("text layer");
+		assert_eq!(
+			document.paragraph.box_mode,
+			BoxMode::Area {
+				width: 1920.0 * 0.84,
+				height: 1080.0 * 0.22,
+				overflow: OverflowMode::Visible,
+			},
+			"long cues wrap inside the safe area without clipping"
+		);
+		assert_eq!(document.paragraph.box_mode, subtitle_box_mode(comp));
+		// Clean Subtitle look.
+		assert_eq!(document.default_style.font_size, 42.0);
+		assert!(document.appearance.background.enabled);
+		assert_eq!(document.text, "");
+
+		// The cues hold and the gaps stay blank.
+		assert_eq!(cue_text(instance, 1.5), "First");
+		assert_eq!(cue_text(instance, 3.5), "");
+		assert_eq!(cue_text(instance, 5.5), "Second line");
+		assert_eq!(cue_text(instance, 7.0), "");
+		// Inline tags became spans of the first cue.
+		assert_eq!(document.source_text.keys[0].spans, cues[0].spans);
+	}
+
+	/// Clip mode: one text clip per cue, all on the shared subtitle track.
+	#[test]
+	fn import_srt_as_clips_places_every_cue_on_the_subtitle_track() {
+		let (mut project, id) = subtitle_project();
+		let cues = subtitle_cues();
+
+		let imported = import_srt_as_clips(&mut project, id, &cues).expect("import");
+		assert_eq!(imported.count, 2);
+
+		let comp = project.composition(&id).expect("composition");
+		assert_eq!(comp.len(), 2);
+		let mut layers: Vec<&Instance> = comp.all_objects().collect();
+		layers.sort_by(|a, b| a.start_time().total_cmp(&b.start_time()));
+
+		assert_eq!(layers[0].id(), imported.first, "the first cue is selected");
+		assert_eq!(
+			layers.iter().map(|layer| layer.track_index()).collect::<Vec<_>>(),
+			vec![0, 0],
+			"non-overlapping cues share one track"
+		);
+		assert_eq!(layers[0].start_time(), 1.0);
+		assert_eq!(layers[0].duration(), 2.0);
+		assert_eq!(layers[0].name(), "First");
+		assert_eq!(layers[1].start_time(), 5.0);
+		assert_eq!(layers[1].duration(), 1.0);
+		assert_eq!(layers[1].name(), "Second line");
+
+		for instance in &layers {
+			assert_eq!(instance.transform().position, subtitle_position(comp));
+			let document = instance.content().as_text_document().expect("text layer");
+			assert_eq!(document.paragraph.box_mode, subtitle_box_mode(comp));
+			assert_eq!(document.default_style.font_size, 42.0);
+		}
+		assert_eq!(layers[0].content().as_text_document().expect("text").text, cues[0].text);
+		assert_eq!(
+			layers[1].content().as_text_document().expect("text").text,
+			"Second line"
+		);
+	}
+
+	/// Overlapping cues never cover each other: the later one moves to the next free track.
+	#[test]
+	fn overlapping_subtitle_clips_spill_onto_the_next_track() {
+		let (mut project, id) = subtitle_project();
+		let cues = parse_srt(
+			"1\n00:00:01,000 --> 00:00:04,000\nA\n\n\
+			 2\n00:00:02,000 --> 00:00:05,000\nB\n",
+		);
+
+		import_srt_as_clips(&mut project, id, &cues).expect("import");
+
+		let comp = project.composition(&id).expect("composition");
+		let mut tracks: Vec<usize> = comp.all_objects().map(|layer| layer.track_index()).collect();
+		tracks.sort_unstable();
+		assert_eq!(tracks, vec![0, 1]);
+	}
+
+	/// An import is a single undo step: Cmd+Z removes the whole subtitle layer / all clips.
+	#[test]
+	fn subtitle_imports_undo_in_one_step() {
+		let cues = subtitle_cues();
+		for as_clips in [false, true] {
+			let (mut project, id) = subtitle_project();
+			let mut history = History::new(&project);
+			assert!(!history.checkpoint(&project), "a fresh project has no step");
+
+			// What the app does: checkpoint before the layers are added, then one message.
+			assert!(!history.checkpoint(&project));
+			let imported = if as_clips {
+				import_srt_as_clips(&mut project, id, &cues)
+			} else {
+				import_srt_as_track(&mut project, id, &cues)
+			};
+			assert!(imported.is_some());
+			let layers = project.composition(&id).expect("composition").len();
+			assert_eq!(layers, if as_clips { 2 } else { 1 });
+			// The end-of-message checkpoint records the pre-import state as the undo step.
+			assert!(history.checkpoint(&project));
+
+			assert!(history.undo(&mut project), "clips={as_clips}");
+			assert_eq!(project.composition(&id).expect("composition").len(), 0);
+			assert!(history.redo(&mut project));
+			assert_eq!(project.composition(&id).expect("composition").len(), layers);
+		}
+	}
+
+	/// Empty input imports nothing instead of leaving an empty layer behind.
+	#[test]
+	fn empty_subtitle_inputs_import_nothing() {
+		let (mut project, id) = subtitle_project();
+		assert!(import_srt_as_track(&mut project, id, &[]).is_none());
+		assert!(import_srt_as_clips(&mut project, id, &[]).is_none());
+		assert_eq!(project.composition(&id).expect("composition").len(), 0);
 	}
 }

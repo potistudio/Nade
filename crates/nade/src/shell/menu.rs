@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Length, Padding, Point, Size};
 use nade_constants::style::{FONT_UI, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::{self, mono_label, ui_label};
 
-use crate::message::{MenuMessage, Message};
+use crate::message::{MenuMessage, Message, ShellMessage};
 
 /// Width of a dropdown / context menu.
 pub const MENU_WIDTH: f32 = 240.0;
@@ -224,9 +224,64 @@ pub fn overlay<'a>(entries: Vec<Entry>, position: Point) -> Element<'a, Message>
 		.into()
 }
 
+/// The import block of the `File` menu: media, then the two subtitle workflows.
+///
+/// Built here (instead of inline in the app) so the menu items and their actions can be
+/// tested without an app instance.
+pub fn import_entries(shell: impl Fn(ShellMessage) -> Message) -> Vec<Entry> {
+	vec![
+		Entry::item("Import Media…", "⌘I", shell(ShellMessage::ImportMedia)),
+		Entry::item("Import Subtitles (.srt)…", "", shell(ShellMessage::ImportSubtitles)),
+		Entry::item(
+			"Import Subtitles as Clips (.srt)…",
+			"",
+			shell(ShellMessage::ImportSubtitlesAsClips),
+		),
+	]
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The File menu offers both subtitle workflows next to the media import.
+	#[test]
+	fn import_entries_cover_media_and_subtitles() {
+		let entries = import_entries(Message::Shell);
+		let labels: Vec<&str> = entries
+			.iter()
+			.map(|entry| match entry {
+				Entry::Item { label, .. } => *label,
+				Entry::Separator => panic!("the import block has no separators"),
+			})
+			.collect();
+		assert_eq!(
+			labels,
+			vec![
+				"Import Media…",
+				"Import Subtitles (.srt)…",
+				"Import Subtitles as Clips (.srt)…",
+			]
+		);
+
+		let mut actions = entries.into_iter().map(|entry| match entry {
+			Entry::Item { action, .. } => action.expect("every import item is enabled"),
+			Entry::Separator => unreachable!(),
+		});
+		assert!(matches!(
+			actions.next(),
+			Some(Message::Shell(ShellMessage::ImportMedia))
+		));
+		assert!(matches!(
+			actions.next(),
+			Some(Message::Shell(ShellMessage::ImportSubtitles))
+		));
+		assert!(matches!(
+			actions.next(),
+			Some(Message::Shell(ShellMessage::ImportSubtitlesAsClips))
+		));
+		assert!(actions.next().is_none());
+	}
 
 	#[test]
 	fn dropdowns_open_under_their_titles() {

@@ -266,6 +266,7 @@ fn accelerator(shortcut: &str) -> Option<Accelerator> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::message::ShellMessage;
 
 	#[test]
 	fn only_command_shortcuts_become_key_equivalents() {
@@ -313,5 +314,28 @@ mod tests {
 		assert!(action("1:2", entries).is_none(), "disabled");
 		assert!(action("9:0", entries).is_none());
 		assert!(matches!(action(QUIT_ID, entries), Some(Message::CloseRequested(_))));
+	}
+
+	/// The File menu's import items (media and both subtitle workflows) resolve from the
+	/// native menu ids too.
+	#[test]
+	fn file_menu_imports_resolve() {
+		let entries = |kind: MenuKind| match kind {
+			MenuKind::File => crate::shell::menu::import_entries(Message::Shell),
+			_ => Vec::new(),
+		};
+		assert!(matches!(
+			action("0:0", entries),
+			Some(Message::Shell(ShellMessage::ImportMedia))
+		));
+		assert!(matches!(
+			action("0:1", entries),
+			Some(Message::Shell(ShellMessage::ImportSubtitles))
+		));
+		assert!(matches!(
+			action("0:2", entries),
+			Some(Message::Shell(ShellMessage::ImportSubtitlesAsClips))
+		));
+		assert!(action("0:3", entries).is_none());
 	}
 }

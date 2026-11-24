@@ -82,6 +82,10 @@ pub enum ShellMessage {
 	NewTextLayer,
 	NewSolid,
 	ImportMedia,
+	/// 字幕 (.srt) を 1 本のテキストレイヤーへ取り込む
+	ImportSubtitles,
+	/// 字幕 (.srt) をキューごとのテキストクリップへ取り込む
+	ImportSubtitlesAsClips,
 	/// プロジェクトを開く
 	OpenProject,
 	/// プロジェクトを保存（未保存なら保存先を尋ねる）
@@ -133,6 +137,12 @@ pub enum Message {
 	MediaImported(Vec<(PathBuf, Result<MediaInfo, String>)>),
 	/// ファイルダイアログでメディアが選ばれた（キャンセル時は空）
 	MediaPicked(Vec<PathBuf>),
+	/// ファイルダイアログで字幕ファイルが選ばれた（キャンセル時は None）
+	SrtPicked {
+		/// キューごとのクリップとして取り込むか（既定は 1 本のレイヤー）
+		as_clips: bool,
+		path: Option<PathBuf>,
+	},
 	/// 取り込み中のファイルのプローブが終わった
 	MediaProbed(ImportTicket, PathBuf, Result<MediaInfo, String>),
 	/// ウィンドウへファイルがドロップされた（.nade は開き、他は読み込む）

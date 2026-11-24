@@ -2,19 +2,21 @@
 //! the panel's context, reporting what the shell should do next.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use crate::fonts::closest_variant;
 use crate::message::{
 	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, EffectEdit, FillKind, InspectorMessage, PropertyGroup,
 	TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
 };
+use crate::presets;
 use nade_constants::icons::Icon;
 use nade_core::AnimationCurve;
 use nade_domain::{Instance, InstanceContent, LayerEffect, TransformProperty};
 use nade_typography::{
 	BLACK, BoxMode, CharacterStyle, CharacterStylePatch, FillStyle, FontCatalog, FontTag, GradientScope, GradientStop,
 	LineHeightMode, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, OverflowMode, TextAnimator, TextDocument, TextPropertyChannel,
-	TextStroke, VariableAxisInfo, WHITE, flatten_spans, sample_stops, style_at,
+	TextStroke, VariableAxisInfo, WHITE, builtin_preset, flatten_spans, sample_stops, style_at,
 };
 
 /// Smallest default font size (px).
@@ -67,6 +69,8 @@ pub struct EditContext {
 	/// is non-empty, character-level Text edits and the solid fill color apply to this range
 	/// as a style span instead of the layer's default style.
 	pub text_selection: Option<Range<usize>>,
+	/// Directory the user preset library lives in (`None` = the platform default).
+	pub preset_dir: Option<PathBuf>,
 }
 
 impl EditContext {
@@ -89,6 +93,8 @@ pub struct EditOutcome {
 	pub added_effect: Option<u32>,
 	/// Id of the added text animator; the shell unfolds its controls.
 	pub added_animator: Option<u32>,
+	/// The user preset library changed (saved or deleted); the shell reloads the panel's cache.
+	pub presets_changed: bool,
 }
 
 /// Applies a layer edit to the instance, returning the shell work.
@@ -163,6 +169,16 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 		InspectorMessage::Rename(name) => {
 			obj.name = name.clone();
 			outcome.renamed = Some(name);
+		}
+		InspectorMessage::Text(TextEdit::SaveUserPreset(name)) => {
+			let (toast, changed) = save_preset(obj.content().as_text_document(), &name, ctx.preset_dir.as_deref());
+			outcome.toast = Some(toast);
+			outcome.presets_changed = changed;
+		}
+		InspectorMessage::Text(TextEdit::DeleteUserPreset(name)) => {
+			let (toast, changed) = delete_preset(&name, ctx.preset_dir.as_deref());
+			outcome.toast = Some(toast);
+			outcome.presets_changed = changed;
 		}
 		InspectorMessage::Text(edit) => {
 			let adds_animator = matches!(&edit, TextEdit::AddAnimator | TextEdit::AddAnimatorPreset(_));
@@ -565,12 +581,56 @@ fn edit_text(
 			return (Some((Icon::Sparkle, format!("Added {}", preset.label()))), None);
 		}
 		TextEdit::Animator { id, edit } => return edit_animator(document, id, edit, time, fps),
+		TextEdit::ApplyPreset(preset) => {
+			// The look is replaced; text, spans, keyframes and box geometry stay.
+			preset.apply_to(document);
+			return (Some((Icon::Sparkle, format!("Applied preset “{}”", preset.name))), None);
+		}
 		// パネル内 UI の状態（InspectorUi が処理済み）
-		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
+		TextEdit::EditorAction(_)
+		| TextEdit::SetFontSearch(_)
+		| TextEdit::TogglePresetSave
+		| TextEdit::SetPresetNameDraft(_)
+		| TextEdit::SaveUserPreset(_)
+		| TextEdit::DeleteUserPreset(_) => {}
 		// 文字単位の編集は上で処理済み
 		_ => {}
 	}
 	(None, None)
+}
+
+/// Saves `document`'s look as the user preset `name`; returns the toast and whether the
+/// library changed.
+fn save_preset(document: Option<&TextDocument>, name: &str, dir: Option<&Path>) -> ((Icon, String), bool) {
+	let name = name.trim();
+	if name.is_empty() {
+		return ((Icon::Close, "Give the preset a name".to_string()), false);
+	}
+	if builtin_preset(name).is_some() {
+		return ((Icon::Close, format!("“{name}” is a built-in preset")), false);
+	}
+	let Some(document) = document else {
+		return ((Icon::Close, "Select a text layer first".to_string()), false);
+	};
+	let dir = dir.map_or_else(presets::default_preset_dir, Path::to_path_buf);
+	match presets::save_user_preset(&dir, name, document) {
+		Ok(_) => ((Icon::Save, format!("Saved preset “{name}”")), true),
+		Err(_) => ((Icon::Close, format!("Could not save “{name}”")), false),
+	}
+}
+
+/// Deletes the user preset `name`; returns the toast and whether the library changed.
+fn delete_preset(name: &str, dir: Option<&Path>) -> ((Icon, String), bool) {
+	let name = name.trim();
+	if builtin_preset(name).is_some() {
+		return ((Icon::Close, format!("“{name}” is a built-in preset")), false);
+	}
+	let dir = dir.map_or_else(presets::default_preset_dir, Path::to_path_buf);
+	match presets::delete_user_preset(&dir, name) {
+		Ok(true) => ((Icon::Trash, format!("Deleted preset “{name}”")), true),
+		Ok(false) => ((Icon::Close, format!("No user preset “{name}”")), false),
+		Err(_) => ((Icon::Close, format!("Could not delete “{name}”")), false),
+	}
 }
 
 /// Toast of a source text stopwatch toggle.
@@ -1219,6 +1279,7 @@ mod tests {
 			hex_draft: None,
 			frame: [1920.0, 1080.0],
 			text_selection: None,
+			preset_dir: None,
 		}
 	}
 
@@ -1376,6 +1437,10 @@ mod tests {
 
 	fn document(obj: &Instance) -> &TextDocument {
 		obj.content().as_text_document().expect("text layer")
+	}
+
+	fn document_mut(obj: &mut Instance) -> &mut TextDocument {
+		obj.content_mut().text_document_mut().expect("text layer")
 	}
 
 	fn edit(obj: &mut Instance, edit: TextEdit) {
@@ -2789,5 +2854,135 @@ mod tests {
 		// Clear Span without a selection is a no-op.
 		apply_layer_edit(&mut obj, InspectorMessage::Text(TextEdit::ClearSelectionStyle), &ctx);
 		assert_eq!(document(&obj).default_style.font_size, 30.0);
+	}
+
+	// ---- Text style presets ------------------------------------------------------------
+
+	/// A layer with content, a span, an animator and keyframes, to prove a preset only
+	/// replaces the look.
+	fn styled_text_layer() -> Instance {
+		let mut obj = text_layer();
+		let mut doc = document(&obj).clone();
+		doc.text = "Hello 世界".to_string();
+		doc.spans.push(nade_typography::StyleSpan::new(
+			0,
+			5,
+			nade_typography::CharacterStylePatch {
+				font_weight: Some(700),
+				..nade_typography::CharacterStylePatch::default()
+			},
+		));
+		doc.kerning_overrides
+			.push(nade_typography::KerningOverride::new(1, -20.0));
+		doc.animation.font_size.add_key(1.0, 24.0);
+		doc.source_text.add_key(2.0, "Bye", Vec::new());
+		doc.add_animator(nade_typography::TextAnimator::new(0, "Wiggle"));
+		obj.set_content(InstanceContent::from_text_document(doc));
+		obj
+	}
+
+	fn preset_dir(tag: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("nade_inspector_edit_preset_{tag}_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	/// Applying a preset changes the look but never the content, spans or animation.
+	#[test]
+	fn apply_preset_keeps_content_spans_and_animation() {
+		let mut obj = styled_text_layer();
+		let before = document(&obj).clone();
+
+		let preset = nade_typography::clean_subtitle_preset();
+		let outcome = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::ApplyPreset(Box::new(preset.clone()))),
+			&ctx(),
+		);
+		let after = document(&obj);
+		assert_eq!(after.text, before.text);
+		assert_eq!(after.spans, before.spans);
+		assert_eq!(after.kerning_overrides, before.kerning_overrides);
+		assert_eq!(after.animation, before.animation);
+		assert_eq!(after.source_text.keys, before.source_text.keys);
+		assert_eq!(after.animators, before.animators);
+		assert_eq!(after.default_style.font_size, preset.default_style.font_size);
+		assert_eq!(after.appearance, preset.appearance);
+		assert_eq!(after.paragraph.alignment, TextAlign::Center);
+		// The content still switches at its own keys.
+		assert_eq!(after.evaluate(0.0).text, "Hello 世界");
+		assert_eq!(after.evaluate(2.5).text, "Bye");
+
+		let (icon, text) = outcome.toast.expect("toast");
+		assert_eq!(icon, Icon::Sparkle);
+		assert!(text.contains(&preset.name), "{text}");
+		assert!(!outcome.presets_changed);
+	}
+
+	/// Saving writes the layer's look to the library; deleting removes that file again.
+	#[test]
+	fn save_and_delete_user_presets() {
+		let dir = preset_dir("save_delete");
+		let mut obj = styled_text_layer();
+		document_mut(&mut obj).default_style.font_size = 88.0;
+		let ctx = EditContext {
+			preset_dir: Some(dir.clone()),
+			..ctx()
+		};
+
+		let outcome = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::SaveUserPreset("My Look".to_string())),
+			&ctx,
+		);
+		assert!(outcome.presets_changed);
+		assert!(outcome.toast.is_some());
+		let file = dir.join("My Look.json");
+		assert!(file.is_file());
+		let saved = nade_typography::load_presets_from_dir(&dir);
+		assert_eq!(saved.len(), 1);
+		assert_eq!(saved[0].name, "My Look");
+		assert_eq!(saved[0].default_style.font_size, 88.0);
+		assert_eq!(saved[0].appearance, document(&obj).appearance.clone());
+
+		// An unnamed preset and a built-in name are refused.
+		let unnamed = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::SaveUserPreset("   ".to_string())),
+			&ctx,
+		);
+		assert!(!unnamed.presets_changed);
+		let builtin = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::SaveUserPreset(
+				nade_typography::CLEAN_SUBTITLE_PRESET.to_string(),
+			)),
+			&ctx,
+		);
+		assert!(!builtin.presets_changed);
+		assert_eq!(nade_typography::load_presets_from_dir(&dir).len(), 1);
+
+		let deleted = apply_layer_edit(
+			&mut obj,
+			InspectorMessage::Text(TextEdit::DeleteUserPreset("My Look".to_string())),
+			&ctx,
+		);
+		assert!(deleted.presets_changed);
+		assert!(!file.exists());
+		assert!(nade_typography::load_presets_from_dir(&dir).is_empty());
+
+		// A built-in preset is never deletable, and neither is a missing user preset.
+		for name in [nade_typography::CLEAN_SUBTITLE_PRESET, "Absent"] {
+			let outcome = apply_layer_edit(
+				&mut obj,
+				InspectorMessage::Text(TextEdit::DeleteUserPreset(name.to_string())),
+				&ctx,
+			);
+			assert!(!outcome.presets_changed);
+			assert!(outcome.toast.is_some());
+		}
+
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

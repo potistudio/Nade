@@ -1,17 +1,19 @@
 //! Panel-local UI state: section disclosure, folded effects, links, drafts and the Text
-//! section's editor / font picker caches.
+//! section's editor / font picker / preset library caches.
 
 use iced::Animation;
 use iced::time::{Duration, Instant};
 use iced::widget::text_editor;
 use nade_core::InstanceId;
-use nade_typography::{FontCatalog, FontSpec};
+use nade_typography::{FontCatalog, FontSpec, TextStylePreset, builtin_presets};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::fonts::{FontFaceInfo, filter_families};
+use crate::presets;
 use crate::{EffectEdit, InspectorMessage, Section, TextAnimatorEdit, TextEdit};
 
 /// Panel-local UI state owned by the app (section disclosure, links, drafts).
@@ -43,6 +45,19 @@ pub struct InspectorUi {
 	filtered_families: OnceCell<Vec<String>>,
 	/// Face facts of the last looked up font (resolving every frame would re-read the font).
 	font_info: RefCell<Option<(FontSpec, Arc<FontFaceInfo>)>>,
+	/// The built-in presets, loaded once (they never change).
+	builtin_presets: Vec<TextStylePreset>,
+	/// The user presets of the library, read from disk once and after every save / delete.
+	user_presets: OnceCell<Vec<TextStylePreset>>,
+	/// Directory of the user preset library; `None` means the platform default.
+	preset_dir: Option<PathBuf>,
+	/// Whether the inline preset save bar is showing.
+	pub preset_save_open: bool,
+	/// Name the inline preset save bar holds.
+	pub preset_name_draft: String,
+	/// User preset the layer's look was last applied from. Built-in presets are never stored
+	/// here: only user presets can be deleted.
+	pub selected_user_preset: Option<String>,
 }
 
 impl fmt::Debug for InspectorUi {
@@ -55,6 +70,9 @@ impl fmt::Debug for InspectorUi {
 			.field("hex_draft", &self.hex_draft)
 			.field("text_editor_layer", &self.text_editor_layer)
 			.field("font_search", &self.font_search)
+			.field("preset_save_open", &self.preset_save_open)
+			.field("preset_name_draft", &self.preset_name_draft)
+			.field("selected_user_preset", &self.selected_user_preset)
 			.finish_non_exhaustive()
 	}
 }
@@ -84,6 +102,12 @@ impl Default for InspectorUi {
 			font_families: OnceCell::new(),
 			filtered_families: OnceCell::new(),
 			font_info: RefCell::new(None),
+			builtin_presets: builtin_presets(),
+			user_presets: OnceCell::new(),
+			preset_dir: None,
+			preset_save_open: false,
+			preset_name_draft: String::new(),
+			selected_user_preset: None,
 		}
 	}
 }
@@ -113,6 +137,32 @@ impl InspectorUi {
 			InspectorMessage::Text(TextEdit::SetFontSearch(search)) => {
 				self.set_font_search(search);
 				None
+			}
+			InspectorMessage::Text(TextEdit::TogglePresetSave) => {
+				self.preset_save_open = !self.preset_save_open;
+				// The bar always starts from an empty name.
+				self.preset_name_draft.clear();
+				None
+			}
+			InspectorMessage::Text(TextEdit::SetPresetNameDraft(draft)) => {
+				self.preset_name_draft = draft;
+				None
+			}
+			InspectorMessage::Text(TextEdit::ApplyPreset(preset)) => {
+				// A built-in preset is applied but never selected: only user presets can be deleted.
+				self.selected_user_preset = self.is_user_preset(&preset.name).then(|| preset.name.clone());
+				Some(InspectorMessage::Text(TextEdit::ApplyPreset(preset)))
+			}
+			InspectorMessage::Text(TextEdit::SaveUserPreset(name)) => {
+				// The saved preset becomes the selection once the shell reloads the library.
+				self.selected_user_preset = Some(name.clone());
+				Some(InspectorMessage::Text(TextEdit::SaveUserPreset(name)))
+			}
+			InspectorMessage::Text(TextEdit::DeleteUserPreset(name)) => {
+				if self.selected_user_preset.as_deref() == Some(name.as_str()) {
+					self.selected_user_preset = None;
+				}
+				Some(InspectorMessage::Text(TextEdit::DeleteUserPreset(name)))
 			}
 			InspectorMessage::Effect {
 				id,
@@ -261,6 +311,46 @@ impl InspectorUi {
 		let info = Arc::new(FontFaceInfo::lookup(&key));
 		*cache = Some((key, info.clone()));
 		info
+	}
+
+	/// The built-in presets, in menu order.
+	pub fn builtin_presets(&self) -> &[TextStylePreset] {
+		&self.builtin_presets
+	}
+
+	/// The user presets of the library (loaded once; [`Self::reload_presets`] refreshes them).
+	pub fn user_presets(&self) -> &[TextStylePreset] {
+		self.user_presets
+			.get_or_init(|| presets::load_user_presets(&self.preset_dir()))
+	}
+
+	/// Whether `name` is a user preset of the library (and therefore deletable).
+	pub fn is_user_preset(&self, name: &str) -> bool {
+		self.user_presets().iter().any(|preset| preset.name == name)
+	}
+
+	/// Directory the user preset library lives in.
+	pub fn preset_dir(&self) -> PathBuf {
+		self.preset_dir.clone().unwrap_or_else(presets::default_preset_dir)
+	}
+
+	/// Reads the user presets from `dir` instead of the platform directory (tests point this at
+	/// a temporary directory).
+	pub fn set_preset_dir(&mut self, dir: impl Into<PathBuf>) {
+		self.preset_dir = Some(dir.into());
+		self.reload_presets();
+	}
+
+	/// Drops the cached user presets and closes the save bar (after a save or delete).
+	pub fn reload_presets(&mut self) {
+		self.user_presets = OnceCell::new();
+		self.preset_save_open = false;
+		self.preset_name_draft.clear();
+		if let Some(name) = self.selected_user_preset.clone()
+			&& !self.is_user_preset(&name)
+		{
+			self.selected_user_preset = None;
+		}
 	}
 
 	pub fn is_animating(&self, now: Instant) -> bool {
@@ -428,5 +518,89 @@ mod tests {
 		let mut ui = InspectorUi::default();
 		let out = apply(&mut ui, TextEdit::SetFontSize(12.0), layer(1));
 		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::SetFontSize(_)))));
+	}
+
+	fn preset_dir(tag: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("nade_inspector_state_preset_{tag}_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	#[test]
+	fn preset_library_loads_saves_and_reloads() {
+		let dir = preset_dir("library");
+		let mut ui = InspectorUi::default();
+		ui.set_preset_dir(dir.clone());
+		assert_eq!(ui.builtin_presets().len(), 4);
+		assert_eq!(ui.builtin_presets()[0].name, nade_typography::CLEAN_SUBTITLE_PRESET);
+		assert!(ui.user_presets().is_empty());
+		assert_eq!(ui.preset_dir(), dir);
+
+		// The save bar toggles and clears its draft.
+		assert!(apply(&mut ui, TextEdit::TogglePresetSave, None).is_none());
+		assert!(ui.preset_save_open);
+		assert!(apply(&mut ui, TextEdit::SetPresetNameDraft("Look".to_string()), None).is_none());
+		assert_eq!(ui.preset_name_draft, "Look");
+		assert!(apply(&mut ui, TextEdit::TogglePresetSave, None).is_none());
+		assert!(!ui.preset_save_open);
+		assert!(ui.preset_name_draft.is_empty());
+
+		// The shell writes the file (edit.rs) and then reloads the cache.
+		let mut document = nade_typography::TextDocument::new("Title");
+		document.default_style.font_size = 72.0;
+		presets::save_user_preset(&dir, "Look", &document).unwrap();
+		ui.reload_presets();
+		assert_eq!(
+			ui.user_presets()
+				.iter()
+				.map(|preset| preset.name.as_str())
+				.collect::<Vec<_>>(),
+			vec!["Look"]
+		);
+		assert!(ui.is_user_preset("Look"));
+		assert!(!ui.is_user_preset(nade_typography::CLEAN_SUBTITLE_PRESET));
+
+		// Deleting clears the selection and the cached list.
+		ui.selected_user_preset = Some("Look".to_string());
+		presets::delete_user_preset(&dir, "Look").unwrap();
+		ui.reload_presets();
+		assert!(ui.user_presets().is_empty());
+		assert_eq!(ui.selected_user_preset, None);
+
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn applying_presets_selects_only_user_ones() {
+		let dir = preset_dir("apply");
+		let mut document = nade_typography::TextDocument::new("Title");
+		document.default_style.font_size = 64.0;
+		presets::save_user_preset(&dir, "Look", &document).unwrap();
+
+		let mut ui = InspectorUi::default();
+		ui.set_preset_dir(dir.clone());
+
+		let out = apply(
+			&mut ui,
+			TextEdit::ApplyPreset(Box::new(nade_typography::clean_subtitle_preset())),
+			None,
+		);
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::ApplyPreset(_)))));
+		assert_eq!(ui.selected_user_preset, None, "built-ins are not selectable");
+
+		let user = ui.user_presets()[0].clone();
+		apply(&mut ui, TextEdit::ApplyPreset(Box::new(user)), None);
+		assert_eq!(ui.selected_user_preset.as_deref(), Some("Look"));
+
+		// Deleting the selected user preset clears the selection.
+		let out = apply(&mut ui, TextEdit::DeleteUserPreset("Look".to_string()), None);
+		assert!(matches!(
+			out,
+			Some(InspectorMessage::Text(TextEdit::DeleteUserPreset(_)))
+		));
+		assert_eq!(ui.selected_user_preset, None);
+
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }
