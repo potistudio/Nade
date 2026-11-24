@@ -515,15 +515,14 @@ fn font_rows<'a>(
 	.style(widgets::pick_list)
 	.menu_style(widgets::menu);
 
-	let italic_label = ui_label("I", FONT_UI + 1.0).font(Font {
+	let italic_label = ui_label("Italic", FONT_UI).font(Font {
 		style: font::Style::Italic,
 		weight: font::Weight::Semibold,
 		..Font::DEFAULT
 	});
 	let italic = widgets::tip(
 		button(button_body_center(italic_label))
-			.padding(0)
-			.width(ICON_BUTTON_WIDTH + 4.0)
+			.padding([0.0, SPACE_3])
 			.height(ROW_HEIGHT)
 			.style(widgets::button_toggle(spec.italic))
 			.on_press(msg(TextEdit::ToggleItalic)),
@@ -1004,18 +1003,15 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 /// the font rows and captioned so it never reads as a font-provided style or feature.
 fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
 	let bold = number_field(style.faux_bold, |value| msg(TextEdit::SetFauxBold(value)))
-		.prefix("B", TEXT_MUTED_COLOR)
 		.default_value(0.0)
 		.suffix(" px")
 		.step(0.1)
 		.precision(1);
 	let slant = number_field(style.faux_italic, |value| msg(TextEdit::SetFauxItalic(value)))
-		.prefix("I", TEXT_MUTED_COLOR)
 		.default_value(0.0)
 		.suffix("°")
 		.step(0.5)
 		.precision(1);
-	let faux = row![bold, slant].spacing(SPACE_2).align_y(Alignment::Center);
 	let caption = ui_label("not part of the font", FONT_TINY)
 		.color(TEXT_MUTED_COLOR)
 		.width(Length::Fill);
@@ -1023,7 +1019,8 @@ fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 	vec![
 		Space::new().height(SPACE_4).into(),
 		labelled("Synthetic", caption.into()),
-		labelled("Faux", faux.into()),
+		labelled("Bold", bold.into()),
+		labelled("Slant", slant.into()),
 	]
 }
 
