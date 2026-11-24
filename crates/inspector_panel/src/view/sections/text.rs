@@ -1003,26 +1003,12 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 /// Synthetic bold / slant: Nade expands or shears the outlines after shaping. Separated from
 /// the font rows and captioned so it never reads as a font-provided style or feature.
 fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessage>> {
-	let bold_active = style.faux_bold > 0.0;
-	let faux_bold = if bold_active {
-		0.0
-	} else {
-		(style.font_size * 0.04).max(0.5)
-	};
-	let bold_label = ui_label("B", FONT_UI + 1.0).font(Font {
-		weight: font::Weight::Bold,
-		..Font::DEFAULT
-	});
-	let bold = widgets::tip(
-		button(button_body_center(bold_label))
-			.padding(0)
-			.width(ICON_BUTTON_WIDTH + 4.0)
-			.height(ROW_HEIGHT)
-			.style(widgets::button_toggle(bold_active))
-			.on_press(msg(TextEdit::SetFauxBold(faux_bold))),
-		"Faux Bold",
-		tooltip::Position::Top,
-	);
+	let bold = number_field(style.faux_bold, |value| msg(TextEdit::SetFauxBold(value)))
+		.prefix("B", TEXT_MUTED_COLOR)
+		.default_value(0.0)
+		.suffix(" px")
+		.step(0.1)
+		.precision(1);
 	let slant = number_field(style.faux_italic, |value| msg(TextEdit::SetFauxItalic(value)))
 		.prefix("I", TEXT_MUTED_COLOR)
 		.default_value(0.0)
