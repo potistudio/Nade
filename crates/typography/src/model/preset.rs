@@ -412,15 +412,12 @@ pub fn preset_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::font_catalog::FontCatalog;
-	use crate::layout::layout_text;
 	use crate::model::animation::SourceTextKey;
 	use crate::model::appearance::{StrokePosition, TextStroke};
 	use crate::model::paragraph::BoxMode;
 	use crate::model::rich_text::{KerningOverride, StyleSpan};
 	use crate::model::style::CharacterStylePatch;
-	use crate::rasterizer::render_text_layer;
-	use nade_core::{Affine, AnimationCurve};
+	use nade_core::AnimationCurve;
 
 	fn temp_dir(tag: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("nade_typography_preset_{tag}_{}", std::process::id()));
@@ -447,22 +444,6 @@ mod tests {
 		};
 		document.source_text.add_key(2.0, "Bye", Vec::new());
 		document
-	}
-
-	fn renders(preset: &TextStylePreset) {
-		let mut document = TextDocument::new("Subtitle 字幕 123");
-		preset.apply_to(&mut document);
-		let evaluated = document.evaluate(0.0);
-		let layout = layout_text(&evaluated, &FontCatalog::with_bundled_only());
-		let center = layout.layout_bounds.center();
-		let matrix = Affine::translate((256.0 - center[0]).round(), (256.0 - center[1]).round());
-		let layer = render_text_layer(&layout, &evaluated, &matrix, [512, 512]);
-		let layer = layer.expect("renders");
-		assert!(
-			layer.pixels.iter().any(|pixel| pixel[3] > 0.01),
-			"{} renders visible pixels",
-			preset.name
-		);
 	}
 
 	#[test]
@@ -506,7 +487,6 @@ mod tests {
 			let json = preset.to_json_pretty().unwrap();
 			assert_eq!(&TextStylePreset::from_json(&json).unwrap(), preset);
 			assert_eq!(&builtin_preset(&preset.name.to_uppercase()).unwrap(), preset);
-			renders(preset);
 		}
 		assert!(builtin_preset("Nope").is_none());
 

@@ -1,10 +1,9 @@
-//! Text layers: `nade_typography` layout + layered offscreen rendering, composited onto the canvas.
+//! Text layers: `nade_typography` layout + `nade_text_render` layered offscreen rendering,
+//! composited onto the canvas.
 
 use image::RgbaImage;
-use nade_typography::{
-	EvaluatedText, FontCatalog, GlyphMaskCache, Rect, TextDocument, TextLayer, TextLayoutCache, WHITE,
-	render_text_layer_cached,
-};
+use nade_text_render::{GlyphMaskCache, TextLayer, render_text_layer_cached};
+use nade_typography::{EvaluatedText, FontCatalog, Rect, TextDocument, TextLayoutCache, WHITE};
 use rayon::prelude::*;
 
 use crate::compositor::{self, Paint};
@@ -36,7 +35,7 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 
 /// Draws a text layer; `paint.matrix` maps layer px to canvas px.
 ///
-/// [`render_text_layer`] paints the background box, strokes, fill and decorations into one
+/// [`nade_text_render::render_text_layer`] paints the background box, strokes, fill and decorations into one
 /// tight premultiplied offscreen covering just the visible part of the text, which is then
 /// blended onto the canvas once with `paint.opacity` and `paint.blend`. Overlapping glyphs,
 /// strokes and boxes therefore never darken each other when the layer is semi-transparent or

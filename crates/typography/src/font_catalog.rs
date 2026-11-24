@@ -1402,16 +1402,14 @@ mod tests {
 			document.default_style.font_size = 64.0;
 			let evaluated = document.evaluate(0.0);
 			let layout = crate::layout::layout_text(&evaluated, catalog);
-			// Either it is flagged missing, or it draws ink.
-			let ink: f32 = crate::rasterizer::render_text_layer(
-				&layout,
-				&evaluated,
-				&nade_core::Affine::translate(64.0, 64.0),
-				[128, 128],
-			)
-			.map_or(0.0, |layer| layer.pixels.iter().map(|pixel| pixel[3]).sum());
+			// Either it is flagged missing, or it has an outline to draw.
+			let has_ink = layout
+				.glyphs
+				.iter()
+				.filter_map(crate::layout::glyph_ink_bounds)
+				.any(|bounds| !bounds.is_empty());
 			assert!(
-				layout.has_missing_font || ink > 1.0,
+				layout.has_missing_font || has_ink,
 				"{ch}: invisible but not flagged missing"
 			);
 			assert_eq!(layout.has_missing_font, resolved.is_none(), "{ch}");

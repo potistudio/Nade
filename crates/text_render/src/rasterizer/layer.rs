@@ -67,7 +67,7 @@
 //! [`GlyphMaskCache`] across frames; glyphs too big to cache are rasterized directly, clipped. The caller composites
 //! the finished layer onto its canvas once, with the layer opacity and blend mode.
 //!
-//! **Animators** ([`EvaluatedText::animators`], see [`crate::animator`]) are evaluated once per
+//! **Animators** ([`EvaluatedText::animators`], see [`nade_typography::animator`]) are evaluated once per
 //! cluster; without any, nothing is evaluated and every glyph takes the static fast path. With
 //! them, every glyph is drawn with its animated
 //! [`GlyphEvalTransform::glyph_transform`] (the outline is re-baked at the animated scale, so
@@ -87,20 +87,22 @@
 //! Decorations follow their clusters (span and block offset through the animated matrix) and
 //! fade with them; background boxes stay static, like the layout box the gizmos show.
 //!
-//! [`TextBackground`]: crate::model::appearance::TextBackground
-//! [`TextAppearance::strokes`]: crate::model::appearance::TextAppearance::strokes
+//! [`TextBackground`]: nade_typography::model::appearance::TextBackground
+//! [`TextAppearance::strokes`]: nade_typography::model::appearance::TextAppearance::strokes
 
 use nade_core::Affine;
 
 use super::shader::{Shader, premultiply};
 use super::shape::{ScreenMap, box_coverage, canvas_bounds};
 use super::{GlyphShape, PreparedGlyph, RasterBuffers, intersect, pixel_rect};
-use crate::animator::{GlyphEvalTransform, evaluate_cluster_animators};
 use crate::cache::GlyphMaskCache;
-use crate::layout::{LaidOutCluster, LaidOutGlyph, Rect, TextLayout};
-use crate::model::appearance::{BackgroundScope, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition};
-use crate::model::document::EvaluatedText;
-use crate::model::paragraph::BoxMode;
+use nade_typography::animator::{GlyphEvalTransform, evaluate_cluster_animators};
+use nade_typography::layout::{LaidOutCluster, LaidOutGlyph, Rect, TextLayout};
+use nade_typography::model::appearance::{
+	BackgroundScope, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition,
+};
+use nade_typography::model::document::EvaluatedText;
+use nade_typography::model::paragraph::BoxMode;
 
 /// Underline center below the baseline, in em.
 const UNDERLINE_OFFSET_EM: f32 = 0.12;
@@ -448,7 +450,7 @@ pub fn render_text_layer_cached(
 
 /// One stroke of [`TextAppearance::strokes`], ready for the stroke passes.
 ///
-/// [`TextAppearance::strokes`]: crate::model::appearance::TextAppearance::strokes
+/// [`TextAppearance::strokes`]: nade_typography::model::appearance::TextAppearance::strokes
 struct StrokePass {
 	position: StrokePosition,
 	/// Straight RGBA.
@@ -1246,8 +1248,8 @@ fn background_boxes(layout: &TextLayout, evaluated: &EvaluatedText) -> Vec<Rect>
 /// neighbors too, so a gap is only decorated between visible characters). Clusters merge only
 /// with equal opacity and block offset; fully transparent clusters are not decorated.
 ///
-/// [`TextDecoration::thickness`]: crate::model::style::TextDecoration::thickness
-/// [`TextDecoration::color`]: crate::model::style::TextDecoration::color
+/// [`TextDecoration::thickness`]: nade_typography::model::style::TextDecoration::thickness
+/// [`TextDecoration::color`]: nade_typography::model::style::TextDecoration::color
 fn decoration_segments(
 	layout: &TextLayout,
 	base: &Shader,
@@ -1435,14 +1437,14 @@ fn decoration_segments(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::font_catalog::FontCatalog;
-	use crate::layout::layout_text;
-	use crate::model::appearance::{
+	use nade_typography::font_catalog::FontCatalog;
+	use nade_typography::layout::layout_text;
+	use nade_typography::model::appearance::{
 		BLACK, FillStyle, GradientStop, StrokeJoin, TextAppearance, TextBackground, TextStroke, WHITE,
 	};
-	use crate::model::document::TextDocument;
-	use crate::model::paragraph::{LineHeightMode, OverflowMode, WritingMode};
-	use crate::model::style::TextDecoration;
+	use nade_typography::model::document::TextDocument;
+	use nade_typography::model::paragraph::{LineHeightMode, OverflowMode, WritingMode};
+	use nade_typography::model::style::TextDecoration;
 
 	const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 	const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -1504,7 +1506,7 @@ mod tests {
 	/// Middle row of the first glyph's ink and the `[first, last]` opaque columns of its stem.
 	fn stem(rendered: &Rendered) -> (i32, i32, i32) {
 		let glyph = &rendered.layout.glyphs[0];
-		let ink = crate::layout::glyph_ink_bounds(glyph).unwrap();
+		let ink = nade_typography::layout::glyph_ink_bounds(glyph).unwrap();
 		let [_, y] = rendered.canvas(ink.center());
 		let row = rendered.row(y, 0.5);
 		let first = row[0];
@@ -1765,7 +1767,7 @@ mod tests {
 			document.default_style.faux_bold = 1.0;
 			let rendered = render(&document, 400);
 			let glyph = &rendered.layout.glyphs[0];
-			let ink = crate::layout::glyph_ink_bounds(glyph).unwrap();
+			let ink = nade_typography::layout::glyph_ink_bounds(glyph).unwrap();
 			let [center_x, center_y] = rendered.canvas(ink.center());
 			let [left, top, _, _] = rendered.layer.rect();
 			let across = stroke_run(&rendered, [left, center_y], [1, 0]);
@@ -1799,7 +1801,7 @@ mod tests {
 		let scale = shrunk.layout.shrink_scale;
 		assert!(scale < 0.75, "{scale}");
 		let glyph = &shrunk.layout.glyphs[0];
-		let ink = crate::layout::glyph_ink_bounds(glyph).unwrap();
+		let ink = nade_typography::layout::glyph_ink_bounds(glyph).unwrap();
 		let [_, y] = shrunk.canvas(ink.center());
 		let [x, _] = shrunk.canvas([ink.min_x - 20.0, 0.0]);
 		let across = stroke_run(&shrunk, [x, y], [1, 0]) as f32;
@@ -1987,7 +1989,7 @@ mod tests {
 
 	/// Opaque fill pixels of glyph `index` on its ink's middle row, left to right.
 	fn glyph_row(rendered: &Rendered, index: usize) -> Vec<[f32; 4]> {
-		let ink = crate::layout::glyph_ink_bounds(&rendered.layout.glyphs[index]).unwrap();
+		let ink = nade_typography::layout::glyph_ink_bounds(&rendered.layout.glyphs[index]).unwrap();
 		let [x0, y] = rendered.canvas([ink.min_x, ink.center()[1]]);
 		let [x1, _] = rendered.canvas([ink.max_x, ink.center()[1]]);
 		(x0..=x1)
@@ -2076,10 +2078,10 @@ mod tests {
 				..TextAppearance::default()
 			},
 		);
-		document.spans.push(crate::model::rich_text::StyleSpan::new(
+		document.spans.push(nade_typography::model::rich_text::StyleSpan::new(
 			1,
 			2,
-			crate::model::style::CharacterStylePatch {
+			nade_typography::model::style::CharacterStylePatch {
 				fill_color: Some(GREEN),
 				..Default::default()
 			},
@@ -2306,5 +2308,23 @@ mod tests {
 		let center = rendered.layout.layout_bounds.center();
 		let [x, y] = rendered.canvas(center);
 		assert_eq!(rendered.at(x, y), BLUE);
+	}
+
+	#[test]
+	fn every_builtin_preset_renders() {
+		for preset in nade_typography::builtin_presets() {
+			let mut document = TextDocument::new("Subtitle 字幕 123");
+			preset.apply_to(&mut document);
+			let evaluated = document.evaluate(0.0);
+			let layout = layout_text(&evaluated, &FontCatalog::with_bundled_only());
+			let center = layout.layout_bounds.center();
+			let matrix = Affine::translate((256.0 - center[0]).round(), (256.0 - center[1]).round());
+			let layer = render_text_layer(&layout, &evaluated, &matrix, [512, 512]).expect("renders");
+			assert!(
+				layer.pixels.iter().any(|pixel| pixel[3] > 0.01),
+				"{} renders visible pixels",
+				preset.name
+			);
+		}
 	}
 }

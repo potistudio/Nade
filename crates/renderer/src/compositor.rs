@@ -3,7 +3,8 @@
 use image::{ImageBuffer, Rgba, RgbaImage};
 use nade_core::{Affine, BlendMode};
 use nade_media::{MediaCache, Picture};
-use nade_typography::{CacheStats, GlyphMaskCache, TextLayoutCache};
+use nade_text_render::GlyphMaskCache;
+use nade_typography::{CacheStats, TextLayoutCache};
 use rayon::prelude::*;
 
 use crate::scene::{LayerKind, Scene, SceneLayer};

@@ -1,7 +1,7 @@
 //! Per-pixel evaluation of [`FillStyle`]s (solid, linear and radial gradients).
 
-use crate::layout::Rect;
-use crate::model::appearance::{FillStyle, GradientScope, GradientStop, WHITE};
+use nade_typography::layout::Rect;
+use nade_typography::model::appearance::{FillStyle, GradientScope, GradientStop, WHITE};
 
 /// Entries of a gradient lookup table.
 const LUT_SIZE: usize = 1024;
@@ -154,7 +154,7 @@ fn bake(stops: &[GradientStop]) -> Vec<[f32; 4]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::appearance::BLACK;
+	use nade_typography::model::appearance::BLACK;
 
 	#[test]
 	fn linear_gradient_runs_across_the_bounds() {

@@ -2526,19 +2526,24 @@ mod tests {
 					&& clip.expand(0.01).contains([bounds.max_x, bounds.max_y]),
 				"{mode:?}: {bounds:?} outside {clip:?}"
 			);
-			// And it renders with ink.
-			let evaluated = document.evaluate(0.0);
-			let size = 1200_u32;
-			let center = clipped.layout_bounds.center();
-			let matrix = Affine::translate(size as f32 * 0.5 - center[0], size as f32 * 0.5 - center[1]);
-			let layer = crate::rasterizer::render_text_layer(&clipped, &evaluated, &matrix, [size, size]).unwrap();
-			let [x0, y0] = matrix.apply([bounds.min_x, bounds.min_y]);
-			let [x1, y1] = matrix.apply([bounds.max_x, bounds.max_y]);
-			let ink: f32 = (y0 as i32..y1 as i32)
-				.flat_map(|y| (x0 as i32..x1 as i32).map(move |x| [x, y]))
-				.map(|[x, y]| layer.pixel(x, y)[3])
-				.sum();
-			assert!(ink > 10.0, "{mode:?}: 。 is invisible ({ink})");
+			// And it has an outline inside the clip.
+			let index = clipped
+				.clusters
+				.iter()
+				.position(|cluster| std::ptr::eq(cluster, mark))
+				.unwrap();
+			let ink = clipped
+				.glyphs
+				.iter()
+				.filter(|glyph| glyph.cluster_index == index)
+				.filter_map(glyph_ink_bounds)
+				.next()
+				.expect("。 has ink");
+			assert!(!ink.is_empty(), "{mode:?}: 。 is invisible");
+			assert!(
+				clip.expand(0.01).contains(ink.center()),
+				"{mode:?}: {ink:?} outside {clip:?}"
+			);
 		}
 	}
 

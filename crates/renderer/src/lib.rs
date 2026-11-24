@@ -168,7 +168,7 @@ pub fn render_objects<'a>(
 				&document.evaluate(time),
 				&paint,
 				nade_typography::TextLayoutCache::global(),
-				nade_typography::GlyphMaskCache::global(),
+				nade_text_render::GlyphMaskCache::global(),
 			);
 		}
 	}

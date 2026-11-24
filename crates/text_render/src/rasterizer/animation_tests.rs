@@ -3,16 +3,16 @@
 use nade_core::Affine;
 
 use super::layer::{TextLayer, render_text_layer};
-use crate::animator::TextAnimatorPreset;
-use crate::font_catalog::FontCatalog;
-use crate::layout::{Rect, TextLayout, glyph_ink_bounds, layout_text};
-use crate::model::animation::TextAnimator;
-use crate::model::appearance::{
+use nade_typography::animator::TextAnimatorPreset;
+use nade_typography::font_catalog::FontCatalog;
+use nade_typography::layout::{Rect, TextLayout, glyph_ink_bounds, layout_text};
+use nade_typography::model::animation::TextAnimator;
+use nade_typography::model::appearance::{
 	BackgroundScope, FillStyle, GradientScope, GradientStop, PaintOrder, StrokeJoin, StrokePosition, TextAppearance,
 	TextBackground, TextStroke, WHITE,
 };
-use crate::model::document::TextDocument;
-use crate::model::paragraph::WritingMode;
+use nade_typography::model::document::TextDocument;
+use nade_typography::model::paragraph::WritingMode;
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -298,7 +298,7 @@ fn fade_up_rises_into_place() {
 fn fade_up_glyphs_below_the_layout_box_are_not_clipped() {
 	let mut text = document("HHHH", 64.0);
 	text.add_animator(TextAnimator {
-		properties: crate::model::animation::AnimatorProperties {
+		properties: nade_typography::model::animation::AnimatorProperties {
 			position: [0.0, 40.0],
 			opacity: Some(0.6),
 			..Default::default()
@@ -721,7 +721,7 @@ fn zero_width_drop_stroke_draws_no_silhouette_for_unwidened_glyphs() {
 
 #[test]
 fn shrink_to_fit_scales_stroke_offsets_and_animated_widths() {
-	use crate::model::paragraph::{BoxMode, OverflowMode};
+	use nade_typography::model::paragraph::{BoxMode, OverflowMode};
 	let shrunk = |text: &str| {
 		let mut document = document(text, 160.0);
 		document.paragraph.box_mode = BoxMode::Area {

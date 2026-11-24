@@ -6,7 +6,7 @@
 
 use nade_core::Affine;
 
-use crate::layout::Rect;
+use nade_typography::layout::Rect;
 
 /// Superellipse exponent of rounded corners: `|x|ⁿ + |y|ⁿ = rⁿ`. `n = 2` is a circular arc;
 /// `n = 4` meets the straight edges with zero curvature (continuous curvature, squircle-like),

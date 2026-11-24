@@ -17,7 +17,7 @@ lto = true
 
 # 未最適化のピクセル・グリフ処理はプレビューを実時間で回すには遅すぎる。
 # 依存クレートは一度ビルドすれば使い回せるのでフル最適化し、自前クレートは
-# ピクセルループを持つ nade_renderer / nade_effects のみ最適化して他はコンパイル速度を優先する。
+# ピクセル・グリフループを持つクレートのみ最適化して他はコンパイル速度を優先する。
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
@@ -32,6 +32,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.nade_typography]
+opt-level = 3
+
+[profile.dev.package.nade_text_render]
 opt-level = 3
 
 [workspace.lints.clippy]
@@ -60,6 +63,7 @@ nade_inspector_panel = { path = "crates/inspector_panel" }
 nade_media = { path = "crates/media" }
 nade_operators = { path = "crates/operators" }
 nade_timeline_panel = { path = "crates/timeline_panel" }
+nade_text_render = { path = "crates/text_render" }
 nade_typography = { path = "crates/typography" }
 nade_viewer_panel = { path = "crates/viewer_panel" }
 serde = { version = "1.0.229", features = ["derive"] }

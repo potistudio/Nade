@@ -3276,8 +3276,19 @@ dependencies = [
  "nade_effects",
  "nade_encoder",
  "nade_media",
+ "nade_text_render",
  "nade_typography",
  "rayon",
+]
+
+[[package]]
+name = "nade_text_render"
+version = "0.0.1"
+dependencies = [
+ "nade_core",
+ "nade_typography",
+ "skrifa 0.44.0",
+ "zeno",
 ]
 
 [[package]]
@@ -3305,7 +3316,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
- "zeno",
 ]
 
 [[package]]

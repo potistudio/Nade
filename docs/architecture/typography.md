@@ -20,12 +20,13 @@
 
 ### 1.2 `nade_typography` の役割と依存グラフ
 
-`nade_typography` は描画バックエンド（`image`, `wgpu`, `iced`）およびタイムライン/プロジェクト構造（`nade_domain`）に一切依存しない純粋な組版・モデル・評価・ラスタライズ・キャッシュクレートである。
+`nade_typography` は描画バックエンド（`image`, `wgpu`, `iced`）およびタイムライン/プロジェクト構造（`nade_domain`）に一切依存しない純粋な組版・モデル・評価・レイアウトキャッシュクレートである。グリフのラスタライズとテキストレイヤーの合成は `nade_text_render` が担う（[text-rendering.md](text-rendering.md)）。
 
 ```mermaid
 flowchart TD
   nade_core["nade_core<br/>(AnimationCurve, Affine, AssetId, Transform)"]
-  nade_typography["nade_typography<br/>(model, FontCatalog, shaper, layout,<br/>animator, rasterizer, cache, interactive, srt)"]
+  nade_typography["nade_typography<br/>(model, FontCatalog, shaper, layout,<br/>animator, cache, lru, interactive, srt)"]
+  nade_text_render["nade_text_render<br/>(rasterizer, GlyphMaskCache)"]
   nade_domain["nade_domain<br/>(InstanceContent::Text, TextWire v2→v3,<br/>InstanceKey::Text)"]
   nade_effects["nade_effects<br/>(Surface, apply_stack)"]
   nade_renderer["nade_renderer<br/>(Scene, Compositor, text.rs アダプタ)"]
@@ -36,6 +37,8 @@ flowchart TD
   nade_core --> nade_domain
   nade_typography --> nade_domain
   nade_domain --> nade_renderer
+  nade_typography --> nade_text_render
+  nade_text_render --> nade_renderer
   nade_typography --> nade_renderer
   nade_effects --> nade_renderer
   nade_typography --> nade_panels
@@ -50,9 +53,10 @@ flowchart TD
 | クレート | タイポグラフィにおける責務 |
 | --- | --- |
 | `nade_core` | `AnimationCurve`, `Keyframe`, `Interpolation`, `Affine`, `BlendMode`, `AssetId`, `Transform` など汎用プリミティブの提供（デシリアライズ正規化・非有限値ガード、レガシー `TextObject` 互換型を含む） |
-| `nade_typography` | データモデル定義 (`model/*`, overflow-safe `next_free_id`)、`EvaluatedText` 評価、`FontCatalog`（OS 管理読み取り専用システムフォントかつ `>= 16 MiB` のみ `memmap2`、その他はヒープ読込）、段落単位 BiDi (`ParagraphBidi`) / UAX #14 禁則 / シェーピング (`shaper`)、論理軸レイアウト (`layout_text`, `TextLayout`)、アニメーター計算 (`evaluate_animators`, `animate_layout`)、オフスクリーン 5 パス＋高速パスラスタライズ (`rasterizer::{render_text_layer, render_text_layer_cached, TextLayer}`)、Bounded LRU キャッシュ (`cache::{TextLayoutCache, GlyphMaskCache}` + アウトラインキャッシュ)、インタラクティブ幾何 (`interactive::{Caret, CaretAffinity, hit_test_caret, caret_segment_for, selection_rects, move_caret, hit_test, caret_segment, move_cursor}`)、SRT パーサ＆コンバータ (`srt::{parse_srt, is_valid_cue, cues_to_clips, cues_to_source_text_document}`) |
+| `nade_typography` | データモデル定義 (`model/*`, overflow-safe `next_free_id`)、`EvaluatedText` 評価、`FontCatalog`（OS 管理読み取り専用システムフォントかつ `>= 16 MiB` のみ `memmap2`、その他はヒープ読込）、段落単位 BiDi (`ParagraphBidi`) / UAX #14 禁則 / シェーピング (`shaper`)、論理軸レイアウト (`layout_text`, `TextLayout`)、アニメーター計算 (`evaluate_animators`, `animate_layout`)、Bounded LRU キャッシュ (`cache::TextLayoutCache`、汎用 `lru::Lru`)、インタラクティブ幾何 (`interactive::{Caret, CaretAffinity, hit_test_caret, caret_segment_for, selection_rects, move_caret, hit_test, caret_segment, move_cursor}`)、SRT パーサ＆コンバータ (`srt::{parse_srt, is_valid_cue, cues_to_clips, cues_to_source_text_document}`) |
 | `nade_domain` | `InstanceContent::Text(Box<TextDocument>)` の保持、`TextWire` による v2/v3 互換デシリアライズ（空 `{}`・未知キーのみオブジェクト拒否）、`InstanceKey::Text(TextKeyRef)` によるキーハンドル管理、`Instance::{move_to, key_times, keys_at, move_key, easy_ease, split_at}` のテキストへの伝播、`Project::open` の `MAX_PROJECT_NODES` 上限検証 |
-| `nade_renderer` | `Scene::from_composition` で `LayerKind::Text(Box<EvaluatedText>)` を構築。`Compositor` が `TextLayoutCache` と `GlyphMaskCache` を所有し、`src/text.rs` が薄いアダプタ（`draw_text`, `blend_onto`, `measure_text_document`, `measure_text`）として `nade_typography::render_text_layer_cached` の `TextLayer` を `paint.opacity` / `paint.blend` で合成 |
+| `nade_text_render` | オフスクリーン 5 パス＋高速パスラスタライズ (`rasterizer::{render_text_layer, render_text_layer_cached, TextLayer}`)、グリフマスク / アウトラインの Bounded LRU (`cache::GlyphMaskCache`) |
+| `nade_renderer` | `Scene::from_composition` で `LayerKind::Text(Box<EvaluatedText>)` を構築。`Compositor` が `TextLayoutCache` と `GlyphMaskCache` を所有し、`src/text.rs` が薄いアダプタ（`draw_text`, `blend_onto`, `measure_text_document`, `measure_text`）として `nade_text_render::render_text_layer_cached` の `TextLayer` を `paint.opacity` / `paint.blend` で合成 |
 | `nade_viewer_panel` | `InlineTextOverlay` 描画（点線編集枠、エリアリサイズハンドル、選択ハイライト、IME プリエディット下線、キャレット）、`InputMethodArea`（`CaretGeometry` により `requests_ime` 時のみ `shell.request_input_method` を呼出し） |
 | `nade_inspector_panel` | 文字・段落・スパン・アピアランス・アニメーター・プリセット UI（`view/sections/{text, text_appearance, text_animators}.rs`, `presets.rs`）、`NumberField` による `Event::InputMethod` 捕捉・全角数値変換、スパン/カーニング保持 `SetText` |
 | `nade_timeline_panel` / `nade_curve_editor_panel` | **実装済み**: `nade_timeline_panel` は `Instance::key_times()` 経由でテキストカーブ・`SourceTextTrack`・`TextAnimator` の全キーをひし形表示し、`InstanceKey::Text(TextKeyRef)` でドラッグ移動可能。<br/>**将来スコープ**: `nade_curve_editor_panel` のテキストチャンネル別ベジェカーブ編集 UI（現在は `TransformProperty` のみ対応）、およびタイムライン上の Hold キー専用四角アイコン表示 |
@@ -91,7 +95,7 @@ flowchart LR
   Layout["TextLayout<br/>(lines, clusters, glyphs,<br/>layout_bounds, clip_rect)"]
   AnimEval["evaluate_animators /<br/>evaluate_cluster_animators /<br/>animate_layout"]
   UI["Viewer / InlineTextEdit<br/>(hit_test_caret, caret_segment_for,<br/>selection_rects, move_caret, InputMethodArea)"]
-  Raster["nade_typography::rasterizer<br/>render_text_layer_cached<br/>(GlyphMaskCache + 高速パス/3領域 5パス合成)"]
+  Raster["nade_text_render::rasterizer<br/>render_text_layer_cached<br/>(GlyphMaskCache + 高速パス/3領域 5パス合成)"]
   Adapter["nade_renderer::text::draw_text<br/>(blend_onto → Compositor)"]
 
   Doc --> Eval --> EvText
@@ -498,7 +502,7 @@ pub enum InstanceContent {
 
 ### 4.1 オフスクリーン多パス合成と 3 領域合成の原理
 
-1 文字ずつキャンバスへ直接塗る方式では、負のトラッキングや合字で隣接文字のストロークが前の文字の塗りを侵食し、半透明文字・半透明ストロークでは重複部が濃く変色する。これを根本解決するため、`nade_typography::rasterizer::render_text_layer`（および `render_text_layer_cached`）は、レイヤーが触れ得る最小キャンバス領域（クリップ適用後）の **Premultiplied RGBA (`Vec<[f32; 4]>`) オフスクリーンバッファ `TextLayer`** 上で以下の 5 パス合成を実行する。なお、グリフおよびストロークの全作業バッファは背景ボックス余白を含まない **最小インク部分矩形 `glyph_rect`（`GlyphTarget`、`GlyphTarget::for_each` で除算/剰余なしの行優先走査）** に限定され、`backdrop` 退避バッファは一切確保しない。**ストローク無し（`self.strokes.is_empty()`）時は `outside` / `inside` バッファも確保せず `layer.pixels` へ直接塗りを合成する高速パス** を通る。
+1 文字ずつキャンバスへ直接塗る方式では、負のトラッキングや合字で隣接文字のストロークが前の文字の塗りを侵食し、半透明文字・半透明ストロークでは重複部が濃く変色する。これを根本解決するため、`nade_text_render::rasterizer::render_text_layer`（および `render_text_layer_cached`）は、レイヤーが触れ得る最小キャンバス領域（クリップ適用後）の **Premultiplied RGBA (`Vec<[f32; 4]>`) オフスクリーンバッファ `TextLayer`** 上で以下の 5 パス合成を実行する。なお、グリフおよびストロークの全作業バッファは背景ボックス余白を含まない **最小インク部分矩形 `glyph_rect`（`GlyphTarget`、`GlyphTarget::for_each` で除算/剰余なしの行優先走査）** に限定され、`backdrop` 退避バッファは一切確保しない。**ストローク無し（`self.strokes.is_empty()`）時は `outside` / `inside` バッファも確保せず `layer.pixels` へ直接塗りを合成する高速パス** を通る。
 
 ```mermaid
 flowchart TD
@@ -521,7 +525,7 @@ flowchart TD
 #### 半透明境界のハロ（edge halo）とフェード時抜落ち・滲みを防ぐ 3 領域合成 `(p, q, 1 - p - q)`
 
 従来の「ストロークから塗りを差し引く `S * (1 - F)` の上から塗りを `SourceOver` する」単純法では、完全不透明の塗りと完全不透明の `Outside` ストロークの境界（半カバーピクセル `p = 0.5`）においてアルファが `1 - p(1 - p) = 0.75` に落ち込み、25% の暗い/薄い縁ハロが発生していた。
-実装（`crates/typography/src/rasterizer/layer.rs`）ではこれを完全に解消し、さらに背景 `backdrop` バッファのコピーも不要にするため、各ピクセルを不透明度で重み付けした **3 つの排反部分 `(p, q, 1 - p - q)`**――**グリフ部 `p = part[i] = max_g(o_g * m_g)`**、**ストローク部 `q <= 1 - p`**、**背景部 `1 - p - q`**――として扱い、`outside` (`O`) と `inside` (`I`) の双方を透明 `[0.0; 4]` 上に合成して、最後に未変更の `layer.pixels`（背景 `D`）と混合している（文字ごとの `GlyphFillMask` / `fill_masks` および `StrokeLayer` 列挙型は廃止され、`StrokeBuffers` が `faded: bool` で単一管理する）。
+実装（`crates/text_render/src/rasterizer/layer.rs`）ではこれを完全に解消し、さらに背景 `backdrop` バッファのコピーも不要にするため、各ピクセルを不透明度で重み付けした **3 つの排反部分 `(p, q, 1 - p - q)`**――**グリフ部 `p = part[i] = max_g(o_g * m_g)`**、**ストローク部 `q <= 1 - p`**、**背景部 `1 - p - q`**――として扱い、`outside` (`O`) と `inside` (`I`) の双方を透明 `[0.0; 4]` 上に合成して、最後に未変更の `layer.pixels`（背景 `D`）と混合している（文字ごとの `GlyphFillMask` / `fill_masks` および `StrokeLayer` 列挙型は廃止され、`StrokeBuffers` が `faded: bool` で単一管理する）。
 
 1. 全グリフのフェード済み塗りカバレッジを `p = part[i] = max_g(o_g * m_g)` へ max 統合する。
 2. `outside` (`O`) と `inside` (`I`) はともに透明 `[0.0; 4]` で確保し、Pass 1 完了時点の `layer.pixels` は背景 `D` として最後の合成まで手を加えず保持する（`backdrop` 退避バッファは不要）。
@@ -797,7 +801,7 @@ pub struct TextAnimator {
    - **キャッシュキー (`LayoutCacheKey`)**: `catalog.id()` と `EvaluatedText` のレイアウト影響フィールド（`text`, `default_style`, `spans`, `kerning_overrides`, `paragraph`）の正規化バイト列（浮動小数は `-0.0` → `+0.0` および NaN を単一ビット列へ正規化する `canonical_bits` で厳密比較）。
    - `time`, `appearance`（グラデーション/ストローク/座布団）, `animators` をキーに含めないため、レイヤー移動・回転・不透明度変更・ストローク色アニメーション・テキストアニメーター再生中も **L2 キャッシュがヒットし再シェーピングしない**。
    - 上限: **`DEFAULT_LAYOUT_CACHE_ENTRIES = 256`** エントリ、**`DEFAULT_LAYOUT_CACHE_BYTES = 32 MiB`**（`32 << 20`）。メモリ予算は `layout_bytes(&layout)` に加えて **`layout_key_bytes(&key)`**（スロットと索引の 2 箇所で保持する `LayoutCacheKey` のヒープ長 `2 * (size_of::<LayoutCacheKey>() + key.data.len())`）も計上する。`Compositor` ごとに専用インスタンスを持ち、UI 計測用には `TextLayoutCache::global()` を使用する。
-3. **L3 `GlyphMaskCache` (`nade_typography::cache`)**:
+3. **L3 `GlyphMaskCache` (`nade_text_render::cache`)**:
    - **2 系統の LRU**:
      - `outlines` (`OutlineKey`: `FaceKey` + `glyph_id` + `render_size` + `glyph_linear` + `variations`): デコード済み `GlyphOutline` を保持。上限 `2048` エントリ、マスク予算の 1/4（デフォルト **8 MiB**）。
      - `masks` (`GlyphMaskKey`: `OutlineKey` + `residual_linear` + `MaskStyleKey` + **`phase: [u8; 2]`**): ラスタライズ済み `GlyphMask` を保持。上限 **`DEFAULT_GLYPH_MASK_ENTRIES = 2048`** エントリ、**`DEFAULT_GLYPH_MASK_BYTES = 32 MiB`**（`32 << 20`）。

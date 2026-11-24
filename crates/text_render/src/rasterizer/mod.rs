@@ -25,11 +25,12 @@ use zeno::{Command, Fill, Join, Mask, Point, Stroke, Style, Transform};
 
 use nade_core::Affine;
 
-use crate::cache::{GlyphMaskCache, GlyphMaskKey, MAX_CACHED_MASK_BYTES, MaskStyleKey, OutlineKey, canonical_bits};
-use crate::layout::{LaidOutGlyph, Rect, TextLayout};
-use crate::model::appearance::StrokeJoin;
-use crate::model::document::EvaluatedText;
-use crate::shaper::skrifa_location;
+use crate::cache::{GlyphMaskCache, GlyphMaskKey, MAX_CACHED_MASK_BYTES, MaskStyleKey, OutlineKey};
+use nade_typography::layout::{LaidOutGlyph, Rect, TextLayout};
+use nade_typography::lru::canonical_bits;
+use nade_typography::model::appearance::StrokeJoin;
+use nade_typography::model::document::EvaluatedText;
+use nade_typography::shaper::skrifa_location;
 
 #[cfg(test)]
 mod animation_tests;
@@ -137,7 +138,6 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 	let font = glyph.font_ref()?;
 	let location = skrifa_location(&font, &glyph.variations);
 	let outline = font.outline_glyphs().get(GlyphId::new(glyph.glyph_id))?;
-	crate::layout::note_outline_read();
 	let mut pen = CommandPen::default();
 	outline
 		.draw(DrawSettings::unhinted(Size::new(size), &location), &mut pen)
@@ -303,7 +303,7 @@ impl PreparedGlyph {
 	}
 
 	/// Like [`Self::new`], drawn with `transform` (glyph outline → layer px, e.g. an animated
-	/// [`crate::GlyphEvalTransform::glyph_transform`]) instead of the glyph's own
+	/// [`nade_typography::GlyphEvalTransform::glyph_transform`]) instead of the glyph's own
 	/// [`LaidOutGlyph::local_transform`]. Stroke widths and faux bold scale with whatever
 	/// `transform` adds to the glyph's own scale.
 	pub(crate) fn with_transform(
@@ -793,10 +793,10 @@ impl OutlinePen for CommandPen {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::font_catalog::FontCatalog;
-	use crate::layout::layout_text;
-	use crate::model::appearance::TextStroke;
-	use crate::model::document::TextDocument;
+	use nade_typography::font_catalog::FontCatalog;
+	use nade_typography::layout::layout_text;
+	use nade_typography::model::appearance::TextStroke;
+	use nade_typography::model::document::TextDocument;
 
 	fn glyph_a() -> LaidOutGlyph {
 		let catalog = FontCatalog::with_bundled_only();
@@ -955,8 +955,8 @@ mod tests {
 
 	#[test]
 	fn stroke_width_is_uniform_under_glyph_scale_and_tate_chu_yoko() {
-		use crate::layout::GlyphOrientation;
-		use crate::model::paragraph::WritingMode;
+		use nade_typography::layout::GlyphOrientation;
+		use nade_typography::model::paragraph::WritingMode;
 		let stroke = MaskStyle::Stroke {
 			width: 6.0,
 			join: StrokeJoin::Round,
@@ -1107,8 +1107,8 @@ mod tests {
 
 	#[test]
 	fn vertical_text_with_tate_chu_yoko_renders() {
-		use crate::layout::GlyphOrientation;
-		use crate::model::paragraph::WritingMode;
+		use nade_typography::layout::GlyphOrientation;
+		use nade_typography::model::paragraph::WritingMode;
 		let catalog = FontCatalog::with_bundled_only();
 		let mut document = TextDocument::new("ab 12 cd");
 		document.paragraph.writing_mode = WritingMode::VerticalRl;

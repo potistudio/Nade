@@ -6,15 +6,16 @@ use std::sync::OnceLock;
 use nade_core::Affine;
 
 use super::layer::{render_text_layer, render_text_layer_cached};
-use crate::animator::TextAnimatorPreset;
-use crate::cache::{GlyphMaskCache, MAX_CACHED_MASK_BYTES, TextLayoutCache};
-use crate::font_catalog::FontCatalog;
-use crate::layout::layout_text;
-use crate::model::appearance::{
+use crate::cache::{GlyphMaskCache, MAX_CACHED_MASK_BYTES};
+use nade_typography::TextLayoutCache;
+use nade_typography::animator::TextAnimatorPreset;
+use nade_typography::font_catalog::FontCatalog;
+use nade_typography::layout::layout_text;
+use nade_typography::model::appearance::{
 	BackgroundScope, FillStyle, GradientScope, GradientStop, StrokeJoin, StrokePosition, TextBackground, TextStroke,
 };
-use crate::model::document::TextDocument;
-use crate::model::paragraph::WritingMode;
+use nade_typography::model::document::TextDocument;
+use nade_typography::model::paragraph::WritingMode;
 
 const CANVAS: [u32; 2] = [480, 320];
 
