@@ -58,7 +58,7 @@ flowchart TD
 | `nade_text_render` | オフスクリーン 5 パス＋高速パスラスタライズ (`rasterizer::{render_text_layer, render_text_layer_cached, TextLayer}`)、グリフマスク / アウトラインの Bounded LRU (`cache::GlyphMaskCache`) |
 | `nade_renderer` | `Scene::from_composition` で `LayerKind::Text(Box<EvaluatedText>)` を構築。`Compositor` が `TextLayoutCache` と `GlyphMaskCache` を所有し、`src/text.rs` が薄いアダプタ（`draw_text`, `blend_onto`, `measure_text_document`, `measure_text`）として `nade_text_render::render_text_layer_cached` の `TextLayer` を `paint.opacity` / `paint.blend` で合成 |
 | `nade_viewer_panel` | `InlineTextOverlay` 描画（点線編集枠、エリアリサイズハンドル、選択ハイライト、IME プリエディット下線、キャレット）、`InputMethodArea`（`CaretGeometry` により `requests_ime` 時のみ `shell.request_input_method` を呼出し） |
-| `nade_inspector_panel` | 文字・段落・スパン・アピアランス・アニメーター・プリセット UI（`view/sections/{text, text_appearance, text_animators}.rs`, `presets.rs`）、`NumberField` による `Event::InputMethod` 捕捉・全角数値変換、スパン/カーニング保持 `SetText` |
+| `nade_inspector_panel` | 文字・段落・スパン・アピアランス・アニメーター UI（`view/sections/{text, text_appearance, text_animators}.rs`）、`NumberField` による `Event::InputMethod` 捕捉・全角数値変換、スパン/カーニング保持 `SetText` |
 | `nade_timeline_panel` / `nade_curve_editor_panel` | **実装済み**: `nade_timeline_panel` は `Instance::key_times()` 経由でテキストカーブ・`SourceTextTrack`・`TextAnimator` の全キーをひし形表示し、`InstanceKey::Text(TextKeyRef)` でドラッグ移動可能。<br/>**将来スコープ**: `nade_curve_editor_panel` のテキストチャンネル別ベジェカーブ編集 UI（現在は `TransformProperty` のみ対応）、およびタイムライン上の Hold キー専用四角アイコン表示 |
 | `nade` | `InlineTextEdit` (`crates/nade/src/inline_text.rs`) によるキーマップ・BiDi アフィニティ・パネルフォーカス (`PanelSystem::focus_content`, `viewer_focused && !ime_suspended`, `route_input_method`, `handle_key_press` の非ショートカット限定 `ime_suspended` 解除 & `(edit.caret(), edit.anchor)` 移動検出) 連動 IME 合成・グローバルショートカット抑止、`History::checkpoint_coalesced` による 600ms 窓での Undo 結合（無変化バースト破棄・`EditorAction` 分断） |
 
@@ -79,7 +79,7 @@ flowchart TD
 | `unicode-bidi` | `0.3.18` | UAX #9 双方向アルゴリズム。段落ベース方向決定、埋め込みレベル分割、行単位の視覚順並び替え (`reorder_visual`) |
 | `unicode-linebreak` | `0.1.5` | UAX #14 改行機会検出。日本語禁則処理のベース分割機会として利用 |
 | `unicode-segmentation` | `1.13.2` | UAX #29 書記素クラスタ（`grapheme_indices` / `GraphemeCursor`）および単語境界（`split_word_bound_indices`）分割 |
-| `serde` / `serde_json` | workspace / `1.0.149` | モデルおよび `TextStylePreset` JSON のシリアライズ/デシリアライズ |
+| `serde` / `serde_json` | workspace / `1.0.149` | モデルのシリアライズ/デシリアライズ（`serde_json` はテストのみ） |
 
 `harfrust 0.12.0` と `skrifa 0.44.0` は同一エコシステム（`read-fonts`）上でメモリマップ済み `FontBytes` スライスをゼロコピー共有している。
 
@@ -808,18 +808,7 @@ pub struct TextAnimator {
    - **1/4 px サブピクセル位相 (`PHASE_STEPS = 4.0`)**: グリフのキャンバス配置座標の小数部を 1/4 px 単位（4×4 位相）で量子化してキャッシュするため、平行移動するタイトルやパン操作ではフレーム間でマスクを再利用できる。
    - **巨大マスクのキャッシュバイパス**: 単一マスクの推定サイズが **`MAX_CACHED_MASK_BYTES = 256 KiB`**（`256 << 10`、約 512×512 px）を超える巨大ズーム文字はキャッシュへ格納せず、可視領域へクリップして直接ラスタライズ（`rasterize_into`）する。
 
-### 6.2 スタイルプリセット & SRT 字幕インポート
-
-#### スタイルプリセット (`nade_typography::model::preset`, `nade_inspector_panel::presets`)
-
-- `TextStylePreset { name, default_style, paragraph_style_subset: ParagraphStyleSubset, appearance: TextAppearance, animators: Vec<TextAnimator> }`。
-  `apply_to(&mut TextDocument)` は文字列・スパン・カーニング・ボックス形状（`BoxMode`）・他プロパティのキーを残したままルックを適用する（置き換わったストロークの旧アニメカーブはクリアし、`animators` はプリセット側に存在する場合のみ差し替える）。
-- **4 種の組み込みプリセット (`builtin_presets()`)**:
-  1. `"Clean Subtitle"` (`CLEAN_SUBTITLE_PRESET`) — 42px Weight 600 白文字 + 黒 4px `Outside` ストローク + 半透明角丸 `PerLine` 座布団（SRT インポーターの既定ルック）
-  2. `"Variety Double Stroke"` (`VARIETY_DOUBLE_STROKE_PRESET`) — 64px Weight 800 白文字 + 黒 5px 内側ストローク + オレンジ 11px 外側ストローク
-  3. `"Minimal Title"` (`MINIMAL_TITLE_PRESET`) — 72px Weight 300 大文字変換 + 広めトラッキング (120) + `proportional_metrics`
-  4. `"Vertical Cinema"` (`VERTICAL_CINEMA_PRESET`) — 縦書き (`VerticalRl`) 56px + `auto_tate_chu_yoko_digits = 2` + オフセット付き暗色ドロップストローク
-- **ユーザー JSON ライブラリと安全性ガード**: `to_json_pretty` / `from_json`、一時ファイル経由のアトミック保存 `save_to_file`、`load_presets_from_dir`、パストラバーサル無害化付き `preset_filename` を備え、`nade_inspector_panel::presets` から利用する。ディレクトリ走査・読込・保存・削除（`load_presets_from_dir`, `user_preset_path`, `save_user_preset`, `delete_user_preset`）では、`fs::symlink_metadata` によりシンボリックリンク（および通常ファイル以外）を拒否し、組み込みプリセット名のシャドウイングを ASCII 大文字・小文字無視（`is_builtin_name`）でブロックする。さらに保存時は大文字・小文字違いの名前や同一ファイル名（`preset_filename`）への衝突を `io::ErrorKind::AlreadyExists` として拒否し、`user_preset_path` はファイル名順ソート（`paths.sort()`）で決定論的に解決する。
+### 6.2 SRT 字幕インポート
 
 #### SRT 字幕インポート (`nade_typography::srt`)
 
@@ -829,6 +818,7 @@ pub struct TextAnimator {
   いずれのインポーターも **`is_valid_cue`**（`start_secs`・`end_secs` が有限かつ `start_secs >= 0.0` かつ `end_secs > start_secs`）でフィルタし、非有限・負時刻・非正時間長のプログラム生成キューを安全にスキップする。
   - **モード A: 個別クリップ展開 (`cues_to_clips`)** — 有効な各字幕を独立した `SubtitleClip { name, start_time, duration, document }` へ展開。
   - **モード B: 単一レイヤー `SourceTextTrack` 統合 (`cues_to_source_text_document`)** — 有効な全字幕を 1 つの `TextDocument` の `SourceTextTrack`（コンポジション時刻の Hold キー）へ統合し、字幕間の空白区間および最終字幕終了後には空文字キーを自動挿入、重複時間帯の字幕は後続開始キーで自然に引き継ぐ（ベース `document.text` は空文字 `""`）。
+- **字幕ルック (`apply_subtitle_style`)**: 両モードとも 42px Weight 600 白文字 + 黒 4px `Outside` ストローク + 半透明角丸 `PerLine` 座布団を適用する。文字列・スパン・Source Text キーは保持し、置き換わったストロークの旧アニメカーブはクリアする。
 
 ### 6.3 実装マイルストーン (M1 〜 M6) 達成状況
 
@@ -839,4 +829,4 @@ pub struct TextAnimator {
 | **M3: アピアランス・合成パイプライン** | **実装済み** | オフスクリーン 5 パス Premultiplied RGBA 合成＋ストローク無し高速パス、`backdrop` 確保なしの `glyph_rect` 作業領域（行優先 `GlyphTarget::for_each`）、3 領域不透明度重み付け合成 `(p, q, 1 - p - q)` & 多重フェードストローク用 `shared_q`、多重 `TextStroke`（`Outside`/`Center`, `Round`/`Miter`/`Bevel`, `PaintOrder`, ドロップストロークシルエット、ゼロ幅スキップ）、線形変換前焼き込みによる均一ストローク幅、`TextBackground`（`Block`/`PerLine`, `n = 4` 超楕円角丸, 枠線, 画面空間 AA）、Premultiplied LUT 線形/放射グラデーション、`TextDecoration` |
 | **M4: モーショングラフィックス & キーフレーム** | **実装済み**（一部 UI は将来拡張） | `AnimationCurve` / `SourceTextTrack` 正規化デシリアライズ＆非有限ガード、`TextAnimation` チャンネル評価、`TextAnimator`（`RangeSelector`, `AnchorGrouping`, `grouping_alignment`, `TargetBlend`, 4 組み込みアニメータープリセット）、`next_free_id`、キー長計上付き `TextLayoutCache` / `GlyphMaskCache` / アウトラインキャッシュ、`InstanceKey::Text(TextKeyRef)` によるタイムラインひし形表示・ドラッグ・Easy Ease 連携（※ `nade_curve_editor_panel` のテキストカーブ表示・編集は今後実装予定） |
 | **M5: リッチテキスト & ビューア直接編集** | **実装済み** | `TextDocument` の書記素クラスタ安全編集 API、`TextLayout::{hit_test_caret, caret_segment_for, selection_rects, move_caret}`（BiDi `Caret`/`CaretAffinity` + 後方互換 API）、`InlineTextEdit` + `InlineTextOverlay` + `InputMethodArea`（`PanelSystem::focus_content` / `viewer_focused` && `!ime_suspended` 連動 IME ゲーティング、`NumberField` 全角 IME 捕捉）、ショートカット抑止、600ms 無変化破棄付き Undo 結合、`nade_inspector_panel` 拡張（スパン保持 `SetText`、`set_animator_color`、クランプ、`KeyState`・レイヤーキー維持） |
-| **M6: ワークフロー・プリセット & SRT** | **実装済み** | `TextStylePreset`（4 組み込みプリセット + シンボリックリンク/大小文字衝突/シャドウイング防止付きユーザー JSON ライブラリ）、`nade_typography::srt`（堅牢パーサ + `is_valid_cue` フィルタ付き `cues_to_clips` / `cues_to_source_text_document` の 2 モード変換）、キャッシュ上限（256 レイアウト / 32 MiB、2048 マスク / 32 MiB + 8 MiB アウトライン、256 KiB 単一マスク閾値）と実時間検証 |
+| **M6: ワークフロー & SRT** | **実装済み** | `nade_typography::srt`（堅牢パーサ + `is_valid_cue` フィルタ付き `cues_to_clips` / `cues_to_source_text_document` の 2 モード変換）、キャッシュ上限（256 レイアウト / 32 MiB、2048 マスク / 32 MiB + 8 MiB アウトライン、256 KiB 単一マスク閾値）と実時間検証 |
