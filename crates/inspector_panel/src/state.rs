@@ -5,13 +5,13 @@ use iced::Animation;
 use iced::time::{Duration, Instant};
 use iced::widget::text_editor;
 use nade_core::InstanceId;
-use nade_typography::{FontCatalog, FontSpec};
+use nade_typography::{FontCatalog, FontFamilyNames, FontSpec};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::fonts::{FontFaceInfo, filter_families};
+use crate::fonts::{FamilyChoice, FontFaceInfo, filter_families};
 use crate::{EffectEdit, EffectTarget, InspectorMessage, Section, TextAnimatorEdit, TextEdit};
 
 /// Panel-local UI state owned by the app (section disclosure, links, drafts).
@@ -40,9 +40,9 @@ pub struct InspectorUi {
 	/// Font family filter.
 	pub font_search: String,
 	/// Every catalog family, sorted (scanned once).
-	font_families: OnceCell<Vec<String>>,
+	font_families: OnceCell<Vec<FontFamilyNames>>,
 	/// `font_families` filtered by `font_search`; cleared when the search changes.
-	filtered_families: OnceCell<Vec<String>>,
+	filtered_families: OnceCell<Vec<FamilyChoice>>,
 	/// Face facts of the last looked up font (resolving every frame would re-read the font).
 	font_info: RefCell<Option<(FontSpec, Arc<FontFaceInfo>)>>,
 	/// Layer the per-layer drafts (`hex_draft`) belong to.
@@ -255,12 +255,12 @@ impl InspectorUi {
 	}
 
 	/// Every catalog family, sorted.
-	pub(crate) fn font_families(&self) -> &[String] {
-		self.font_families.get_or_init(|| FontCatalog::global().families())
+	pub(crate) fn font_families(&self) -> &[FontFamilyNames] {
+		self.font_families.get_or_init(|| FontCatalog::global().family_names())
 	}
 
 	/// Families matching `font_search`.
-	pub(crate) fn filtered_families(&self) -> &[String] {
+	pub(crate) fn filtered_families(&self) -> &[FamilyChoice] {
 		self.filtered_families
 			.get_or_init(|| filter_families(self.font_families(), &self.font_search))
 	}
@@ -318,7 +318,15 @@ mod tests {
 	fn ui_with_families(families: &[&str]) -> InspectorUi {
 		let ui = InspectorUi::default();
 		ui.font_families
-			.set(families.iter().map(|family| family.to_string()).collect())
+			.set(
+				families
+					.iter()
+					.map(|family| FontFamilyNames {
+						family: family.to_string(),
+						localized: Vec::new(),
+					})
+					.collect(),
+			)
 			.expect("fresh cache");
 		ui
 	}
@@ -401,7 +409,7 @@ mod tests {
 		let out = apply(&mut ui, TextEdit::SetFontSearch("rub".to_string()), None);
 
 		assert!(out.is_none());
-		assert_eq!(ui.filtered_families(), ["Rubik".to_string()]);
+		assert_eq!(ui.filtered_families(), [FamilyChoice::new("Rubik")]);
 
 		// Closing the picker drops the search.
 		assert!(apply(&mut ui, TextEdit::ClearFontSearch, None).is_none());

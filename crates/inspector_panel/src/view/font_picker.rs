@@ -20,6 +20,8 @@ use iced::widget::text::LineHeight;
 use iced::widget::text_input::{self, TextInput, Value};
 use iced::{Element, Length, Padding, Pixels, Rectangle, Renderer, Size, Theme, Vector};
 
+use crate::fonts::FamilyChoice;
+
 /// Row shown in place of the matches when the search finds nothing (picking it just closes).
 const NO_MATCH: &str = "No matching fonts";
 
@@ -36,7 +38,7 @@ enum InputEvent {
 
 pub(crate) struct FontPicker<'a, Message> {
 	/// Families matching the search, best first (every family for an empty search).
-	matches: &'a [String],
+	matches: &'a [FamilyChoice],
 	/// Family the layer uses; shown while the field is not focused.
 	selected: Value,
 	/// Current search text (decides which row starts highlighted).
@@ -54,13 +56,13 @@ pub(crate) struct FontPicker<'a, Message> {
 	menu_min_width: f32,
 	menu_class: <Theme as menu::Catalog>::Class<'a>,
 	/// The single "no match" row the menu shows when `matches` is empty.
-	no_match: [String; 1],
+	no_match: [FamilyChoice; 1],
 }
 
 impl<'a, Message: Clone> FontPicker<'a, Message> {
 	/// `search` is the current search text; `on_close` must clear it.
 	pub(crate) fn new(
-		matches: &'a [String],
+		matches: &'a [FamilyChoice],
 		search: &str,
 		selected: &str,
 		placeholder: &str,
@@ -84,7 +86,7 @@ impl<'a, Message: Clone> FontPicker<'a, Message> {
 			menu_rows: 10,
 			menu_min_width: 0.0,
 			menu_class: <Theme as menu::Catalog>::default(),
-			no_match: [NO_MATCH.to_string()],
+			no_match: [FamilyChoice::new(NO_MATCH)],
 		}
 	}
 
@@ -150,7 +152,7 @@ impl<'a, Message: Clone> FontPicker<'a, Message> {
 		ListKey {
 			search: self.search.clone(),
 			count: self.matches.len(),
-			first: self.matches.first().cloned(),
+			first: self.matches.first().map(|choice| choice.family.clone()),
 		}
 	}
 }
@@ -282,7 +284,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for FontPicker<'_, Message
 			let count = self.matches.len();
 			match named {
 				Named::Enter => {
-					picked = Some(state.hovered.and_then(|index| self.matches.get(index)).cloned());
+					picked = Some(
+						state
+							.hovered
+							.and_then(|index| self.matches.get(index))
+							.map(|choice| choice.family.clone()),
+					);
 					shell.capture_event();
 				}
 				Named::ArrowUp | Named::Tab if *named == Named::ArrowUp || modifiers.shift() => {
@@ -391,7 +398,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for FontPicker<'_, Message
 		let input = &mut children[0];
 		let bounds = layout.bounds();
 		let empty = self.matches.is_empty();
-		let options: &'b [String] = if empty { &self.no_match } else { self.matches };
+		let options: &'b [FamilyChoice] = if empty { &self.no_match } else { self.matches };
 		let on_select = &self.on_select;
 		let on_close = &self.on_close;
 
@@ -400,12 +407,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for FontPicker<'_, Message
 			menu,
 			options,
 			hovered,
-			move |family: String| {
+			move |choice: FamilyChoice| {
 				input
 					.state
 					.downcast_mut::<text_input::State<<Renderer as iced::advanced::text::Renderer>::Paragraph>>()
 					.unfocus();
-				if empty { on_close.clone() } else { on_select(family) }
+				if empty {
+					on_close.clone()
+				} else {
+					on_select(choice.family)
+				}
 			},
 			None,
 			&self.menu_class,

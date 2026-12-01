@@ -4,7 +4,8 @@
 use std::fmt;
 
 use nade_typography::{
-	CharacterStyle, FontCatalog, FontSpec, FontTag, FontVariantInfo, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT, VariableAxisInfo,
+	CharacterStyle, FontCatalog, FontFamilyNames, FontSpec, FontTag, FontVariantInfo, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
+	VariableAxisInfo,
 };
 
 /// What the Text section needs to know about the face a [`FontSpec`] resolves to.
@@ -90,27 +91,59 @@ pub(crate) fn closest_variant(variants: &[FontVariantInfo], weight: u16, italic:
 		.map(|variant| (variant.weight, variant.italic))
 }
 
-/// Families matching every whitespace separated term of `query` (case insensitive), names
-/// starting with the query first. An empty query keeps every family.
-pub(crate) fn filter_families(families: &[String], query: &str) -> Vec<String> {
+/// A row of the font picker: the family it picks and the name it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FamilyChoice {
+	pub family: String,
+	/// The family, or the localized name the search matched (what was typed in).
+	pub label: String,
+}
+
+impl FamilyChoice {
+	pub(crate) fn new(family: impl Into<String>) -> Self {
+		let family = family.into();
+		Self {
+			label: family.clone(),
+			family,
+		}
+	}
+}
+
+impl fmt::Display for FamilyChoice {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(&self.label)
+	}
+}
+
+/// Families with a name (catalog or localized) matching every whitespace separated term of
+/// `query` (case insensitive), names starting with the query first. An empty query keeps
+/// every family under its catalog name.
+pub(crate) fn filter_families(families: &[FontFamilyNames], query: &str) -> Vec<FamilyChoice> {
 	let query = query.trim().to_lowercase();
 	if query.is_empty() {
-		return families.to_vec();
+		return families.iter().map(|names| FamilyChoice::new(&names.family)).collect();
 	}
 	let terms: Vec<&str> = query.split_whitespace().collect();
-	let mut matches: Vec<(bool, &String)> = families
+	let mut matches: Vec<(bool, FamilyChoice)> = families
 		.iter()
-		.filter_map(|family| {
-			let lower = family.to_lowercase();
-			terms
-				.iter()
-				.all(|term| lower.contains(term))
-				.then(|| (!lower.starts_with(&query), family))
+		.filter_map(|names| {
+			// The catalog name wins; a localized name only shows when it alone matches.
+			std::iter::once(&names.family)
+				.chain(&names.localized)
+				.map(|name| (name, name.to_lowercase()))
+				.find(|(_, lower)| terms.iter().all(|term| lower.contains(term)))
+				.map(|(name, lower)| {
+					let choice = FamilyChoice {
+						family: names.family.clone(),
+						label: name.clone(),
+					};
+					(!lower.starts_with(&query), choice)
+				})
 		})
 		.collect();
 	// 安定ソートなのでカタログの並び順は保たれる
 	matches.sort_by_key(|(not_prefix, _)| *not_prefix);
-	matches.into_iter().map(|(_, family)| family.clone()).collect()
+	matches.into_iter().map(|(_, choice)| choice).collect()
 }
 
 /// A weight in the picker, shown as `700 Bold`.
@@ -166,45 +199,67 @@ mod tests {
 		}
 	}
 
-	fn families() -> Vec<String> {
+	fn families() -> Vec<FontFamilyNames> {
 		[
-			"Arial",
-			"Helvetica Neue",
-			"Inter",
-			"Noto Sans JP",
-			"Rubik",
-			"Source Sans Pro",
+			("Arial", None),
+			("Helvetica Neue", None),
+			("Hiragino Sans", Some("ヒラギノ角ゴシック")),
+			("Inter", None),
+			("Noto Sans JP", None),
+			("Rubik", None),
+			("Source Sans Pro", None),
 		]
-		.map(String::from)
+		.map(|(family, localized)| FontFamilyNames {
+			family: family.to_string(),
+			localized: localized.into_iter().map(String::from).collect(),
+		})
 		.to_vec()
+	}
+
+	fn labels(choices: Vec<FamilyChoice>) -> Vec<String> {
+		choices.into_iter().map(|choice| choice.label).collect()
 	}
 
 	#[test]
 	fn empty_search_keeps_every_family() {
-		assert_eq!(filter_families(&families(), "  "), families());
+		let all: Vec<String> = families().into_iter().map(|names| names.family).collect();
+		assert_eq!(labels(filter_families(&families(), "  ")), all);
 	}
 
 	#[test]
 	fn search_is_case_insensitive_and_prefers_prefixes() {
 		assert_eq!(
-			filter_families(&families(), "SANS"),
-			vec!["Noto Sans JP".to_string(), "Source Sans Pro".to_string()]
+			labels(filter_families(&families(), "SANS")),
+			["Hiragino Sans", "Noto Sans JP", "Source Sans Pro"]
 		);
-		assert_eq!(filter_families(&families(), "in"), vec!["Inter".to_string()]);
 		// Prefix matches lead; the rest keep catalog order.
+		assert_eq!(labels(filter_families(&families(), "in")), ["Inter", "Hiragino Sans"]);
 		assert_eq!(
-			filter_families(&families(), "s"),
-			vec!["Source Sans Pro".to_string(), "Noto Sans JP".to_string()]
+			labels(filter_families(&families(), "s")),
+			["Source Sans Pro", "Hiragino Sans", "Noto Sans JP"]
 		);
 	}
 
 	#[test]
 	fn search_terms_must_all_match() {
-		assert_eq!(
-			filter_families(&families(), "sans jp"),
-			vec!["Noto Sans JP".to_string()]
-		);
+		assert_eq!(labels(filter_families(&families(), "sans jp")), ["Noto Sans JP"]);
 		assert!(filter_families(&families(), "sans mono").is_empty());
+	}
+
+	#[test]
+	fn localized_names_find_their_family() {
+		assert_eq!(
+			filter_families(&families(), "ゴシック"),
+			vec![FamilyChoice {
+				family: "Hiragino Sans".to_string(),
+				label: "ヒラギノ角ゴシック".to_string(),
+			}]
+		);
+		// A catalog name match shows the catalog name.
+		assert_eq!(
+			filter_families(&families(), "hiragino"),
+			vec![FamilyChoice::new("Hiragino Sans")]
+		);
 	}
 
 	#[test]
