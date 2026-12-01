@@ -15,4 +15,4 @@ pub use message::{
 };
 pub use state::InspectorUi;
 pub use target::{CompositionChoice, InspectorTarget, LayerTarget, ParentChoice};
-pub use view::view;
+pub use view::{font_picker_id, view};

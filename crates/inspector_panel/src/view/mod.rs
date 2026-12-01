@@ -3,6 +3,7 @@
 
 mod composition;
 mod empty;
+mod font_picker;
 mod header;
 mod labelled;
 mod layer;
@@ -20,6 +21,7 @@ use crate::view::composition::composition_view;
 use crate::view::empty::empty_state;
 use crate::view::layer::layer_view;
 
+pub use font_picker::font_picker_id;
 pub(crate) use labelled::{LEADING_WIDTH, keyed, labelled};
 
 /// Wide enough for long row labels such as `Glyph Scale`.

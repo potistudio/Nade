@@ -124,6 +124,15 @@ impl InspectorUi {
 				self.set_font_search(search);
 				None
 			}
+			InspectorMessage::Text(TextEdit::ClearFontSearch) => {
+				self.set_font_search(String::new());
+				None
+			}
+			InspectorMessage::Text(TextEdit::SetFontFamily(family)) => {
+				// A pick closes the picker: the next search starts from the whole catalog.
+				self.set_font_search(String::new());
+				Some(InspectorMessage::Text(TextEdit::SetFontFamily(family)))
+			}
 			InspectorMessage::Effect {
 				id,
 				edit: EffectEdit::ToggleExpanded,
@@ -393,6 +402,16 @@ mod tests {
 
 		assert!(out.is_none());
 		assert_eq!(ui.filtered_families(), ["Rubik".to_string()]);
+
+		// Closing the picker drops the search.
+		assert!(apply(&mut ui, TextEdit::ClearFontSearch, None).is_none());
+		assert_eq!(ui.filtered_families().len(), 3);
+
+		// Picking a family passes through and drops the search too.
+		apply(&mut ui, TextEdit::SetFontSearch("int".to_string()), None);
+		let out = apply(&mut ui, TextEdit::SetFontFamily("Inter".to_string()), layer(1));
+		assert!(matches!(out, Some(InspectorMessage::Text(TextEdit::SetFontFamily(_)))));
+		assert!(ui.font_search.is_empty());
 	}
 
 	#[test]

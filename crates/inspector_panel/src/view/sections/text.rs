@@ -3,8 +3,8 @@
 
 use iced::keyboard;
 use iced::widget::text::LineHeight;
-use iced::widget::{Space, button, column, container, pick_list, row, slider, text_editor, text_input, tooltip};
-use iced::{Alignment, Element, Font, Length, font};
+use iced::widget::{Space, button, column, container, pick_list, row, slider, stack, text_editor, tooltip};
+use iced::{Alignment, Element, Font, Length, Padding, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
@@ -22,6 +22,7 @@ use crate::draggable_number::{KeyState, number_field};
 use crate::fonts::{WeightChoice, axis_value};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
+use crate::view::font_picker::FontPicker;
 use crate::view::sections::key_cluster::{RowKeys, key_cluster};
 use crate::view::sections::text_animators::animator_rows;
 use crate::view::sections::text_appearance::appearance_groups;
@@ -34,6 +35,12 @@ const EDITOR_HEIGHT: f32 = 72.0;
 const AXIS_LABEL_CHARS: usize = 8;
 /// Width of the numeric readout next to an axis slider.
 const AXIS_FIELD_WIDTH: f32 = 52.0;
+/// Rows the font picker's list shows before it scrolls.
+const FONT_PICKER_ROWS: usize = 12;
+/// The font list is at least this wide so long family names fit.
+const FONT_PICKER_MENU_WIDTH: f32 = 240.0;
+/// Size of the font picker's chevron.
+const FONT_PICKER_CHEVRON: f32 = 12.0;
 /// Width of square icon buttons.
 const ICON_BUTTON_WIDTH: f32 = 24.0;
 /// Point text that turns into an area box is about this many em wide …
@@ -360,17 +367,7 @@ fn font_rows<'a>(
 	let spec = &style.font;
 	let info = ui.font_info(spec);
 
-	let families = ui.filtered_families();
-	let family = pick_list(families, Some(spec.family.clone()), |family| {
-		msg(TextEdit::SetFontFamily(family))
-	})
-	.placeholder("No matching font")
-	.text_size(FONT_UI)
-	.text_line_height(control_line_height())
-	.padding([SPACE_1, 8.0])
-	.width(Length::Fill)
-	.style(widgets::pick_list)
-	.menu_style(widgets::menu);
+	let family = font_picker(&spec.family, ui);
 
 	let italic_label = ui_label("Italic", FONT_UI).font(Font {
 		style: font::Style::Italic,
@@ -391,16 +388,6 @@ fn font_rows<'a>(
 	if info.is_missing {
 		family_row = family_row.push(missing_badge());
 	}
-
-	let search = text_input("Filter fonts…", &ui.font_search)
-		.on_input(|search| msg(TextEdit::SetFontSearch(search)))
-		.size(FONT_UI)
-		.line_height(control_line_height())
-		.padding([SPACE_1, 8.0])
-		.width(Length::Fill)
-		.style(widgets::search_input);
-	let count = ui_label(format!("{}", families.len()), FONT_TINY).color(TEXT_MUTED_COLOR);
-	let search_row = row![search, count].spacing(SPACE_2).align_y(Alignment::Center);
 
 	// Weight is one concept: static faces pick a named weight, variable faces drag `wght`.
 	// Either way the key cluster keys the same axis, and the Variable group never repeats it.
@@ -454,11 +441,42 @@ fn font_rows<'a>(
 		}
 	};
 
-	vec![
-		labelled("Font", family_row.into()),
-		labelled("", search_row.into()),
-		weight_row,
-	]
+	vec![labelled("Font", family_row.into()), weight_row]
+}
+
+/// The family field: shows the layer's family, searches the catalog when clicked and drops
+/// the matches under it. The chevron marks it as a picker.
+fn font_picker<'a>(family: &str, ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
+	let picker = FontPicker::new(
+		ui.filtered_families(),
+		&ui.font_search,
+		family,
+		"Search fonts…",
+		|search| msg(TextEdit::SetFontSearch(search)),
+		|family| msg(TextEdit::SetFontFamily(family)),
+		msg(TextEdit::ClearFontSearch),
+	)
+	.size(FONT_UI)
+	.line_height(control_line_height())
+	.padding(Padding {
+		top: SPACE_1,
+		bottom: SPACE_1,
+		left: 8.0,
+		right: 8.0 + FONT_PICKER_CHEVRON + SPACE_1,
+	})
+	.width(Length::Fill)
+	.menu_padding([SPACE_1, 8.0])
+	.menu_rows(FONT_PICKER_ROWS)
+	.menu_min_width(FONT_PICKER_MENU_WIDTH)
+	.input_style(widgets::text_input)
+	.menu_style(widgets::menu);
+	let chevron = container(icon(Icon::ChevronUpDown, FONT_PICKER_CHEVRON, TEXT_SECONDARY_COLOR))
+		.padding(Padding::ZERO.right(8.0))
+		.width(Length::Fill)
+		.height(Length::Fill)
+		.align_x(Alignment::End)
+		.align_y(Alignment::Center);
+	stack![picker, chevron].width(Length::Fill).into()
 }
 
 fn missing_badge<'a>() -> Element<'a, InspectorMessage> {

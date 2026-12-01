@@ -472,8 +472,10 @@ pub enum TextEdit {
 	EditorAction(text_editor::Action),
 	/// Replace the layer's static text.
 	SetText(String),
-	/// Font family filter (panel-local).
+	/// Search text of the font picker (panel-local).
 	SetFontSearch(String),
+	/// The font picker closed without a pick: drops its search text (panel-local).
+	ClearFontSearch,
 	/// Pick a catalog family: snaps weight / italic to an available face and clears the
 	/// custom font file.
 	SetFontFamily(String),

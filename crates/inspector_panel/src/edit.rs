@@ -600,7 +600,7 @@ fn edit_text(
 		}
 		TextEdit::Animator { id, edit } => return edit_animator(document, id, edit, time, fps),
 		// パネル内 UI の状態（InspectorUi が処理済み）
-		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) => {}
+		TextEdit::EditorAction(_) | TextEdit::SetFontSearch(_) | TextEdit::ClearFontSearch => {}
 		// 文字単位の編集は上で処理済み
 		_ => {}
 	}
