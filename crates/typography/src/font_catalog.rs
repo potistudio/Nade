@@ -373,6 +373,8 @@ pub struct FontCatalog {
 	color_table_cache: RwLock<HashMap<(usize, u32), bool>>,
 	scan_cache: RwLock<HashMap<char, Option<ID>>>,
 	scan_order: OnceLock<Vec<ID>>,
+	/// `wght` axis range of each face looked at so far (`None`: no weight axis).
+	weight_ranges: RwLock<HashMap<ID, Option<(u16, u16)>>>,
 }
 
 impl fmt::Debug for FontCatalog {
@@ -484,6 +486,7 @@ impl FontCatalog {
 			color_table_cache: RwLock::new(HashMap::new()),
 			scan_cache: RwLock::new(HashMap::new()),
 			scan_order: OnceLock::new(),
+			weight_ranges: RwLock::new(HashMap::new()),
 		}
 	}
 
@@ -748,10 +751,46 @@ impl FontCatalog {
 
 	fn best_face_id(&self, family: &str, weight: u16, italic: bool) -> Option<ID> {
 		let ids = self.family_index.get(&normalize_family(family))?;
+		self.best_of(ids, weight, italic)
+	}
+
+	/// The face of `ids` closest to `weight` / `italic`. A variable face draws every weight of
+	/// its `wght` range, so it beats a static face of the same family (a bundled Regular next to
+	/// the installed variable font, say).
+	fn best_of(&self, ids: &[ID], weight: u16, italic: bool) -> Option<ID> {
 		ids.iter()
 			.filter_map(|id| self.db.face(*id))
-			.min_by_key(|face| match_score(face.weight.0, face.style != Style::Normal, weight, italic))
+			.min_by_key(|face| {
+				face_score(
+					face.weight.0,
+					face.style != Style::Normal,
+					self.weight_range(face.id),
+					weight,
+					italic,
+				)
+			})
 			.map(|face| face.id)
+	}
+
+	/// The `wght` axis range of face `id`, read once per face.
+	fn weight_range(&self, id: ID) -> Option<(u16, u16)> {
+		if let Some(range) = read_lock(&self.weight_ranges).get(&id) {
+			return *range;
+		}
+		let range = self
+			.db
+			.with_face_data(id, |data, index| {
+				let font = FontRef::from_index(data, index).ok()?;
+				let axis = font
+					.axes()
+					.iter()
+					.find(|axis| axis.tag().to_be_bytes() == FontTag::WEIGHT.to_bytes())?;
+				let to_weight = |value: f32| value.round().clamp(1.0, 1000.0) as u16;
+				Some((to_weight(axis.min_value()), to_weight(axis.max_value())))
+			})
+			.flatten();
+		write_lock(&self.weight_ranges).insert(id, range);
+		range
 	}
 
 	fn resolve_path(&self, path: &Path, weight: u16, italic: bool) -> Option<ResolvedFont> {
@@ -760,11 +799,7 @@ impl FontCatalog {
 				continue;
 			};
 			if let Some(ids) = self.path_index.get(&canonical) {
-				let best = ids
-					.iter()
-					.filter_map(|id| self.db.face(*id))
-					.min_by_key(|face| match_score(face.weight.0, face.style != Style::Normal, weight, italic))
-					.map(|face| face.id);
+				let best = self.best_of(ids, weight, italic);
 				if let Some(font) = best.and_then(|id| self.font_for_id(id)) {
 					return Some(font);
 				}
@@ -912,6 +947,19 @@ fn face_to_resolved(db: &Database, id: ID, data: FontBytes, is_missing: bool) ->
 }
 
 /// Lower is better: style mismatch dominates, then weight distance (CSS-like direction bias).
+/// [`match_score`] of a face whose `wght` axis (if any) spans `weight_range`: a variable face
+/// is scored at the weight closest to the request it can draw. Ties go to the variable face.
+fn face_score(
+	face_weight: u16,
+	face_italic: bool,
+	weight_range: Option<(u16, u16)>,
+	weight: u16,
+	italic: bool,
+) -> (u32, bool) {
+	let drawn = weight_range.map_or(face_weight, |(min, max)| weight.clamp(min, max.max(min)));
+	(match_score(drawn, face_italic, weight, italic), weight_range.is_none())
+}
+
 fn match_score(face_weight: u16, face_italic: bool, weight: u16, italic: bool) -> u32 {
 	let style_penalty = if face_italic == italic { 0 } else { 10_000 };
 	let distance = u32::from(face_weight.abs_diff(weight));
@@ -1506,6 +1554,14 @@ mod tests {
 		assert_eq!(normalize_family("ヒラギノ角ゴ ProN"), "ヒラギノ角ゴpron");
 		assert!(is_cjk('あ') && is_cjk('漢') && is_cjk('Ａ') && !is_cjk('A'));
 		assert!(match_score(400, false, 400, false) < match_score(700, false, 400, false));
+		// A variable face draws the requested weight, so it beats a static face of another
+		// weight, and wins ties with a static face of the same weight.
+		assert!(face_score(400, false, Some((100, 900)), 700, false) < face_score(400, false, None, 700, false));
+		assert!(face_score(400, false, Some((100, 900)), 400, false) < face_score(400, false, None, 400, false));
+		// An exact static face beats a variable face that cannot reach the weight.
+		assert!(face_score(900, false, None, 900, false) < face_score(400, false, Some((300, 700)), 900, false));
+		// Style still comes first.
+		assert!(face_score(400, false, None, 400, true) > face_score(400, true, Some((100, 900)), 400, true));
 		assert!(match_score(700, false, 600, false) < match_score(500, false, 600, false));
 		assert!(match_score(400, true, 400, false) > match_score(900, false, 400, false));
 	}
