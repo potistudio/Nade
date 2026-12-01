@@ -8,12 +8,12 @@ use iced::{Alignment, Element, Font, Length, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
-	SPACE_4, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR_INVERTED, TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	SPACE_4, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
 	BlockAlign, BoxMode, CharacterStyle, FontTag, LineBreakMode, LineHeightMode, OverflowMode, TextAlign, TextDocument,
-	TextOrientation, TextPropertyChannel, TextStylePreset, TextTransform, VariableAxisInfo, WritingMode,
+	TextOrientation, TextPropertyChannel, TextTransform, VariableAxisInfo, WritingMode,
 };
 use std::fmt;
 use std::ops::Range;
@@ -82,9 +82,7 @@ pub(crate) fn text_rows<'a>(
 	// 選択範囲の編集中はスタイルが範囲のものになるので、キーフレームは出さない
 	let keyframed = selection.is_none();
 
-	let mut preset_group = preset_rows(ui);
-	preset_group.push(content_row(document, time, ui));
-	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![preset_group];
+	let mut groups: Vec<Vec<Element<'a, InspectorMessage>>> = vec![vec![content_row(document, time, ui)]];
 	if let Some(range) = &selection {
 		groups[0].push(selection_row(document, range.clone()));
 	}
@@ -122,147 +120,6 @@ pub(crate) fn text_rows<'a>(
 		}
 	}
 	rows.into()
-}
-
-// ---------------------------------------------------------------------------
-// Text style presets
-// ---------------------------------------------------------------------------
-
-/// A row of the preset picker: the preset and whether it comes from the user library (only
-/// those can be deleted).
-#[derive(Debug, Clone)]
-struct PresetChoice {
-	preset: TextStylePreset,
-	user: bool,
-}
-
-impl PresetChoice {
-	fn builtin(preset: &TextStylePreset) -> Self {
-		Self {
-			preset: preset.clone(),
-			user: false,
-		}
-	}
-
-	fn user(preset: &TextStylePreset) -> Self {
-		Self {
-			preset: preset.clone(),
-			user: true,
-		}
-	}
-}
-
-impl PartialEq for PresetChoice {
-	fn eq(&self, other: &Self) -> bool {
-		self.user == other.user && self.preset.name == other.preset.name
-	}
-}
-
-impl fmt::Display for PresetChoice {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str(&self.preset.name)
-	}
-}
-
-/// The preset row at the top of the section: picker, save toggle and (for a user preset)
-/// delete, plus the inline save bar while it is open.
-fn preset_rows<'a>(ui: &'a InspectorUi) -> Vec<Element<'a, InspectorMessage>> {
-	let builtins = ui.builtin_presets();
-	let users = ui.user_presets();
-	let options: Vec<PresetChoice> = builtins
-		.iter()
-		.map(PresetChoice::builtin)
-		.chain(users.iter().map(PresetChoice::user))
-		.collect();
-	// Built-in presets are applied but never selected: only user presets can be deleted.
-	let selected = ui
-		.selected_user_preset
-		.as_ref()
-		.and_then(|name| users.iter().find(|preset| &preset.name == name).map(PresetChoice::user));
-
-	let picker = pick_list(options, selected.clone(), |choice: PresetChoice| {
-		msg(TextEdit::ApplyPreset(Box::new(choice.preset)))
-	})
-	.placeholder("Choose a preset")
-	.text_size(FONT_UI)
-	.text_line_height(control_line_height())
-	.padding([SPACE_1, 8.0])
-	.width(Length::Fill)
-	.style(widgets::pick_list)
-	.menu_style(widgets::menu);
-
-	let mut controls = row![
-		picker,
-		preset_button(
-			Icon::Save,
-			"Save the current look as a preset",
-			ui.preset_save_open,
-			msg(TextEdit::TogglePresetSave),
-		),
-	]
-	.spacing(SPACE_2)
-	.align_y(Alignment::Center);
-	if let Some(choice) = selected {
-		controls = controls.push(preset_button(
-			Icon::Trash,
-			"Delete this user preset",
-			false,
-			msg(TextEdit::DeleteUserPreset(choice.preset.name)),
-		));
-	}
-
-	let mut rows = vec![labelled("Preset", controls.into())];
-	if ui.preset_save_open {
-		rows.push(save_bar(ui));
-	}
-	rows
-}
-
-/// Inline save bar: a name field and the confirm button (disabled while the name is empty).
-fn save_bar<'a>(ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
-	let name = ui.preset_name_draft.trim().to_string();
-	let save = (!name.is_empty()).then(|| msg(TextEdit::SaveUserPreset(name)));
-	let input = text_input("Preset name…", &ui.preset_name_draft)
-		.on_input(|draft| msg(TextEdit::SetPresetNameDraft(draft)))
-		.on_submit_maybe(save.clone())
-		.size(FONT_UI)
-		.line_height(control_line_height())
-		.padding([SPACE_1, 8.0])
-		.width(Length::Fill)
-		.style(widgets::text_input);
-	let confirm = widgets::tip(
-		button(button_body_center(icon(Icon::Check, 12.0, TEXT_PRIMARY_COLOR_INVERTED)))
-			.padding(0)
-			.width(CONTROL_CONTENT_HEIGHT)
-			.height(ROW_HEIGHT)
-			.style(widgets::button_accent)
-			.on_press_maybe(save),
-		"Save preset",
-		tooltip::Position::Left,
-	);
-	labelled(
-		"Save as",
-		row![input, confirm].spacing(SPACE_2).align_y(Alignment::Center).into(),
-	)
-}
-
-/// Compact square icon button of the preset row (20 × row height).
-fn preset_button<'a>(
-	glyph: Icon,
-	tip: &'a str,
-	active: bool,
-	on_press: InspectorMessage,
-) -> Element<'a, InspectorMessage> {
-	widgets::tip(
-		button(button_body_center(icon(glyph, 12.0, TEXT_SECONDARY_COLOR)))
-			.padding(0)
-			.width(CONTROL_CONTENT_HEIGHT)
-			.height(ROW_HEIGHT)
-			.style(widgets::button_toggle(active))
-			.on_press(on_press),
-		tip,
-		tooltip::Position::Left,
-	)
 }
 
 // ---------------------------------------------------------------------------

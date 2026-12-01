@@ -126,7 +126,7 @@ fn on_window_event(event: iced::Event, status: iced::event::Status, _id: iced::w
 /// What typing into an Inspector text widget does to inline canvas editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTextFocus {
-	/// The field replaces the canvas session (content editor, layer name, preset name).
+	/// The field replaces the canvas session (content editor, layer name).
 	EndsInlineEdit,
 	/// The field acts on the inline selection (span fill hex, font filter for the span's family):
 	/// the session and its selection stay, only the canvas IME request pauses.
@@ -139,8 +139,9 @@ fn inspector_text_focus(msg: &InspectorMessage) -> Option<InspectorTextFocus> {
 	match msg {
 		// スクロールだけではエディタを使い始めたことにならない
 		InspectorMessage::Text(TextEdit::EditorAction(iced::widget::text_editor::Action::Scroll { .. })) => None,
-		InspectorMessage::Text(TextEdit::EditorAction(_) | TextEdit::SetPresetNameDraft(_))
-		| InspectorMessage::Rename(_) => Some(InspectorTextFocus::EndsInlineEdit),
+		InspectorMessage::Text(TextEdit::EditorAction(_)) | InspectorMessage::Rename(_) => {
+			Some(InspectorTextFocus::EndsInlineEdit)
+		}
 		InspectorMessage::Text(TextEdit::SetFontSearch(_)) | InspectorMessage::HexEdited(_) => {
 			Some(InspectorTextFocus::SuspendsIme)
 		}
@@ -2909,7 +2910,6 @@ impl NadeApp {
 				.composition(&composition)
 				.map_or([1920.0, 1080.0], |comp| [comp.width() as f32, comp.height() as f32]),
 			text_selection: self.inline_text_selection(instance),
-			preset_dir: Some(self.inspector_ui.preset_dir()),
 			effect_target: self.inspector_ui.effect_target,
 		};
 		let Some(obj) = self
@@ -2943,13 +2943,6 @@ impl NadeApp {
 		}
 		if let Some(animator) = outcome.added_animator {
 			self.inspector_ui.expand_animator(instance, animator);
-		}
-		if outcome.presets_changed {
-			// 保存・削除が確定してから選択を更新する
-			self.inspector_ui.finish_preset_change(
-				outcome.saved_user_preset.as_deref(),
-				outcome.deleted_user_preset.as_deref(),
-			);
 		}
 		if let Some((icon, text)) = outcome.toast {
 			self.show_toast(icon, text);
@@ -4255,10 +4248,6 @@ mod tests {
 			inspector_text_focus(&InspectorMessage::Text(TextEdit::EditorAction(
 				iced::widget::text_editor::Action::SelectAll
 			))),
-			ends
-		);
-		assert_eq!(
-			inspector_text_focus(&InspectorMessage::Text(TextEdit::SetPresetNameDraft("A".into()))),
 			ends
 		);
 		assert_eq!(

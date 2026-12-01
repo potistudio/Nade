@@ -7,7 +7,7 @@ use nade_typography::{
 	AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope,
 	LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, PaintOrder, RangeShape, RangeUnit, StrokeJoin,
 	StrokePosition, TextAlign, TextAnimatorPreset, TextEffectScope, TextOrientation, TextPropertyChannel,
-	TextStylePreset, TextTransform, WritingMode,
+	TextTransform, WritingMode,
 };
 
 /// A row in the Transform section. Vector rows edit several channels.
@@ -472,17 +472,6 @@ pub enum TextEdit {
 	EditorAction(text_editor::Action),
 	/// Replace the layer's static text.
 	SetText(String),
-	/// Apply a reusable text style preset to the layer (text, spans, keyframes and box
-	/// geometry stay).
-	ApplyPreset(Box<TextStylePreset>),
-	/// Show / hide the inline preset save bar (panel-local).
-	TogglePresetSave,
-	/// Name the preset save bar holds (panel-local).
-	SetPresetNameDraft(String),
-	/// Save the layer's current look as the user preset `name` in the preset library.
-	SaveUserPreset(String),
-	/// Delete the user preset called `name` (built-in presets are never deletable).
-	DeleteUserPreset(String),
 	/// Font family filter (panel-local).
 	SetFontSearch(String),
 	/// Pick a catalog family: snaps weight / italic to an available face and clears the
