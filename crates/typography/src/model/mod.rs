@@ -6,7 +6,6 @@ pub mod document;
 pub mod editing;
 pub mod font;
 pub mod paragraph;
-pub mod preset;
 pub mod rich_text;
 pub mod style;
 
@@ -38,11 +37,6 @@ pub use font::{
 };
 pub use paragraph::{
 	BlockAlign, BoxMode, LineBreakMode, LineHeightMode, OverflowMode, ParagraphStyle, TextAlign, WritingMode,
-};
-pub use preset::{
-	CLEAN_SUBTITLE_PRESET, MINIMAL_TITLE_PRESET, ParagraphStyleSubset, TextStylePreset, VARIETY_DOUBLE_STROKE_PRESET,
-	VERTICAL_CINEMA_PRESET, builtin_preset, builtin_presets, clean_subtitle_preset, load_presets_from_dir,
-	minimal_title_preset, preset_filename, variety_double_stroke_preset, vertical_cinema_preset,
 };
 pub use rich_text::{
 	KerningOverride, StyleSpan, ceil_grapheme_boundary, coalesce_spans, flatten_spans, floor_grapheme_boundary,

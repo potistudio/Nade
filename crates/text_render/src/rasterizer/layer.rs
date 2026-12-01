@@ -2340,21 +2340,15 @@ mod tests {
 	}
 
 	#[test]
-	fn every_builtin_preset_renders() {
-		for preset in nade_typography::builtin_presets() {
-			let mut document = TextDocument::new("Subtitle 字幕 123");
-			preset.apply_to(&mut document);
-			let evaluated = document.evaluate(0.0);
-			let layout = layout_text(&evaluated, &FontCatalog::with_bundled_only());
-			let center = layout.layout_bounds.center();
-			let matrix = Affine::translate((256.0 - center[0]).round(), (256.0 - center[1]).round());
-			let layer = render_text_layer(&layout, &evaluated, &matrix, [512, 512]).expect("renders");
-			assert!(
-				layer.pixels.iter().any(|pixel| pixel[3] > 0.01),
-				"{} renders visible pixels",
-				preset.name
-			);
-		}
+	fn subtitle_look_renders() {
+		let mut document = TextDocument::new("Subtitle 字幕 123");
+		nade_typography::apply_subtitle_style(&mut document);
+		let evaluated = document.evaluate(0.0);
+		let layout = layout_text(&evaluated, &FontCatalog::with_bundled_only());
+		let center = layout.layout_bounds.center();
+		let matrix = Affine::translate((256.0 - center[0]).round(), (256.0 - center[1]).round());
+		let layer = render_text_layer(&layout, &evaluated, &matrix, [512, 512]).expect("renders");
+		assert!(layer.pixels.iter().any(|pixel| pixel[3] > 0.01));
 	}
 
 	#[test]

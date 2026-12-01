@@ -11,10 +11,12 @@
 //! [`cues_to_clips`] expands one clip per cue.
 
 use crate::model::animation::{KEY_TIME_EPSILON, SourceTextTrack};
+use crate::model::appearance::{BLACK, BackgroundScope, FillStyle, PaintOrder, TextBackground, TextStroke, WHITE};
 use crate::model::document::TextDocument;
-use crate::model::preset::{TextStylePreset, clean_subtitle_preset};
+use crate::model::font::FontSpec;
+use crate::model::paragraph::{BlockAlign, LineHeightMode, TextAlign};
 use crate::model::rich_text::{StyleSpan, flatten_spans};
-use crate::model::style::CharacterStylePatch;
+use crate::model::style::{CharacterStyle, CharacterStylePatch};
 
 /// Longest clip name [`cues_to_clips`] builds before truncating (in characters).
 const MAX_CLIP_NAME_CHARS: usize = 32;
@@ -83,12 +85,8 @@ pub fn parse_srt(input: &str) -> Vec<SubtitleCue> {
 ///
 /// Returns `(start_time, duration, document)`, where `document.source_text` holds the keys at
 /// their composition times (shift the document by `-start_time` for layer-local keys). The
-/// document's fallback text is empty. `preset` defaults to
-/// [`clean_subtitle_preset`] and never touches the keys.
-pub fn cues_to_source_text_document(
-	cues: &[SubtitleCue],
-	preset: Option<&TextStylePreset>,
-) -> Option<(f32, f32, TextDocument)> {
+/// document's fallback text is empty. It carries the [`apply_subtitle_style`] look.
+pub fn cues_to_source_text_document(cues: &[SubtitleCue]) -> Option<(f32, f32, TextDocument)> {
 	let mut ordered: Vec<&SubtitleCue> = cues.iter().filter(|cue| is_valid_cue(cue)).collect();
 	let first = ordered.iter().map(|cue| cue.start_secs).fold(f32::INFINITY, f32::min);
 	let last = ordered.iter().map(|cue| cue.end_secs).fold(f32::NEG_INFINITY, f32::max);
@@ -119,23 +117,20 @@ pub fn cues_to_source_text_document(
 	// Fallback content stays empty: the track alone decides what the layer shows.
 	let mut document = TextDocument::new("");
 	document.source_text = track;
-	let preset = preset.cloned().unwrap_or_else(clean_subtitle_preset);
-	preset.apply_to(&mut document);
+	apply_subtitle_style(&mut document);
 	Some((first, last - first, document))
 }
 
 /// Expands one clip per cue (`start_time` / `duration` in composition seconds).
 ///
-/// `preset` defaults to [`clean_subtitle_preset`]; each clip's document carries the cue text,
-/// its spans and that look.
-pub fn cues_to_clips(cues: &[SubtitleCue], preset: Option<&TextStylePreset>) -> Vec<SubtitleClip> {
-	let preset = preset.cloned().unwrap_or_else(clean_subtitle_preset);
+/// Each clip's document carries the cue text, its spans and the [`apply_subtitle_style`] look.
+pub fn cues_to_clips(cues: &[SubtitleCue]) -> Vec<SubtitleClip> {
 	cues.iter()
 		.filter(|cue| is_valid_cue(cue))
 		.map(|cue| {
 			let mut document = TextDocument::new(cue.text.clone());
 			document.spans = cue.spans.clone();
-			preset.apply_to(&mut document);
+			apply_subtitle_style(&mut document);
 			SubtitleClip {
 				name: clip_name(cue),
 				start_time: cue.start_secs,
@@ -144,6 +139,41 @@ pub fn cues_to_clips(cues: &[SubtitleCue], preset: Option<&TextStylePreset>) -> 
 			}
 		})
 		.collect()
+}
+
+/// Gives `document` the readable subtitle look: white 42px text, a thin black outside stroke
+/// and a semi-transparent rounded plate per line. Text, spans and keys stay.
+pub fn apply_subtitle_style(document: &mut TextDocument) {
+	document.default_style = CharacterStyle {
+		font: FontSpec {
+			weight: 600,
+			..FontSpec::default()
+		},
+		font_size: 42.0,
+		..CharacterStyle::default()
+	};
+	document.paragraph.alignment = TextAlign::Center;
+	document.paragraph.block_alignment = BlockAlign::Center;
+	document.paragraph.line_height = LineHeightMode::Auto(1.25);
+	document.appearance.fill = FillStyle::Solid(WHITE);
+	document.appearance.strokes = vec![TextStroke {
+		id: 0,
+		color: BLACK,
+		width: 4.0,
+		..TextStroke::default()
+	}];
+	document.appearance.paint_order = PaintOrder::FillOverStroke;
+	document.appearance.background = TextBackground {
+		enabled: true,
+		scope: BackgroundScope::PerLine,
+		color: [0.0, 0.0, 0.0, 0.62],
+		padding: [8.0, 16.0, 8.0, 16.0],
+		corner_radius: 8.0,
+		..TextBackground::default()
+	};
+	// The strokes were replaced: curves keyed by the old stroke ids would animate the new one.
+	document.animation.stroke_widths.clear();
+	document.animation.stroke_colors.clear();
 }
 
 fn clip_name(cue: &SubtitleCue) -> String {
@@ -479,10 +509,7 @@ fn parse_hex_color(hex: &str) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::paragraph::{TextAlign, WritingMode};
-	use crate::model::preset::{
-		CLEAN_SUBTITLE_PRESET, MINIMAL_TITLE_PRESET, clean_subtitle_preset, minimal_title_preset,
-	};
+	use crate::model::paragraph::WritingMode;
 	use crate::model::rich_text::style_at;
 	use crate::model::style::CharacterStyle;
 
@@ -639,7 +666,7 @@ mod tests {
 			"1\n00:00:01,000 --> 00:00:03,000\n<b>First</b>\n\n\
 			 2\n00:00:05,000 --> 00:00:06,000\nSecond\n",
 		);
-		let (start, duration, document) = cues_to_source_text_document(&cues, None).expect("document");
+		let (start, duration, document) = cues_to_source_text_document(&cues).expect("document");
 		assert_eq!(start, 1.0);
 		assert!((duration - 5.0).abs() < 1e-5);
 		assert_eq!(
@@ -674,7 +701,7 @@ mod tests {
 		);
 		assert_eq!(document.text, "");
 
-		// The default look is Clean Subtitle and styling never eats the keys.
+		// The subtitle look never eats the keys.
 		assert_eq!(document.default_style.font_size, 42.0);
 		assert!(document.appearance.background.enabled);
 		assert_eq!(document.paragraph.alignment, TextAlign::Center);
@@ -682,12 +709,7 @@ mod tests {
 		assert_eq!(evaluated.text, "First");
 		assert_eq!(evaluated.style_at(0).font.weight, 700);
 		assert_eq!(evaluated.spans, flatten_spans("First", &cues[0].spans));
-
-		// A caller's preset replaces the look only.
-		let (_, _, styled) = cues_to_source_text_document(&cues, Some(&minimal_title_preset())).unwrap();
-		assert_eq!(styled.default_style.font_size, 72.0);
-		assert_eq!(styled.source_text.keys, document.source_text.keys);
-		assert!(cues_to_source_text_document(&[], None).is_none());
+		assert!(cues_to_source_text_document(&[]).is_none());
 	}
 
 	#[test]
@@ -696,7 +718,7 @@ mod tests {
 			"1\n00:00:00,000 --> 00:00:02,000\nA\n\n\
 			 2\n00:00:01,500 --> 00:00:03,000\nB\n",
 		);
-		let (start, duration, document) = cues_to_source_text_document(&cues, None).unwrap();
+		let (start, duration, document) = cues_to_source_text_document(&cues).unwrap();
 		assert_eq!(start, 0.0);
 		assert_eq!(duration, 3.0);
 		// The overlapping cue takes over at 1.5 s; no blank key kills it at 2.0 s.
@@ -707,14 +729,14 @@ mod tests {
 	}
 
 	#[test]
-	fn clips_carry_timing_spans_and_preset() {
+	fn clips_carry_timing_spans_and_the_subtitle_look() {
 		let cues = parse_srt(
 			"1\n00:00:01,500 --> 00:00:04,000\nFirst <i>line</i>\nsecond line\n\n\
 			 2\n00:00:05,000 --> 00:00:06,250\n",
 		);
 		// The second cue has no text lines, so only the first survives.
 		assert_eq!(cues.len(), 1);
-		let clips = cues_to_clips(&cues, None);
+		let clips = cues_to_clips(&cues);
 		assert_eq!(clips.len(), 1);
 		let clip = &clips[0];
 		assert_eq!(clip.name, "First line");
@@ -724,30 +746,22 @@ mod tests {
 		assert_eq!(clip.document.spans, cues[0].spans);
 		assert_eq!(clip.document.default_style.font_size, 42.0);
 		assert!(clip.document.appearance.background.enabled);
-
-		let styled = cues_to_clips(&cues, Some(&minimal_title_preset()));
-		assert_eq!(styled[0].document.default_style.font_size, 72.0);
-		assert_eq!(styled[0].document.text, clip.document.text);
-		assert!(cues_to_clips(&[], None).is_empty());
+		assert!(cues_to_clips(&[]).is_empty());
 
 		// Names stay short and never split a character.
 		let mut cue = cues[0].clone();
 		cue.text = "縦書きのとても長い字幕タイトルがここにあります".repeat(2);
 		cue.spans.clear();
-		let clip = &cues_to_clips(&[cue.clone()], None)[0];
+		let clip = &cues_to_clips(&[cue.clone()])[0];
 		assert!(clip.name.chars().count() <= MAX_CLIP_NAME_CHARS + 1);
 		assert!(clip.name.ends_with('…'));
 		assert!(cue.text.starts_with(&clip.name[..clip.name.len() - '…'.len_utf8()]));
 	}
 
 	#[test]
-	fn builtin_preset_names_line_up_with_the_importer() {
-		assert_eq!(clean_subtitle_preset().name, CLEAN_SUBTITLE_PRESET);
-		assert_ne!(minimal_title_preset().name, CLEAN_SUBTITLE_PRESET);
-		assert!(clean_subtitle_preset().name != MINIMAL_TITLE_PRESET);
-		// Vertical presets do not change how SRT text is converted.
+	fn subtitles_stay_horizontal() {
 		let cues = parse_srt("1\n00:00:00,000 --> 00:00:01,000\nx\n");
-		let (_, _, document) = cues_to_source_text_document(&cues, None).unwrap();
+		let (_, _, document) = cues_to_source_text_document(&cues).unwrap();
 		assert_eq!(document.paragraph.writing_mode, WritingMode::HorizontalTb);
 	}
 
@@ -773,18 +787,18 @@ mod tests {
 		];
 		assert!(cues.iter().filter(|cue| is_valid_cue(cue)).count() == 1);
 
-		let clips = cues_to_clips(&cues, None);
+		let clips = cues_to_clips(&cues);
 		assert_eq!(clips.len(), 1);
 		assert_eq!(clips[0].name, "valid");
 		assert_eq!((clips[0].start_time, clips[0].duration), (2.0, 1.0));
 
-		let (start, duration, document) = cues_to_source_text_document(&cues, None).unwrap();
+		let (start, duration, document) = cues_to_source_text_document(&cues).unwrap();
 		assert_eq!((start, duration), (2.0, 1.0));
 		assert_eq!(document.source_text.key_times(), vec![2.0, 3.0]);
 		assert!(document.source_text.keys.iter().all(|key| key.time.is_finite()));
 
 		let only_invalid = &cues[..5];
-		assert!(cues_to_source_text_document(only_invalid, None).is_none());
-		assert!(cues_to_clips(only_invalid, None).is_empty());
+		assert!(cues_to_source_text_document(only_invalid).is_none());
+		assert!(cues_to_clips(only_invalid).is_empty());
 	}
 }

@@ -26,9 +26,7 @@ use nade_domain::{
 	TransformAnimation, TransformProperty,
 };
 use nade_renderer::Scene;
-use nade_typography::{
-	BoxMode, Caret, OverflowMode, SubtitleCue, clean_subtitle_preset, cues_to_clips, cues_to_source_text_document,
-};
+use nade_typography::{BoxMode, Caret, OverflowMode, SubtitleCue, cues_to_clips, cues_to_source_text_document};
 
 use crate::history::{CoalesceKey, CoalesceKind, History};
 use crate::inline_text::{InlineTextEdit, KeyInput, KeyOutcome, coalesce_kind, layout_document};
@@ -3998,15 +3996,14 @@ fn subtitle_box_mode(comp: &Composition) -> BoxMode {
 /// Imports `cues` as one text layer: its Source Text holds every cue as a Hold key and the
 /// gaps stay blank.
 ///
-/// The layer is styled with [`clean_subtitle_preset`], placed in the lower third and opens a
+/// The layer gets the importer's subtitle look, is placed in the lower third and opens a
 /// new front-most track, so the subtitles sit above the picture.
 fn import_srt_as_track(
 	project: &mut Project,
 	composition_id: CompositionId,
 	cues: &[SubtitleCue],
 ) -> Option<SubtitleImport> {
-	let preset = clean_subtitle_preset();
-	let (start, duration, mut document) = cues_to_source_text_document(cues, Some(&preset))?;
+	let (start, duration, mut document) = cues_to_source_text_document(cues)?;
 	let node_id = project.create_node();
 	let comp = project.composition_mut(&composition_id)?;
 	let position = subtitle_position(comp);
@@ -4033,8 +4030,7 @@ fn import_srt_as_clips(
 	composition_id: CompositionId,
 	cues: &[SubtitleCue],
 ) -> Option<SubtitleImport> {
-	let preset = clean_subtitle_preset();
-	let clips = cues_to_clips(cues, Some(&preset));
+	let clips = cues_to_clips(cues);
 	if clips.is_empty() {
 		return None;
 	}
