@@ -33,7 +33,7 @@ pub use cache::{
 	CacheStats, DEFAULT_LAYOUT_CACHE_BYTES, DEFAULT_LAYOUT_CACHE_ENTRIES, LayoutCacheKey, TextLayoutCache,
 };
 pub use font_catalog::{
-	FontBytes, FontCatalog, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
+	FontBytes, FontCatalog, FontFamilyNames, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
 };
 pub use interactive::{Caret, CaretAffinity, CursorMove, EMPTY_LINE_SELECTION_RATIO};
 pub use layout::{

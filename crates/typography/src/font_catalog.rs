@@ -300,6 +300,16 @@ pub struct ResolvedFont {
 	pub is_missing: bool,
 }
 
+/// A family and the other names its faces give it, such as the Japanese `A P-OTF A1ゴシック Std`
+/// of `A P-OTF A1Gothic Std`, so a search finds it under either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFamilyNames {
+	/// The catalog's name (each face's first, usually English, family name).
+	pub family: String,
+	/// The other names, in the order the faces list them.
+	pub localized: Vec<String>,
+}
+
 /// One face of a family, for weight / style pickers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FontVariantInfo {
@@ -500,15 +510,16 @@ impl FontCatalog {
 
 	/// Every family name, deduplicated and sorted. Hidden system families (`.SF…`) are omitted.
 	pub fn families(&self) -> Vec<String> {
-		let mut families: Vec<String> = self
-			.db
-			.faces()
-			.filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
-			.filter(|name| !name.starts_with('.') && !name.trim().is_empty())
-			.collect();
-		families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
-		families.dedup();
-		families
+		self.family_names().into_iter().map(|names| names.family).collect()
+	}
+
+	/// Every family with its localized names, sorted like [`Self::families`].
+	pub fn family_names(&self) -> Vec<FontFamilyNames> {
+		group_family_names(
+			self.db
+				.faces()
+				.map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+		)
 	}
 
 	/// The catalog's spelling of `family`, matched ignoring case, spaces and punctuation.
@@ -1086,12 +1097,79 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 	lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Groups the family names of each face (catalog name first) by catalog name, sorted case
+/// insensitively. Hidden (`.`-prefixed) and blank names are dropped.
+fn group_family_names<'a, Names>(faces: impl Iterator<Item = Names>) -> Vec<FontFamilyNames>
+where
+	Names: Iterator<Item = &'a str>,
+{
+	let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+	for mut names in faces {
+		let Some(family) = names.next() else {
+			continue;
+		};
+		if is_hidden_family(family) {
+			continue;
+		}
+		let localized = groups.entry(family.to_string()).or_default();
+		for name in names {
+			if name != family && !is_hidden_family(name) && !localized.iter().any(|known| known == name) {
+				localized.push(name.to_string());
+			}
+		}
+	}
+	let mut families: Vec<FontFamilyNames> = groups
+		.into_iter()
+		.map(|(family, localized)| FontFamilyNames { family, localized })
+		.collect();
+	families.sort_by(|a, b| {
+		a.family
+			.to_lowercase()
+			.cmp(&b.family.to_lowercase())
+			.then_with(|| a.family.cmp(&b.family))
+	});
+	families
+}
+
+fn is_hidden_family(name: &str) -> bool {
+	name.starts_with('.') || name.trim().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 
 	fn catalog() -> FontCatalog {
 		FontCatalog::with_bundled_only()
+	}
+
+	#[test]
+	fn family_names_group_localized_names() {
+		let faces: [&[&str]; 5] = [
+			&["Hiragino Sans", "ヒラギノ角ゴシック"],
+			&["Hiragino Sans", "ヒラギノ角ゴシック", "Hiragino Sans"],
+			&["arial"],
+			&[".SF NS", "Hidden"],
+			&["Aoto", ".Private", "あおと"],
+		];
+		let names = group_family_names(faces.iter().map(|names| names.iter().copied()));
+		assert_eq!(
+			names,
+			vec![
+				FontFamilyNames {
+					family: "Aoto".to_string(),
+					localized: vec!["あおと".to_string()],
+				},
+				FontFamilyNames {
+					family: "arial".to_string(),
+					localized: Vec::new(),
+				},
+				FontFamilyNames {
+					family: "Hiragino Sans".to_string(),
+					localized: vec!["ヒラギノ角ゴシック".to_string()],
+				},
+			]
+		);
 	}
 
 	#[test]
