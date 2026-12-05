@@ -67,6 +67,8 @@ fn control_line_height() -> LineHeight {
 
 /// Height of the space between two groups of text rows, with the groove centred in it.
 const GROUP_DIVIDER_HEIGHT: f32 = 16.0;
+/// Gap left on each side of the groove, so it stops short of the card edges.
+const GROUP_DIVIDER_INSET: f32 = 24.0;
 
 /// A dark line over a thinner light one, so the break between two groups reads as a groove.
 fn group_divider<'a>() -> Element<'a, InspectorMessage> {
@@ -82,7 +84,9 @@ fn group_divider<'a>() -> Element<'a, InspectorMessage> {
 		line(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.3)),
 		line(0.5, Color::from_rgba(1.0, 1.0, 1.0, 0.05)),
 	])
+	.width(Length::Fill)
 	.height(GROUP_DIVIDER_HEIGHT)
+	.padding([0.0, GROUP_DIVIDER_INSET])
 	.align_y(Alignment::Center)
 	.into()
 }
