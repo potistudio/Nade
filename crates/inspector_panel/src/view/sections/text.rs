@@ -3,8 +3,8 @@
 
 use iced::keyboard;
 use iced::widget::text::LineHeight;
-use iced::widget::{Space, button, column, container, pick_list, row, slider, stack, text_editor, tooltip};
-use iced::{Alignment, Element, Font, Length, Padding, font};
+use iced::widget::{Space, button, column, container, pick_list, row, rule, slider, stack, text_editor, tooltip};
+use iced::{Alignment, Color, Element, Font, Length, Padding, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	ACCENT_BRIGHT_COLOR, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
@@ -67,7 +67,14 @@ fn control_line_height() -> LineHeight {
 
 /// Hairline with breathing room that separates two groups of text rows.
 fn group_divider<'a>() -> Element<'a, InspectorMessage> {
-	container(widgets::separator()).padding([SPACE_1, 0.0]).into()
+	container(rule::horizontal(1).style(|_theme| rule::Style {
+		color: Color::from_rgba(1.0, 1.0, 1.0, 0.035),
+		radius: 0.0.into(),
+		fill_mode: rule::FillMode::Full,
+		snap: true,
+	}))
+	.padding([SPACE_1, 0.0])
+	.into()
 }
 
 pub(crate) fn text_rows<'a>(
