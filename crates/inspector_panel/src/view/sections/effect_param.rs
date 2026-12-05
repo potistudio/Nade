@@ -12,7 +12,7 @@ use nade_domain::{LayerEffect, ParamKind};
 use crate::draggable_number::{KeyState, number_field};
 use crate::target::LayerTarget;
 use crate::view::sections::effects::effect_message;
-use crate::view::{EFFECT_LABEL_WIDTH, KEY_CLUSTER_WIDTH, ROW_HEIGHT};
+use crate::view::{EFFECT_LABEL_WIDTH, KEY_CLUSTER_WIDTH, ROW_HEIGHT, property_name};
 use crate::{EffectEdit, InspectorMessage};
 
 pub(crate) fn effect_key_state(effect: &LayerEffect, slot: usize, time: f32) -> KeyState {
@@ -214,11 +214,12 @@ pub(crate) fn effect_param_row<'a>(
 	};
 	row![
 		keys,
-		ui_label(spec.name, FONT_UI)
-			.color(TEXT_SECONDARY_COLOR)
-			.wrapping(iced::widget::text::Wrapping::None)
-			.width(EFFECT_LABEL_WIDTH)
-			.align_x(Alignment::End),
+		property_name(
+			ui_label(spec.name, FONT_UI)
+				.color(TEXT_SECONDARY_COLOR)
+				.wrapping(iced::widget::text::Wrapping::None),
+			EFFECT_LABEL_WIDTH,
+		),
 		control,
 	]
 	.spacing(SPACE_1)

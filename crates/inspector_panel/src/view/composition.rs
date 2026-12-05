@@ -13,8 +13,8 @@ use nade_core::CompositionSummary;
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
 use crate::target::CompositionChoice;
-use crate::view::ROW_HEIGHT;
 use crate::view::header::badge;
+use crate::view::{ROW_HEIGHT, property_name};
 
 pub(crate) fn composition_view<'a>(
 	summary: CompositionSummary<'a>,
@@ -109,20 +109,15 @@ pub(crate) fn composition_view<'a>(
 	.wrap()
 	.vertical_spacing(SPACE_2);
 
-	let setting_label = |label: &'a str| {
-		ui_label(label, FONT_UI)
-			.color(TEXT_SECONDARY_COLOR)
-			.width(76)
-			.align_x(Alignment::End)
-	};
+	let setting_label = |label: &'a str| property_name(ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR), 76.0);
 	let settings = container(
 		column![
 			row![setting_label("Duration"), duration]
-				.spacing(SPACE_2)
+				.spacing(SPACE_1)
 				.align_y(Alignment::Center)
 				.height(ROW_HEIGHT),
 			row![setting_label("Background"), backgrounds]
-				.spacing(SPACE_2)
+				.spacing(SPACE_1)
 				.align_y(Alignment::Center),
 			row![
 				setting_label("Add to"),
@@ -136,11 +131,11 @@ pub(crate) fn composition_view<'a>(
 				.style(widgets::pick_list)
 				.menu_style(widgets::menu),
 			]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.height(ROW_HEIGHT),
 		]
-		.spacing(SPACE_2),
+		.spacing(SPACE_1),
 	)
 	.padding([SPACE_3, SPACE_4 + 2.0])
 	.style(widgets::card);

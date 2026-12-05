@@ -26,7 +26,7 @@ use crate::view::font_picker::FontPicker;
 use crate::view::sections::key_cluster::{RowKeys, key_cluster};
 use crate::view::sections::text_animators::animator_rows;
 use crate::view::sections::text_appearance::appearance_groups;
-use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, keyed, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, keyed, labelled, property_name};
 use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit, TextPropertyKeyGroup};
 
 /// Content editor height: about four lines of UI text.
@@ -154,11 +154,12 @@ fn content_row<'a>(document: &'a TextDocument, time: f32, ui: &'a InspectorUi) -
 	});
 	row![
 		cluster,
-		container(ui_label("Content", FONT_UI).color(TEXT_SECONDARY_COLOR))
-			.width(LABEL_WIDTH)
-			.align_x(Alignment::End)
-			.height(ROW_HEIGHT)
-			.align_y(Alignment::Center),
+		container(property_name(
+			ui_label("Content", FONT_UI).color(TEXT_SECONDARY_COLOR),
+			LABEL_WIDTH
+		))
+		.height(ROW_HEIGHT)
+		.align_y(Alignment::Center),
 		editor,
 	]
 	.spacing(SPACE_1)

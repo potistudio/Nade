@@ -9,7 +9,7 @@ use nade_constants::widgets;
 use crate::InspectorMessage;
 use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
-use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_PAD, LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
 
 /// Width of a color swatch in a row.
 pub(crate) const SWATCH_WIDTH: f32 = 22.0;
@@ -147,7 +147,7 @@ pub(crate) fn wells_row<'a>(
 	on_pick: impl Fn([f32; 3]) -> InspectorMessage + 'a,
 ) -> Element<'a, InspectorMessage> {
 	row![
-		Space::new().width(LEADING_WIDTH + LABEL_WIDTH + SPACE_1 * 2.0),
+		Space::new().width(LEADING_WIDTH + LABEL_WIDTH + LABEL_PAD + SPACE_1 * 2.0),
 		color_wells(color, on_pick)
 	]
 	.into()

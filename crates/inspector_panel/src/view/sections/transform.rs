@@ -12,7 +12,7 @@ use nade_domain::{Instance, TransformProperty};
 use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
-use crate::view::{LABEL_WIDTH, ROW_HEIGHT};
+use crate::view::{LABEL_WIDTH, ROW_HEIGHT, property_name};
 use crate::{InspectorMessage, PropertyGroup};
 
 pub(crate) fn reset_button<'a>() -> Element<'a, InspectorMessage> {
@@ -212,10 +212,10 @@ pub(crate) fn property_row<'a>(
 
 	row![
 		key_cluster(layer, group),
-		ui_label(group.label(), FONT_UI)
-			.color(TEXT_SECONDARY_COLOR)
-			.width(LABEL_WIDTH)
-			.align_x(Alignment::End),
+		property_name(
+			ui_label(group.label(), FONT_UI).color(TEXT_SECONDARY_COLOR),
+			LABEL_WIDTH
+		),
 		fields,
 	]
 	.spacing(SPACE_1)

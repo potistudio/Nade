@@ -27,7 +27,7 @@ use crate::view::sections::effect_block::small_button;
 use crate::view::sections::fill::{color_swatch, keyed_alpha_field};
 use crate::view::sections::key_cluster::{RowKeys, key_cluster, no_keys};
 use crate::view::sections::text::{fill_segment, toggle_button};
-use crate::view::{CONTROL_CONTENT_HEIGHT, ROW_HEIGHT, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_PAD, ROW_HEIGHT, labelled, property_name};
 use crate::{
 	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, InspectorMessage, TextAnimatorEdit, TextEdit,
 };
@@ -306,6 +306,7 @@ fn selector_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 		"Shuffle the order the units are selected in",
 		Length::Fixed(ANIMATOR_LABEL_WIDTH),
 	);
+	let toggle = container(toggle).width(ANIMATOR_LABEL_WIDTH + LABEL_PAD);
 	let seed = number_field(animator.selector.random_seed as f32, move |seed| {
 		animator_message(id, TextAnimatorEdit::SetRandomSeed(seed.max(0.0).round() as u32))
 	})
@@ -495,6 +496,7 @@ fn optional_row<'a>(animator: &TextAnimator, prop: AnimatorOptionalProp, time: f
 		},
 		tooltip::Position::Left,
 	);
+	let switch: Element<'a, InspectorMessage> = container(switch).width(ANIMATOR_LABEL_WIDTH + LABEL_PAD).into();
 	if !enabled {
 		return row![no_keys(), switch, Space::new().width(Length::Fill)]
 			.spacing(SPACE_1)
@@ -591,10 +593,10 @@ fn plain_row<'a>(
 ) -> Element<'a, InspectorMessage> {
 	row![
 		no_keys(),
-		ui_label(label, FONT_UI)
-			.color(TEXT_SECONDARY_COLOR)
-			.width(ANIMATOR_LABEL_WIDTH)
-			.align_x(Alignment::End),
+		property_name(
+			ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR),
+			ANIMATOR_LABEL_WIDTH
+		),
 		content,
 	]
 	.spacing(SPACE_1)
@@ -611,12 +613,12 @@ fn channel_row<'a>(
 	label: impl text::IntoFragment<'a>,
 	content: Element<'a, InspectorMessage>,
 ) -> Element<'a, InspectorMessage> {
-	let label: Element<'a, InspectorMessage> = ui_label(label, FONT_UI)
-		.color(TEXT_SECONDARY_COLOR)
-		.wrapping(Wrapping::None)
-		.width(ANIMATOR_LABEL_WIDTH)
-		.align_x(Alignment::End)
-		.into();
+	let label = property_name(
+		ui_label(label, FONT_UI)
+			.color(TEXT_SECONDARY_COLOR)
+			.wrapping(Wrapping::None),
+		ANIMATOR_LABEL_WIDTH,
+	);
 	keyed_row(animator, group, time, label, content)
 }
 

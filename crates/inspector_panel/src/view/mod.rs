@@ -22,7 +22,7 @@ use crate::view::empty::empty_state;
 use crate::view::layer::layer_view;
 
 pub use font_picker::font_picker_id;
-pub(crate) use labelled::{LEADING_WIDTH, keyed, labelled};
+pub(crate) use labelled::{LABEL_PAD, LEADING_WIDTH, keyed, labelled, property_name};
 
 /// Wide enough for long row labels such as `Glyph Scale`.
 pub(crate) const LABEL_WIDTH: f32 = 64.0;
