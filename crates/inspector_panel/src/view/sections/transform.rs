@@ -166,7 +166,7 @@ pub(crate) fn property_row<'a>(
 				.style(widgets::button_toggle(ui.scale_linked))
 				.on_press(InspectorMessage::ToggleScaleLink),
 				"Constrain Proportions",
-				tooltip::Position::Left,
+				tooltip::Position::Top,
 			);
 			row![
 				field(TransformProperty::ScaleX)
@@ -175,13 +175,13 @@ pub(crate) fn property_row<'a>(
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
+				link,
 				field(TransformProperty::ScaleY)
 					.prefix("Y", AXIS_Y_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
-				link,
 			]
 			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
