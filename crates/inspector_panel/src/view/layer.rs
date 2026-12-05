@@ -4,13 +4,12 @@ use iced::Element;
 use iced::time::Instant;
 use iced::widget::{column, scrollable};
 use nade_constants::icons::Icon;
-use nade_constants::style::SPACE_4;
+use nade_constants::style::{SPACE_1, SPACE_4};
 use nade_constants::widgets;
 use nade_domain::MediaKind;
 
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
-use crate::view::Rows;
 use crate::view::header::layer_header;
 use crate::view::sections::effects::{accepts_effects, effect_rows, remove_all_effects_button, shown_stack};
 use crate::view::sections::footage::{fit_button, footage_rows};
@@ -52,7 +51,7 @@ pub(crate) fn layer_view<'a>(
 		Some(reset_button()),
 		ui,
 		now,
-		transform_rows.into_iter().fold(Rows::new(), Rows::push).into(),
+		column(transform_rows).spacing(SPACE_1).into(),
 	));
 
 	if let Some(document) = instance.content().as_text_document() {

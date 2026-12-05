@@ -1,15 +1,15 @@
 //! Layer section: parent, blend mode and nested composition.
 
-use iced::widget::{button, pick_list, tooltip};
+use iced::widget::{button, column, pick_list, tooltip};
 use iced::{Element, Length};
 use nade_constants::icons::{Icon, icon};
-use nade_constants::style::{FONT_UI, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
+use nade_constants::style::{FONT_UI, SPACE_1, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_core::BlendMode;
 
 use crate::InspectorMessage;
 use crate::target::{LayerTarget, ParentChoice};
-use crate::view::{ROW_HEIGHT, Rows, labelled};
+use crate::view::{ROW_HEIGHT, labelled};
 
 pub(crate) fn open_comp_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -52,9 +52,7 @@ pub(crate) fn layer_rows<'a>(layer: &LayerTarget<'a>) -> Element<'a, InspectorMe
 	.style(widgets::pick_list)
 	.menu_style(widgets::menu);
 
-	let mut rows = Rows::new()
-		.push(labelled("Parent", parent.into()))
-		.push(labelled("Blend", blend.into()));
+	let mut rows = column![labelled("Parent", parent.into()), labelled("Blend", blend.into())].spacing(SPACE_1);
 	if let Some(name) = layer.nested {
 		rows = rows.push(labelled(
 			"Source",

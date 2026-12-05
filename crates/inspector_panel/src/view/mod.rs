@@ -7,7 +7,6 @@ mod font_picker;
 mod header;
 mod labelled;
 mod layer;
-mod rows;
 mod sections;
 
 use iced::time::Instant;
@@ -24,7 +23,6 @@ use crate::view::layer::layer_view;
 
 pub use font_picker::font_picker_id;
 pub(crate) use labelled::{LABEL_PAD, LEADING_WIDTH, keyed, labelled, property_name};
-pub(crate) use rows::Rows;
 
 /// Wide enough for long row labels such as `Glyph Scale`.
 pub(crate) const LABEL_WIDTH: f32 = 64.0;

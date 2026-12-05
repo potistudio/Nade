@@ -1,14 +1,14 @@
 //! Footage section: source file facts.
 
 use iced::Element;
-use iced::widget::{button, tooltip};
+use iced::widget::{button, column, tooltip};
 use nade_constants::icons::{Icon, icon};
-use nade_constants::style::{FONT_UI, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
+use nade_constants::style::{FONT_UI, SPACE_1, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_domain::{Instance, MediaKind, MediaSource};
 
 use crate::InspectorMessage;
-use crate::view::{ROW_HEIGHT, Rows, labelled};
+use crate::view::{ROW_HEIGHT, labelled};
 
 pub(crate) fn fit_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -37,13 +37,14 @@ pub(crate) fn footage_rows<'a>(
 		.map(|name| name.to_string_lossy().into_owned())
 		.unwrap_or_default();
 
-	let mut rows = Rows::new().push(labelled(
+	let mut rows = column![labelled(
 		"File",
 		ui_label(file, FONT_UI)
 			.color(TEXT_PRIMARY_COLOR)
 			.wrapping(iced::widget::text::Wrapping::None)
-			.into(),
-	));
+			.into()
+	)]
+	.spacing(SPACE_1);
 	if source.kind != MediaKind::Audio {
 		rows = rows.push(fact("Size", format!("{} × {}", source.info.width, source.info.height)));
 	}
