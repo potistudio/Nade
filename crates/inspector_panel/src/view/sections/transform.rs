@@ -4,8 +4,7 @@ use iced::widget::{Space, button, container, row, slider, stack, tooltip};
 use iced::{Alignment, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
-	TEXT_SECONDARY_COLOR,
+	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_3, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{Instance, TransformProperty};
@@ -18,11 +17,11 @@ use crate::{InspectorMessage, PropertyGroup};
 
 /// Gap between the two scale fields; the proportion link sits on it. Linking fills it with the
 /// fields' own background instead of closing it, so no text moves.
-const SCALE_SEAM: f32 = SPACE_2;
+const SCALE_SEAM: f32 = SPACE_1;
 /// Width of the proportion link laid over the seam. It overlaps each field by
 /// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
 /// never covers a value.
-const SCALE_LINK_WIDTH: f32 = 18.0;
+const SCALE_LINK_WIDTH: f32 = 16.0;
 
 pub(crate) fn reset_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
