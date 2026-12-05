@@ -4,7 +4,8 @@ use iced::widget::{Space, button, container, row, slider, stack, tooltip};
 use iced::{Alignment, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_3, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR,
+	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
+	TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{Instance, TransformProperty};
@@ -12,12 +13,15 @@ use nade_domain::{Instance, TransformProperty};
 use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
-use crate::view::{LABEL_WIDTH, ROW_HEIGHT, property_name};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, property_name};
 use crate::{InspectorMessage, PropertyGroup};
 
-/// Width of the proportion link laid over the seam between the scale fields. It stays inside the
-/// fields' own text padding so it never covers a value.
-const SCALE_LINK_WIDTH: f32 = 14.0;
+/// Gap between the two scale fields; the proportion link sits on it.
+const SCALE_SEAM: f32 = SPACE_2;
+/// Width of the proportion link laid over the seam. It overlaps each field by
+/// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
+/// never covers a value.
+const SCALE_LINK_WIDTH: f32 = 12.0;
 
 pub(crate) fn reset_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -157,7 +161,7 @@ pub(crate) fn property_row<'a>(
 			let link = widgets::tip(
 				button(button_body_center(icon(
 					Icon::Link,
-					12.0,
+					10.0,
 					if ui.scale_linked {
 						nade_constants::style::ACCENT_BRIGHT_COLOR
 					} else {
@@ -166,7 +170,7 @@ pub(crate) fn property_row<'a>(
 				)))
 				.padding(0)
 				.width(SCALE_LINK_WIDTH)
-				.height(ROW_HEIGHT)
+				.height(CONTROL_CONTENT_HEIGHT)
 				.style(widgets::button_toggle(ui.scale_linked))
 				.on_press(InspectorMessage::ToggleScaleLink),
 				"Constrain Proportions",
@@ -186,7 +190,7 @@ pub(crate) fn property_row<'a>(
 					.step(0.005)
 					.precision(1),
 			]
-			.spacing(SPACE_1);
+			.spacing(SCALE_SEAM);
 			// The link straddles the seam between the two fields instead of taking a column of its own.
 			stack![fields, container(link).center(Length::Fill),].into()
 		}
