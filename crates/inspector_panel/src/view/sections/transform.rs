@@ -175,7 +175,7 @@ pub(crate) fn property_row<'a>(
 				.padding(0)
 				.width(SCALE_LINK_WIDTH)
 				.height(CONTROL_CONTENT_HEIGHT)
-				.style(widgets::button_toggle(ui.scale_linked))
+				.style(widgets::button_ghost)
 				.on_press(InspectorMessage::ToggleScaleLink),
 				"Constrain Proportions",
 				tooltip::Position::Top,
