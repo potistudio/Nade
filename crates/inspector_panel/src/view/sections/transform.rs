@@ -166,7 +166,7 @@ pub(crate) fn property_row<'a>(
 					} else {
 						Icon::UnlinkHorizontal
 					},
-					16.0,
+					14.0,
 					if ui.scale_linked {
 						nade_constants::style::ACCENT_BRIGHT_COLOR
 					} else {
