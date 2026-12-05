@@ -211,28 +211,37 @@ pub fn well(_theme: &Theme) -> container::Style {
 }
 
 /// Section card inside the inspector.
-pub fn card(_theme: &Theme) -> container::Style {
-	container::Style {
+pub fn card(theme: &Theme) -> container::Style {
+	card_rounded(CARD_RADIUS)(theme)
+}
+
+/// [`card`] with its own corner `radius`.
+///
+/// A radius larger than half the card's height is clamped by the renderer, so a card that can
+/// shrink (a collapsible section) should use a radius no larger than half its shortest height,
+/// or its corners change curvature as it opens and closes.
+pub fn card_rounded(radius: f32) -> impl Fn(&Theme) -> container::Style {
+	move |_theme| container::Style {
 		background: Some(white(0.025).into()),
 		text_color: Some(TEXT_PRIMARY_COLOR),
 		border: Border {
 			color: white(0.05),
 			width: BORDER_THICKNESS,
-			radius: CARD_RADIUS.into(),
+			radius: radius.into(),
 		},
 		..Default::default()
 	}
 }
 
-/// Black rim drawn just outside a [`card`]; wrap the card in a container of [`BORDER_THICKNESS`]
-/// padding that uses this style.
-pub fn card_outline(_theme: &Theme) -> container::Style {
-	container::Style {
+/// Black rim drawn just outside a [`card_rounded`] card of the same `radius`; wrap the card in a
+/// container of [`BORDER_THICKNESS`] padding that uses this style.
+pub fn card_outline(radius: f32) -> impl Fn(&Theme) -> container::Style {
+	move |_theme| container::Style {
 		// Only the rim is drawn: a fill would show through the card's translucent surface.
 		border: Border {
 			color: Color::from_rgba(0.0, 0.0, 0.0, 0.2),
 			width: BORDER_THICKNESS,
-			radius: (CARD_RADIUS + BORDER_THICKNESS).into(),
+			radius: (radius + BORDER_THICKNESS).into(),
 		},
 		..Default::default()
 	}

@@ -26,6 +26,11 @@ use crate::state::InspectorUi;
 use crate::view::ROW_HEIGHT;
 use crate::{InspectorMessage, Section};
 
+/// Corner radius of a section card: half of its collapsed height (one row plus the card's padding),
+/// the most the renderer draws on a card that short. Using it for every state keeps the corners
+/// the same whether the section is open or closed.
+const SECTION_CARD_RADIUS: f32 = (ROW_HEIGHT + SPACE_2 * 2.0) / 2.0;
+
 pub(crate) fn section<'a>(
 	kind: Section,
 	glyph: Icon,
@@ -71,10 +76,10 @@ pub(crate) fn section<'a>(
 	let card = container(content)
 		.padding([SPACE_2, SPACE_2])
 		.width(Length::Fill)
-		.style(widgets::card);
+		.style(widgets::card_rounded(SECTION_CARD_RADIUS));
 	container(card)
 		.padding(BORDER_THICKNESS)
 		.width(Length::Fill)
-		.style(widgets::card_outline)
+		.style(widgets::card_outline(SECTION_CARD_RADIUS))
 		.into()
 }
