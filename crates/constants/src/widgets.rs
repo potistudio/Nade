@@ -228,8 +228,12 @@ pub fn card(_theme: &Theme) -> container::Style {
 /// padding that uses this style.
 pub fn card_outline(_theme: &Theme) -> container::Style {
 	container::Style {
-		background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6).into()),
-		border: rounded(CARD_RADIUS + BORDER_THICKNESS),
+		// Only the rim is drawn: a fill would show through the card's translucent surface.
+		border: Border {
+			color: Color::from_rgba(0.0, 0.0, 0.0, 0.6),
+			width: BORDER_THICKNESS,
+			radius: (CARD_RADIUS + BORDER_THICKNESS).into(),
+		},
 		..Default::default()
 	}
 }
