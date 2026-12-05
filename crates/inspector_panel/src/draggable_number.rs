@@ -13,7 +13,7 @@ use iced::advanced::{Clipboard, Shell, input_method, mouse};
 use iced::event::Event;
 use iced::keyboard::{self, key::Named};
 use iced::mouse::Cursor;
-use iced::{Border, Color, Element, Length, Pixels, Point, Rectangle, Size};
+use iced::{Border, Color, Element, Length, Pixels, Point, Rectangle, Size, border};
 use nade_constants::style::{
 	ACCENT_COLOR, BORDER_RADIUS, FONT_LABEL, KEYFRAME_COLOR, TEXT_PRIMARY_COLOR, WELL_COLOR, WIDGET_COLOR,
 	WIDGET_HOVER_COLOR, mix,
@@ -35,6 +35,15 @@ pub enum KeyState {
 const DRAG_THRESHOLD: f32 = 2.0;
 const TEXT_PADDING: f32 = 7.0;
 
+/// Side of a [`NumberField`] that touches a neighbouring field, whose corners are squared off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+	/// A field follows on the right.
+	Right,
+	/// A field precedes on the left.
+	Left,
+}
+
 pub struct NumberField<'a, Message> {
 	value: f32,
 	default_value: f32,
@@ -46,6 +55,7 @@ pub struct NumberField<'a, Message> {
 	key_state: KeyState,
 	on_change: Box<dyn Fn(f32) -> Message + 'a>,
 	width: Length,
+	join: Option<Join>,
 }
 
 impl<'a, Message> NumberField<'a, Message> {
@@ -61,6 +71,7 @@ impl<'a, Message> NumberField<'a, Message> {
 			key_state: KeyState::Static,
 			on_change: Box::new(on_change),
 			width: Length::Fill,
+			join: None,
 		}
 	}
 
@@ -103,9 +114,34 @@ impl<'a, Message> NumberField<'a, Message> {
 		self
 	}
 
+	/// Square off the corners on the side touching a neighbouring field.
+	pub fn joined(mut self, join: Option<Join>) -> Self {
+		self.join = join;
+		self
+	}
+
 	pub fn width(mut self, width: impl Into<Length>) -> Self {
 		self.width = width.into();
 		self
+	}
+
+	fn corner_radius(&self) -> border::Radius {
+		let round = BORDER_RADIUS;
+		match self.join {
+			None => round.into(),
+			Some(Join::Right) => border::Radius {
+				top_left: round,
+				top_right: 0.0,
+				bottom_right: 0.0,
+				bottom_left: round,
+			},
+			Some(Join::Left) => border::Radius {
+				top_left: 0.0,
+				top_right: round,
+				bottom_right: round,
+				bottom_left: 0.0,
+			},
+		}
 	}
 
 	fn display(&self) -> String {
@@ -203,7 +239,7 @@ where
 			renderer::Quad {
 				bounds,
 				border: Border {
-					radius: BORDER_RADIUS.into(),
+					radius: self.corner_radius(),
 					width: if editing { 1.0 } else { 0.0 },
 					color: ACCENT_COLOR,
 				},

@@ -10,7 +10,7 @@ use nade_constants::style::{
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{Instance, TransformProperty};
 
-use crate::draggable_number::{KeyState, number_field};
+use crate::draggable_number::{Join, KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
 use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, property_name};
@@ -18,6 +18,8 @@ use crate::{InspectorMessage, PropertyGroup};
 
 /// Gap between the two scale fields; the proportion link sits on it.
 const SCALE_SEAM: f32 = SPACE_2;
+/// Hairline left between the scale fields while they are linked and drawn as one piece.
+const SCALE_SEAM_LINKED: f32 = 1.0;
 /// Width of the proportion link laid over the seam. It overlaps each field by
 /// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
 /// never covers a value.
@@ -182,19 +184,21 @@ pub(crate) fn property_row<'a>(
 			);
 			let fields = row![
 				field(TransformProperty::ScaleX)
+					.joined(ui.scale_linked.then_some(Join::Right))
 					.prefix("X", AXIS_X_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
 				field(TransformProperty::ScaleY)
+					.joined(ui.scale_linked.then_some(Join::Left))
 					.prefix("Y", AXIS_Y_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
 			]
-			.spacing(SCALE_SEAM);
+			.spacing(if ui.scale_linked { SCALE_SEAM_LINKED } else { SCALE_SEAM });
 			// The link straddles the seam between the two fields instead of taking a column of its own.
 			stack![fields, container(link).center(Length::Fill),].into()
 		}
