@@ -224,6 +224,16 @@ pub fn card(_theme: &Theme) -> container::Style {
 	}
 }
 
+/// Black rim drawn just outside a [`card`]; wrap the card in a container of [`BORDER_THICKNESS`]
+/// padding that uses this style.
+pub fn card_outline(_theme: &Theme) -> container::Style {
+	container::Style {
+		background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6).into()),
+		border: rounded(CARD_RADIUS + BORDER_THICKNESS),
+		..Default::default()
+	}
+}
+
 /// Small rounded tag (kind badges, resolution chips).
 pub fn chip(_theme: &Theme) -> container::Style {
 	container::Style {

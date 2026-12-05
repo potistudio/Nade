@@ -17,7 +17,9 @@ use iced::time::Instant;
 use iced::widget::{button, column, container, row};
 use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon, icon_transformed};
-use nade_constants::style::{FONT_UI, SPACE_1, SPACE_2, SPACE_3, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR};
+use nade_constants::style::{
+	BORDER_THICKNESS, FONT_UI, SPACE_1, SPACE_2, SPACE_3, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
+};
 use nade_constants::widgets::{self, ui_label};
 
 use crate::state::InspectorUi;
@@ -66,9 +68,13 @@ pub(crate) fn section<'a>(
 		content = content.push(container(body).padding([SPACE_1, SPACE_2]));
 	}
 
-	container(content)
+	let card = container(content)
 		.padding([SPACE_2, SPACE_2])
 		.width(Length::Fill)
-		.style(widgets::card)
+		.style(widgets::card);
+	container(card)
+		.padding(BORDER_THICKNESS)
+		.width(Length::Fill)
+		.style(widgets::card_outline)
 		.into()
 }
