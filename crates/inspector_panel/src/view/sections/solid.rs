@@ -2,7 +2,7 @@
 
 use iced::Element;
 use iced::widget::{column, row};
-use nade_constants::style::{AXIS_X_COLOR, AXIS_Y_COLOR, SPACE_1, SPACE_2};
+use nade_constants::style::{AXIS_X_COLOR, AXIS_Y_COLOR, SPACE_1};
 
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
@@ -30,9 +30,9 @@ pub(crate) fn solid_rows<'a>(size: [f32; 2], color: [f32; 4], ui: &'a InspectorU
 		.step(1.0)
 		.precision(0),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 
-	let mut rows = column![labelled("Size", dimensions.into())].spacing(SPACE_1 + 1.0);
+	let mut rows = column![labelled("Size", dimensions.into())].spacing(SPACE_1);
 	for fill_row in fill_rows(color, ui) {
 		rows = rows.push(fill_row);
 	}

@@ -52,7 +52,7 @@ pub(crate) fn layer_rows<'a>(layer: &LayerTarget<'a>) -> Element<'a, InspectorMe
 	.style(widgets::pick_list)
 	.menu_style(widgets::menu);
 
-	let mut rows = column![labelled("Parent", parent.into()), labelled("Blend", blend.into())].spacing(SPACE_1 + 1.0);
+	let mut rows = column![labelled("Parent", parent.into()), labelled("Blend", blend.into())].spacing(SPACE_1);
 	if let Some(name) = layer.nested {
 		rows = rows.push(labelled(
 			"Source",

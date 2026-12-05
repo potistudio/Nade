@@ -2,7 +2,7 @@
 
 use iced::widget::{Space, row, text};
 use iced::{Alignment, Element};
-use nade_constants::style::{FONT_UI, SPACE_2, TEXT_SECONDARY_COLOR};
+use nade_constants::style::{FONT_UI, SPACE_1, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::ui_label;
 
 use crate::InspectorMessage;
@@ -29,7 +29,7 @@ pub(crate) fn keyed<'a>(
 		ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR).width(LABEL_WIDTH),
 		content,
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center)
 	.height(ROW_HEIGHT)
 	.into()

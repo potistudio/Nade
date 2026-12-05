@@ -4,8 +4,7 @@ use iced::widget::{Space, button, container, pick_list, row, slider, tooltip};
 use iced::{Alignment, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
-	TEXT_SECONDARY_COLOR,
+	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_3, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{LayerEffect, ParamKind};
@@ -131,7 +130,7 @@ pub(crate) fn effect_param_row<'a>(
 			field(first).prefix("X", AXIS_X_COLOR).step(1.0).precision(1),
 			field(first + 1).prefix("Y", AXIS_Y_COLOR).step(1.0).precision(1),
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.into(),
 		ParamKind::Color => {
 			let swatch = Color::from_rgb(value(first), value(first + 1), value(first + 2));
@@ -151,7 +150,7 @@ pub(crate) fn effect_param_row<'a>(
 				channel(first + 1, "G"),
 				channel(first + 2, "B"),
 			]
-			.spacing(SPACE_1 + 1.0)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.into()
 		}
@@ -221,7 +220,7 @@ pub(crate) fn effect_param_row<'a>(
 			.width(EFFECT_LABEL_WIDTH),
 		control,
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center)
 	.height(ROW_HEIGHT)
 	.into()

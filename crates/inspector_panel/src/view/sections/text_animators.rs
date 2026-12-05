@@ -63,7 +63,7 @@ pub(crate) fn animator_rows<'a>(
 				icon(Icon::Plus, 9.0, TEXT_SECONDARY_COLOR),
 				ui_label("Add", FONT_UI).color(TEXT_SECONDARY_COLOR),
 			]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center),
 		))
 		.padding([0.0, SPACE_3])
@@ -87,9 +87,9 @@ pub(crate) fn animator_rows<'a>(
 
 	let mut rows = column![labelled(
 		"Animators",
-		row![add, pick].spacing(SPACE_2).align_y(Alignment::Center).into()
+		row![add, pick].spacing(SPACE_1).align_y(Alignment::Center).into()
 	)]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 
 	let count = document.animators.len();
 	for (index, animator) in document.animators.iter().enumerate() {
@@ -202,7 +202,7 @@ fn animator_block<'a>(
 	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 
-	let mut content = column![header].spacing(SPACE_1 + 1.0);
+	let mut content = column![header].spacing(SPACE_1);
 	if open {
 		content = content.push(caption("Range Selector"));
 		for item in selector_rows(animator, time) {
@@ -314,7 +314,7 @@ fn selector_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 	.precision(0);
 	rows.push(
 		row![no_keys(), toggle, seed]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.height(ROW_HEIGHT)
 			.into(),
@@ -371,7 +371,7 @@ fn anchor_rows<'a>(animator: &TextAnimator) -> Vec<Element<'a, InspectorMessage>
 		.step(0.5)
 		.precision(1),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 
 	vec![plain_row("Anchor", anchor.into()), plain_row("Align", align.into())]
 }
@@ -393,7 +393,7 @@ fn property_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 			.step(0.5)
 			.precision(1),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 	rows.push(channel_row(
 		animator,
 		AnimatorKeyGroup::Position,
@@ -416,7 +416,7 @@ fn property_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 			.step(PERCENT_STEP)
 			.precision(1),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 	rows.push(channel_row(
 		animator,
 		AnimatorKeyGroup::Scale,
@@ -449,7 +449,7 @@ fn property_rows<'a>(animator: &TextAnimator, time: f32) -> Vec<Element<'a, Insp
 			.step(0.5)
 			.precision(1),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 	rows.push(channel_row(
 		animator,
 		AnimatorKeyGroup::Skew,
@@ -497,7 +497,7 @@ fn optional_row<'a>(animator: &TextAnimator, prop: AnimatorOptionalProp, time: f
 	);
 	if !enabled {
 		return row![no_keys(), switch, Space::new().width(Length::Fill)]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.height(ROW_HEIGHT)
 			.into();
@@ -575,7 +575,7 @@ fn color_row<'a>(
 		component(2, "B"),
 		alpha,
 	]
-	.spacing(SPACE_1 + 1.0)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 	widget_row(animator, group, time, switch, content.into())
 }
@@ -596,7 +596,7 @@ fn plain_row<'a>(
 			.width(ANIMATOR_LABEL_WIDTH),
 		content,
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center)
 	.height(ROW_HEIGHT)
 	.into()
@@ -637,7 +637,7 @@ fn keyed_row<'a>(
 	content: Element<'a, InspectorMessage>,
 ) -> Element<'a, InspectorMessage> {
 	row![channel_key_cluster(animator, group, time), label, content]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.align_y(Alignment::Center)
 		.height(ROW_HEIGHT)
 		.into()

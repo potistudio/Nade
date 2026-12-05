@@ -198,7 +198,7 @@ fn gradient_rows<'a>(
 				.step(0.01)
 				.precision(2),
 			]
-			.spacing(SPACE_2);
+			.spacing(SPACE_1);
 			let radius = number_field(radius, |value| msg(TextEdit::SetGradientRadius(value)))
 				.default_value(0.5)
 				.step(0.01)
@@ -228,7 +228,7 @@ fn stop_rows<'a>(stops: &'a [GradientStop]) -> Vec<Element<'a, InspectorMessage>
 		.enumerate()
 		.flat_map(|(index, stop)| stop_card(index, stop, stops.len()))
 		.collect::<Vec<_>>();
-	let body = container(column(rows).spacing(SPACE_2))
+	let body = container(column(rows).spacing(SPACE_1))
 		.padding([SPACE_1, SPACE_2])
 		.width(Length::Fill)
 		.style(widgets::well);
@@ -268,11 +268,11 @@ fn stop_card<'a>(index: usize, stop: &GradientStop, count: usize) -> Vec<Element
 			Space::new().width(Length::Fill),
 			remove
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.align_y(Alignment::Center)
 		.into(),
 		row![
-			Space::new().width(SWATCH_WIDTH + SPACE_2),
+			Space::new().width(SWATCH_WIDTH + SPACE_1),
 			color_wells(color, move |rgb| {
 				msg(TextEdit::SetGradientStopColor {
 					index,
@@ -291,7 +291,7 @@ fn add_stop_button<'a>() -> Element<'a, InspectorMessage> {
 				icon(Icon::Plus, 9.0, TEXT_SECONDARY_COLOR),
 				ui_label("Add", FONT_UI).color(TEXT_SECONDARY_COLOR),
 			]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center),
 		))
 		.padding([0.0, SPACE_3])
@@ -334,7 +334,7 @@ fn stroke_header<'a>() -> Element<'a, InspectorMessage> {
 				icon(Icon::Plus, 10.0, TEXT_SECONDARY_COLOR),
 				ui_label("Add Stroke", FONT_UI).color(TEXT_SECONDARY_COLOR),
 			]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center),
 		))
 		.padding([0.0, SPACE_3])
@@ -437,7 +437,7 @@ fn stroke_card<'a>(
 			),
 			Space::new().width(Length::Fill),
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.align_y(Alignment::Center)
 		.into(),
 	);
@@ -482,7 +482,7 @@ fn stroke_card<'a>(
 		}))
 	.spacing(SPACE_1);
 	let shape_row = row![position, Space::new().width(Length::Fill), join]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.align_y(Alignment::Center);
 
 	let offset = row![
@@ -507,8 +507,8 @@ fn stroke_card<'a>(
 		.step(0.5)
 		.precision(1),
 	]
-	.spacing(SPACE_2);
-	let mut detail = row![offset].spacing(SPACE_2).align_y(Alignment::Center);
+	.spacing(SPACE_1);
+	let mut detail = row![offset].spacing(SPACE_1).align_y(Alignment::Center);
 	if stroke.join == StrokeJoin::Miter {
 		detail = detail.push(
 			number_field(stroke.miter_limit, move |value| {
@@ -522,7 +522,7 @@ fn stroke_card<'a>(
 		);
 	}
 
-	let mut content = column![header].spacing(SPACE_1 + 1.0);
+	let mut content = column![header].spacing(SPACE_1);
 	content = content.push(width_row);
 	content = content.push(color_row);
 	content = content.push(wells);
@@ -637,7 +637,7 @@ fn background_rows<'a>(background: &'a TextBackground) -> Vec<Element<'a, Inspec
 			msg(TextEdit::SetBackgroundColor([red, green, blue, value]))
 		}),
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 	rows.push(labelled("Color", color.into()));
 	rows.push(wells_row(background.color, |rgb| {
@@ -656,7 +656,7 @@ fn background_rows<'a>(background: &'a TextBackground) -> Vec<Element<'a, Inspec
 		.precision(1)
 		.into()
 	}))
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 	rows.push(labelled("Padding", padding.into()));
 
 	let corner = number_field(background.corner_radius, |value| {
@@ -682,7 +682,7 @@ fn background_rows<'a>(background: &'a TextBackground) -> Vec<Element<'a, Inspec
 			msg(TextEdit::SetBackgroundBorderColor([red, green, blue, value]))
 		}),
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 	rows.push(labelled("Border", border.into()));
 	rows.push(wells_row(background.border_color, |rgb| {
@@ -721,7 +721,7 @@ fn decoration_row<'a>(decoration: &TextDecoration) -> Element<'a, InspectorMessa
 	labelled(
 		"Decorate",
 		row![underline, strike, thickness]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.into(),
 	)

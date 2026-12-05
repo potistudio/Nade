@@ -117,7 +117,7 @@ pub(crate) fn text_rows<'a>(
 	));
 	groups.push(vec![animator_rows(document, layer.instance.id(), time, ui)]);
 
-	let mut rows = column![].spacing(SPACE_1 + 1.0);
+	let mut rows = column![].spacing(SPACE_1);
 	for (index, group) in groups.into_iter().enumerate() {
 		if index > 0 {
 			rows = rows.push(Space::new().height(SPACE_2));
@@ -160,7 +160,7 @@ fn content_row<'a>(document: &'a TextDocument, time: f32, ui: &'a InspectorUi) -
 			.align_y(Alignment::Center),
 		editor,
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Start)
 	.into()
 }
@@ -347,7 +347,7 @@ fn selection_row<'a>(document: &TextDocument, range: Range<usize>) -> Element<'a
 	labelled(
 		"Editing",
 		row![chip, Space::new().width(Length::Fill), clear]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.into(),
 	)
@@ -384,7 +384,7 @@ fn font_rows<'a>(
 		tooltip::Position::Top,
 	);
 
-	let mut family_row = row![family, italic].spacing(SPACE_2).align_y(Alignment::Center);
+	let mut family_row = row![family, italic].spacing(SPACE_1).align_y(Alignment::Center);
 	if info.is_missing {
 		family_row = family_row.push(missing_badge());
 	}
@@ -423,7 +423,7 @@ fn font_rows<'a>(
 				time,
 				keyframed,
 				"Weight",
-				row![rail, field].spacing(SPACE_2).align_y(Alignment::Center).into(),
+				row![rail, field].spacing(SPACE_1).align_y(Alignment::Center).into(),
 			)
 		}
 		None => {
@@ -672,7 +672,7 @@ fn layout_rows<'a>(document: &TextDocument, style: &CharacterStyle) -> Vec<Eleme
 			.step(1.0)
 			.precision(0),
 		]
-		.spacing(SPACE_2);
+		.spacing(SPACE_1);
 		rows.push(labelled("Size", size.into()));
 
 		let overflow_row = row![
@@ -840,7 +840,7 @@ fn character_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 			.precision(0)
 			.scale(100.0),
 	]
-	.spacing(SPACE_2);
+	.spacing(SPACE_1);
 
 	let baseline = number_field(style.baseline_shift, |value| msg(TextEdit::SetBaselineShift(value)))
 		.default_value(0.0)
@@ -1038,7 +1038,7 @@ fn axis_row<'a>(
 		keyframed,
 		label,
 		row![rail, field, reset]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.into(),
 	)

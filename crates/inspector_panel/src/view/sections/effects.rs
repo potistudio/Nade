@@ -4,7 +4,7 @@
 use iced::widget::{button, column, container, pick_list, row, tooltip};
 use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon};
-use nade_constants::style::{FONT_UI, SPACE_1, SPACE_2, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR};
+use nade_constants::style::{FONT_UI, SPACE_1, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR};
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{EffectKind, EffectStack, InstanceContent, MediaKind};
 
@@ -67,7 +67,7 @@ pub(crate) fn effect_rows<'a>(layer: &LayerTarget<'a>, ui: &'a InspectorUi) -> E
 		.style(widgets::pick_list)
 		.menu_style(widgets::menu);
 
-	let mut rows = column![].spacing(SPACE_2);
+	let mut rows = column![].spacing(SPACE_1);
 	if instance.content().as_text_document().is_some() {
 		let target = pick_list(
 			EffectTarget::ALL,
@@ -95,7 +95,7 @@ pub(crate) fn effect_rows<'a>(layer: &LayerTarget<'a>, ui: &'a InspectorUi) -> E
 	}
 	rows = rows.push(
 		row![icon(Icon::Plus, 12.0, TEXT_MUTED_COLOR), add]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.height(ROW_HEIGHT),
 	);

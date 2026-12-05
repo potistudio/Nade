@@ -44,7 +44,7 @@ pub(crate) fn footage_rows<'a>(
 			.wrapping(iced::widget::text::Wrapping::None)
 			.into()
 	)]
-	.spacing(SPACE_1 + 1.0);
+	.spacing(SPACE_1);
 	if source.kind != MediaKind::Audio {
 		rows = rows.push(fact("Size", format!("{} × {}", source.info.width, source.info.height)));
 	}

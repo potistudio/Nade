@@ -51,7 +51,7 @@ pub(crate) fn layer_view<'a>(
 		Some(reset_button()),
 		ui,
 		now,
-		column(transform_rows).spacing(SPACE_1 + 1.0).into(),
+		column(transform_rows).spacing(SPACE_1).into(),
 	));
 
 	if let Some(document) = instance.content().as_text_document() {

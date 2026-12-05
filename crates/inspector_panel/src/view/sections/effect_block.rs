@@ -134,7 +134,7 @@ pub(crate) fn effect_block<'a>(
 	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 
-	let mut content = column![header].spacing(SPACE_1 + 1.0);
+	let mut content = column![header].spacing(SPACE_1);
 	if open {
 		for (param, _) in effect.kind.params().iter().enumerate() {
 			content = content.push(effect_param_row(layer, effect, param, keyable));

@@ -3,7 +3,7 @@
 use iced::widget::text::LineHeight;
 use iced::widget::{Space, button, container, row, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
-use nade_constants::style::{FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_2};
+use nade_constants::style::{FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_1};
 use nade_constants::widgets;
 
 use crate::InspectorMessage;
@@ -58,7 +58,7 @@ pub(crate) fn color_rows<'a>(
 			value
 		}),
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center);
 
 	let label_row = match keys {
@@ -135,9 +135,9 @@ pub(crate) fn color_wells<'a>(
 			.on_press(on_pick([well.r, well.g, well.b]))
 			.into()
 	}))
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.wrap()
-	.vertical_spacing(SPACE_2)
+	.vertical_spacing(SPACE_1)
 	.into()
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn wells_row<'a>(
 	on_pick: impl Fn([f32; 3]) -> InspectorMessage + 'a,
 ) -> Element<'a, InspectorMessage> {
 	row![
-		Space::new().width(LEADING_WIDTH + LABEL_WIDTH + SPACE_2 * 2.0),
+		Space::new().width(LEADING_WIDTH + LABEL_WIDTH + SPACE_1 * 2.0),
 		color_wells(color, on_pick)
 	]
 	.into()

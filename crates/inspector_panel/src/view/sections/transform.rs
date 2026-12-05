@@ -4,7 +4,7 @@ use iced::widget::{Space, button, row, slider, tooltip};
 use iced::{Alignment, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_2, SPACE_3, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR,
+	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_UI, KEYFRAME_COLOR, SPACE_1, SPACE_3, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_domain::{Instance, TransformProperty};
@@ -129,7 +129,7 @@ pub(crate) fn property_row<'a>(
 				.step(1.0)
 				.precision(1),
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.into(),
 		PropertyGroup::Position => row![
 			field(TransformProperty::PositionX)
@@ -141,13 +141,13 @@ pub(crate) fn property_row<'a>(
 				.step(1.0)
 				.precision(1),
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.into(),
 		PropertyGroup::Rotation => row![
 			field(TransformProperty::RotationZ).suffix("°").step(0.5).precision(1),
 			Space::new().width(Length::Fill),
 		]
-		.spacing(SPACE_2)
+		.spacing(SPACE_1)
 		.into(),
 		PropertyGroup::Scale => {
 			let link = widgets::tip(
@@ -183,7 +183,7 @@ pub(crate) fn property_row<'a>(
 					.precision(1),
 				link,
 			]
-			.spacing(SPACE_2)
+			.spacing(SPACE_1)
 			.align_y(Alignment::Center)
 			.into()
 		}
@@ -217,7 +217,7 @@ pub(crate) fn property_row<'a>(
 			.width(LABEL_WIDTH),
 		fields,
 	]
-	.spacing(SPACE_2)
+	.spacing(SPACE_1)
 	.align_y(Alignment::Center)
 	.height(ROW_HEIGHT)
 	.into()
