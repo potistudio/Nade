@@ -65,14 +65,20 @@ fn control_line_height() -> LineHeight {
 	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
 }
 
-/// Hairline with breathing room that separates two groups of text rows.
+/// A dark line over a thinner light one, so the break between two groups reads as a groove.
 fn group_divider<'a>() -> Element<'a, InspectorMessage> {
-	container(rule::horizontal(0.5).style(|_theme| rule::Style {
-		color: Color::from_rgba(1.0, 1.0, 1.0, 0.035),
-		radius: 0.0.into(),
-		fill_mode: rule::FillMode::Full,
-		snap: true,
-	}))
+	let line = |thickness: f32, color: Color| {
+		rule::horizontal(thickness).style(move |_theme| rule::Style {
+			color,
+			radius: 0.0.into(),
+			fill_mode: rule::FillMode::Full,
+			snap: true,
+		})
+	};
+	container(column![
+		line(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.3)),
+		line(0.5, Color::from_rgba(1.0, 1.0, 1.0, 0.05)),
+	])
 	.padding([SPACE_1, 0.0])
 	.into()
 }
