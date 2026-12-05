@@ -36,7 +36,7 @@ const DRAG_THRESHOLD: f32 = 2.0;
 const TEXT_PADDING: f32 = 7.0;
 /// Digits sit on the baseline of a line box that reserves room for descenders, so centring the
 /// box leaves the text looking a touch high; push it down to centre the glyphs themselves.
-const TEXT_OFFSET_Y: f32 = 1.0;
+const TEXT_OFFSET_Y: f32 = 0.5;
 
 /// Side of a [`NumberField`] that touches a neighbouring field, whose corners are squared off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
