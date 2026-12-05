@@ -67,7 +67,7 @@ fn control_line_height() -> LineHeight {
 
 /// Hairline with breathing room that separates two groups of text rows.
 fn group_divider<'a>() -> Element<'a, InspectorMessage> {
-	container(rule::horizontal(1).style(|_theme| rule::Style {
+	container(rule::horizontal(0.5).style(|_theme| rule::Style {
 		color: Color::from_rgba(1.0, 1.0, 1.0, 0.035),
 		radius: 0.0.into(),
 		fill_mode: rule::FillMode::Full,
