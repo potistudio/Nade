@@ -65,6 +65,11 @@ fn control_line_height() -> LineHeight {
 	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
 }
 
+/// Hairline with breathing room that separates two groups of text rows.
+fn group_divider<'a>() -> Element<'a, InspectorMessage> {
+	container(widgets::separator()).padding([SPACE_1, 0.0]).into()
+}
+
 pub(crate) fn text_rows<'a>(
 	layer: &LayerTarget<'a>,
 	document: &'a TextDocument,
@@ -120,7 +125,7 @@ pub(crate) fn text_rows<'a>(
 	let mut rows = column![].spacing(SPACE_1);
 	for (index, group) in groups.into_iter().enumerate() {
 		if index > 0 {
-			rows = rows.push(Space::new().height(SPACE_2));
+			rows = rows.push(group_divider());
 		}
 		for item in group {
 			rows = rows.push(item);
@@ -890,11 +895,7 @@ fn synthetic_rows<'a>(style: &CharacterStyle) -> Vec<Element<'a, InspectorMessag
 		.step(0.5)
 		.precision(1);
 
-	vec![
-		Space::new().height(SPACE_4).into(),
-		labelled("Faux Bold", bold.into()),
-		labelled("Faux Slant", slant.into()),
-	]
+	vec![labelled("Faux Bold", bold.into()), labelled("Faux Slant", slant.into())]
 }
 
 /// A [`TextTransform`] in the picker, labelled with the effect it has.
