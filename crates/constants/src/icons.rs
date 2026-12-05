@@ -55,6 +55,7 @@ icon_set! {
 	LayerSolid => "layer_solid",
 	LayerText => "layer_text",
 	Link => "link",
+	LinkVertical => "link_vertical",
 	Lock => "lock",
 	Loop => "loop",
 	Minus => "minus",
@@ -90,6 +91,7 @@ icon_set! {
 	Transform => "transform",
 	Trash => "trash",
 	Undo => "undo",
+	UnlinkVertical => "unlink_vertical",
 	Video => "video",
 }
 

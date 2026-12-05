@@ -160,8 +160,12 @@ pub(crate) fn property_row<'a>(
 		PropertyGroup::Scale => {
 			let link = widgets::tip(
 				button(button_body_center(icon(
-					Icon::Link,
-					10.0,
+					if ui.scale_linked {
+						Icon::LinkVertical
+					} else {
+						Icon::UnlinkVertical
+					},
+					12.0,
 					if ui.scale_linked {
 						nade_constants::style::ACCENT_BRIGHT_COLOR
 					} else {
