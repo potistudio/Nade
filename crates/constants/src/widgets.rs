@@ -233,15 +233,18 @@ pub fn card_rounded(radius: f32) -> impl Fn(&Theme) -> container::Style {
 	}
 }
 
+/// Thickness of the black rim around a card.
+pub const CARD_OUTLINE_THICKNESS: f32 = 0.5;
+
 /// Black rim drawn just outside a [`card_rounded`] card of the same `radius`; wrap the card in a
-/// container of [`BORDER_THICKNESS`] padding that uses this style.
+/// container of [`CARD_OUTLINE_THICKNESS`] padding that uses this style.
 pub fn card_outline(radius: f32) -> impl Fn(&Theme) -> container::Style {
 	move |_theme| container::Style {
 		// Only the rim is drawn: a fill would show through the card's translucent surface.
 		border: Border {
 			color: Color::from_rgba(0.0, 0.0, 0.0, 0.2),
-			width: BORDER_THICKNESS,
-			radius: (radius + BORDER_THICKNESS).into(),
+			width: CARD_OUTLINE_THICKNESS,
+			radius: (radius + CARD_OUTLINE_THICKNESS).into(),
 		},
 		..Default::default()
 	}
