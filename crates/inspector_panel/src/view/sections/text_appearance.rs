@@ -1,7 +1,7 @@
 //! Text appearance rows: fill (solid, linear and radial gradients), the multi-stroke stack,
 //! paint order, the background box (座布団) and underline / strikethrough.
 //!
-//! Every control is one [`ROW_HEIGHT`](crate::view::ROW_HEIGHT) line tall (20 px of content
+//! Every control is one [`ROW_HEIGHT`](crate::view::ROW_HEIGHT) line tall (16 px of content
 //! plus its vertical padding); color wells get their own aligned row so nothing has to grow.
 
 use iced::widget::{Space, button, column, container, row, tooltip};

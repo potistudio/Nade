@@ -3,13 +3,13 @@
 use iced::widget::text::LineHeight;
 use iced::widget::{Space, button, container, row, text_input};
 use iced::{Alignment, Border, Color, Element, Length};
-use nade_constants::style::{CONTROL_CONTENT_HEIGHT, FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_2};
+use nade_constants::style::{FONT_UI, LABEL_COLORS, MONOSPACE_FONT, SPACE_2};
 use nade_constants::widgets;
 
 use crate::InspectorMessage;
 use crate::draggable_number::{KeyState, number_field};
 use crate::state::InspectorUi;
-use crate::view::{LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, LEADING_WIDTH, keyed, labelled};
 
 /// Width of a color swatch in a row.
 pub(crate) const SWATCH_WIDTH: f32 = 22.0;
@@ -72,7 +72,7 @@ pub(crate) fn color_rows<'a>(
 pub(crate) fn color_swatch<'a>(color: [f32; 4]) -> Element<'a, InspectorMessage> {
 	container(Space::new())
 		.width(SWATCH_WIDTH)
-		.height(20)
+		.height(CONTROL_CONTENT_HEIGHT)
 		.style(widgets::swatch(Color::from_rgba(
 			color[0].clamp(0.0, 1.0),
 			color[1].clamp(0.0, 1.0),

@@ -10,8 +10,8 @@ use iced::widget::{Space, button, column, container, pick_list, row, tooltip};
 use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon, icon_transformed};
 use nade_constants::style::{
-	ACCENT_BRIGHT_COLOR, AXIS_X_COLOR, AXIS_Y_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, SPACE_1, SPACE_2,
-	SPACE_3, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
+	ACCENT_BRIGHT_COLOR, AXIS_X_COLOR, AXIS_Y_COLOR, FONT_TINY, FONT_UI, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
+	TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_core::InstanceId;
@@ -27,7 +27,7 @@ use crate::view::sections::effect_block::small_button;
 use crate::view::sections::fill::{color_swatch, keyed_alpha_field};
 use crate::view::sections::key_cluster::{RowKeys, key_cluster, no_keys};
 use crate::view::sections::text::{fill_segment, toggle_button};
-use crate::view::{ROW_HEIGHT, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, ROW_HEIGHT, labelled};
 use crate::{
 	AnimatorColorTarget, AnimatorKeyGroup, AnimatorOptionalProp, InspectorMessage, TextAnimatorEdit, TextEdit,
 };
@@ -37,7 +37,7 @@ const ANIMATOR_LABEL_WIDTH: f32 = 70.0;
 /// Unit (1.0 = 100 %) step of the percentage fields (scale, opacity).
 const PERCENT_STEP: f32 = 0.005;
 
-/// The 20px control line height required by the design rules.
+/// The inspector control line height (4 px tighter than the app default).
 fn control_line_height() -> LineHeight {
 	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
 }

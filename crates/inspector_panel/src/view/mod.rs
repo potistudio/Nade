@@ -30,7 +30,10 @@ pub(crate) const LABEL_WIDTH: f32 = 64.0;
 pub(crate) const EFFECT_LABEL_WIDTH: f32 = 92.0;
 /// Width of the `[‹][◆][›]` key cluster.
 pub(crate) const KEY_CLUSTER_WIDTH: f32 = 42.0;
-pub(crate) const ROW_HEIGHT: f32 = nade_constants::style::ROW_HEIGHT;
+/// Content height of one inspector control, 4 px tighter than the app-wide default.
+pub(crate) const CONTROL_CONTENT_HEIGHT: f32 = nade_constants::style::CONTROL_CONTENT_HEIGHT - 4.0;
+/// Height of one inspector row: [`CONTROL_CONTENT_HEIGHT`] plus its vertical padding.
+pub(crate) const ROW_HEIGHT: f32 = CONTROL_CONTENT_HEIGHT + nade_constants::style::SPACE_1 * 2.0;
 
 pub fn view<'a>(target: InspectorTarget<'a>, ui: &'a InspectorUi, now: Instant) -> Element<'a, InspectorMessage> {
 	let content: Element<'a, InspectorMessage> = match target {

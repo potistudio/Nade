@@ -7,8 +7,8 @@ use iced::widget::{Space, button, column, container, pick_list, row, slider, sta
 use iced::{Alignment, Element, Font, Length, Padding, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	ACCENT_BRIGHT_COLOR, CONTROL_CONTENT_HEIGHT, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3,
-	SPACE_4, TEXT_MUTED_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	ACCENT_BRIGHT_COLOR, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_MUTED_COLOR,
+	TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
@@ -26,7 +26,7 @@ use crate::view::font_picker::FontPicker;
 use crate::view::sections::key_cluster::{RowKeys, key_cluster};
 use crate::view::sections::text_animators::animator_rows;
 use crate::view::sections::text_appearance::appearance_groups;
-use crate::view::{LABEL_WIDTH, ROW_HEIGHT, keyed, labelled};
+use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, keyed, labelled};
 use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit, TextPropertyKeyGroup};
 
 /// Content editor height: about four lines of UI text.
@@ -60,7 +60,7 @@ fn msg(edit: TextEdit) -> InspectorMessage {
 	InspectorMessage::Text(edit)
 }
 
-/// The 20px control line height required by the design rules.
+/// The inspector control line height (4 px tighter than the app default).
 fn control_line_height() -> LineHeight {
 	LineHeight::Absolute(CONTROL_CONTENT_HEIGHT.into())
 }

@@ -15,9 +15,11 @@ use iced::keyboard::{self, key::Named};
 use iced::mouse::Cursor;
 use iced::{Border, Color, Element, Length, Pixels, Point, Rectangle, Size};
 use nade_constants::style::{
-	ACCENT_COLOR, BORDER_RADIUS, FONT_LABEL, INPUT_HEIGHT, KEYFRAME_COLOR, TEXT_PRIMARY_COLOR, WELL_COLOR,
-	WIDGET_COLOR, WIDGET_HOVER_COLOR, mix,
+	ACCENT_COLOR, BORDER_RADIUS, FONT_LABEL, KEYFRAME_COLOR, TEXT_PRIMARY_COLOR, WELL_COLOR, WIDGET_COLOR,
+	WIDGET_HOVER_COLOR, mix,
 };
+
+use crate::view::ROW_HEIGHT;
 
 /// Keyframe state of the property behind a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,12 +158,12 @@ where
 	fn size(&self) -> Size<Length> {
 		Size {
 			width: self.width,
-			height: Length::Fixed(INPUT_HEIGHT),
+			height: Length::Fixed(ROW_HEIGHT),
 		}
 	}
 
 	fn layout(&mut self, _tree: &mut widget::Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-		layout::Node::new(limits.resolve(self.width, Length::Fixed(INPUT_HEIGHT), Size::new(48.0, INPUT_HEIGHT)))
+		layout::Node::new(limits.resolve(self.width, Length::Fixed(ROW_HEIGHT), Size::new(48.0, ROW_HEIGHT)))
 	}
 
 	fn tag(&self) -> widget::tree::Tag {
@@ -540,10 +542,10 @@ mod tests {
 	/// Feeds `event` to an editing field; returns whether it was captured and the messages.
 	fn feed(tree: &mut widget::Tree, event: Event) -> (bool, Vec<Changed>) {
 		let mut field = NumberField::new(1.0, Changed::Value);
-		let node = layout::Node::new(Size::new(80.0, INPUT_HEIGHT));
+		let node = layout::Node::new(Size::new(80.0, ROW_HEIGHT));
 		let mut messages = Vec::new();
 		let mut shell = Shell::new(&mut messages);
-		let viewport = Rectangle::new(Point::ORIGIN, Size::new(80.0, INPUT_HEIGHT));
+		let viewport = Rectangle::new(Point::ORIGIN, Size::new(80.0, ROW_HEIGHT));
 		Widget::<Changed, iced::Theme, ()>::update(
 			&mut field,
 			tree,
