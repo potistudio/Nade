@@ -230,7 +230,7 @@ pub fn card_outline(_theme: &Theme) -> container::Style {
 	container::Style {
 		// Only the rim is drawn: a fill would show through the card's translucent surface.
 		border: Border {
-			color: Color::from_rgba(0.0, 0.0, 0.0, 0.6),
+			color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
 			width: BORDER_THICKNESS,
 			radius: (CARD_RADIUS + BORDER_THICKNESS).into(),
 		},
