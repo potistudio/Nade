@@ -18,8 +18,8 @@ use crate::{InspectorMessage, PropertyGroup};
 
 /// Gap between the two scale fields; the proportion link sits on it.
 const SCALE_SEAM: f32 = SPACE_2;
-/// Hairline left between the scale fields while they are linked and drawn as one piece.
-const SCALE_SEAM_LINKED: f32 = 1.0;
+/// No gap between the scale fields while they are linked, so they read as one piece.
+const SCALE_SEAM_LINKED: f32 = 0.0;
 /// Width of the proportion link laid over the seam. It overlaps each field by
 /// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
 /// never covers a value.
