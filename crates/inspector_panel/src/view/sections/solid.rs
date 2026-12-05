@@ -7,8 +7,8 @@ use nade_constants::style::{AXIS_X_COLOR, AXIS_Y_COLOR, SPACE_1};
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
 use crate::state::InspectorUi;
-use crate::view::labelled;
 use crate::view::sections::fill::fill_rows;
+use crate::view::{Rows, labelled};
 
 pub(crate) fn solid_rows<'a>(size: [f32; 2], color: [f32; 4], ui: &'a InspectorUi) -> Element<'a, InspectorMessage> {
 	let [width, height] = size;
@@ -32,9 +32,9 @@ pub(crate) fn solid_rows<'a>(size: [f32; 2], color: [f32; 4], ui: &'a InspectorU
 	]
 	.spacing(SPACE_1);
 
-	let mut rows = column![labelled("Size", dimensions.into())].spacing(SPACE_1);
-	for fill_row in fill_rows(color, ui) {
-		rows = rows.push(fill_row);
-	}
-	rows.into()
+	// The fill's swatch row and its wells row belong together, so they stay one row.
+	Rows::new()
+		.push(labelled("Size", dimensions.into()))
+		.push(column(fill_rows(color, ui)).spacing(SPACE_1))
+		.into()
 }
