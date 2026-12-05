@@ -4,7 +4,7 @@ use iced::Element;
 use iced::time::Instant;
 use iced::widget::{column, scrollable};
 use nade_constants::icons::Icon;
-use nade_constants::style::{SPACE_1, SPACE_3, SPACE_4};
+use nade_constants::style::{SPACE_1, SPACE_4};
 use nade_constants::widgets;
 use nade_domain::MediaKind;
 
@@ -27,10 +27,10 @@ pub(crate) fn layer_view<'a>(
 ) -> Element<'a, InspectorMessage> {
 	let instance = layer.instance;
 
-	let mut sections = column![layer_header(&layer)].spacing(SPACE_3);
+	let mut sections = column![layer_header(&layer)].spacing(SPACE_4 + 2.0);
 
 	let open = layer.nested.map(|_| open_comp_button());
-	sections = sections.push(widgets::separator()).push(section(
+	sections = sections.push(section(
 		Section::Layer,
 		Icon::PanelLayers,
 		"Layer",
@@ -44,7 +44,7 @@ pub(crate) fn layer_view<'a>(
 		.into_iter()
 		.map(|group| property_row(&layer, group, ui))
 		.collect::<Vec<_>>();
-	sections = sections.push(widgets::separator()).push(section(
+	sections = sections.push(section(
 		Section::Transform,
 		Icon::Transform,
 		"Transform",
@@ -55,7 +55,7 @@ pub(crate) fn layer_view<'a>(
 	));
 
 	if let Some(document) = instance.content().as_text_document() {
-		sections = sections.push(widgets::separator()).push(section(
+		sections = sections.push(section(
 			Section::Text,
 			Icon::ToolText,
 			"Text",
@@ -67,7 +67,7 @@ pub(crate) fn layer_view<'a>(
 	}
 
 	if let Some((size, color)) = instance.content().as_solid() {
-		sections = sections.push(widgets::separator()).push(section(
+		sections = sections.push(section(
 			Section::Solid,
 			Icon::LayerSolid,
 			"Solid",
@@ -80,7 +80,7 @@ pub(crate) fn layer_view<'a>(
 
 	if let Some(source) = instance.content().as_media() {
 		let fit = (source.kind != MediaKind::Audio).then(fit_button);
-		sections = sections.push(widgets::separator()).push(section(
+		sections = sections.push(section(
 			Section::Footage,
 			match source.kind {
 				MediaKind::Image => Icon::Image,
@@ -97,7 +97,7 @@ pub(crate) fn layer_view<'a>(
 
 	if accepts_effects(instance.content()) {
 		let clear = (!shown_stack(&layer, ui).stack.is_empty()).then(remove_all_effects_button);
-		sections = sections.push(widgets::separator()).push(section(
+		sections = sections.push(section(
 			Section::Effects,
 			Icon::Sparkle,
 			"Effects",
