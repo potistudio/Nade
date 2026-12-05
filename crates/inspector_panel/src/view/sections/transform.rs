@@ -13,7 +13,7 @@ use nade_domain::{Instance, TransformProperty};
 use crate::draggable_number::{Join, KeyState, number_field};
 use crate::state::InspectorUi;
 use crate::target::LayerTarget;
-use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, property_name};
+use crate::view::{LABEL_WIDTH, ROW_HEIGHT, property_name};
 use crate::{InspectorMessage, PropertyGroup};
 
 /// Gap between the two scale fields; the proportion link sits on it. Linking fills it with the
@@ -22,7 +22,7 @@ const SCALE_SEAM: f32 = SPACE_2;
 /// Width of the proportion link laid over the seam. It overlaps each field by
 /// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
 /// never covers a value.
-const SCALE_LINK_WIDTH: f32 = 12.0;
+const SCALE_LINK_WIDTH: f32 = 18.0;
 
 pub(crate) fn reset_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -166,7 +166,7 @@ pub(crate) fn property_row<'a>(
 					} else {
 						Icon::UnlinkHorizontal
 					},
-					12.0,
+					16.0,
 					if ui.scale_linked {
 						nade_constants::style::ACCENT_BRIGHT_COLOR
 					} else {
@@ -175,7 +175,7 @@ pub(crate) fn property_row<'a>(
 				)))
 				.padding(0)
 				.width(SCALE_LINK_WIDTH)
-				.height(CONTROL_CONTENT_HEIGHT)
+				.height(ROW_HEIGHT)
 				.style(widgets::button_ghost)
 				.on_press(InspectorMessage::ToggleScaleLink),
 				"Constrain Proportions",
