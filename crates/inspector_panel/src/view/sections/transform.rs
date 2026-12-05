@@ -16,10 +16,9 @@ use crate::target::LayerTarget;
 use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, property_name};
 use crate::{InspectorMessage, PropertyGroup};
 
-/// Gap between the two scale fields; the proportion link sits on it.
+/// Gap between the two scale fields; the proportion link sits on it. Linking fills it with the
+/// fields' own background instead of closing it, so no text moves.
 const SCALE_SEAM: f32 = SPACE_2;
-/// No gap between the scale fields while they are linked, so they read as one piece.
-const SCALE_SEAM_LINKED: f32 = 0.0;
 /// Width of the proportion link laid over the seam. It overlaps each field by
 /// `(SCALE_LINK_WIDTH - SCALE_SEAM) / 2`, which stays inside the fields' own text padding so it
 /// never covers a value.
@@ -184,21 +183,21 @@ pub(crate) fn property_row<'a>(
 			);
 			let fields = row![
 				field(TransformProperty::ScaleX)
-					.joined(ui.scale_linked.then_some(Join::Right))
+					.joined(ui.scale_linked.then_some(Join::Right), SCALE_SEAM / 2.0)
 					.prefix("X", AXIS_X_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
 				field(TransformProperty::ScaleY)
-					.joined(ui.scale_linked.then_some(Join::Left))
+					.joined(ui.scale_linked.then_some(Join::Left), SCALE_SEAM / 2.0)
 					.prefix("Y", AXIS_Y_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
 			]
-			.spacing(if ui.scale_linked { SCALE_SEAM_LINKED } else { SCALE_SEAM });
+			.spacing(SCALE_SEAM);
 			// The link straddles the seam between the two fields instead of taking a column of its own.
 			stack![fields, container(link).center(Length::Fill),].into()
 		}

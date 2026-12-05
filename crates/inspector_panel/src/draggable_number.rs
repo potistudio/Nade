@@ -56,6 +56,7 @@ pub struct NumberField<'a, Message> {
 	on_change: Box<dyn Fn(f32) -> Message + 'a>,
 	width: Length,
 	join: Option<Join>,
+	overhang: f32,
 }
 
 impl<'a, Message> NumberField<'a, Message> {
@@ -72,6 +73,7 @@ impl<'a, Message> NumberField<'a, Message> {
 			on_change: Box::new(on_change),
 			width: Length::Fill,
 			join: None,
+			overhang: 0.0,
 		}
 	}
 
@@ -114,9 +116,12 @@ impl<'a, Message> NumberField<'a, Message> {
 		self
 	}
 
-	/// Square off the corners on the side touching a neighbouring field.
-	pub fn joined(mut self, join: Option<Join>) -> Self {
+	/// Square off the corners on the side touching a neighbouring field and stretch the background
+	/// `overhang` px over the gap between them, so the pair reads as one piece while the text
+	/// stays exactly where it is.
+	pub fn joined(mut self, join: Option<Join>, overhang: f32) -> Self {
 		self.join = join;
+		self.overhang = overhang;
 		self
 	}
 
@@ -235,9 +240,18 @@ where
 			background = mix(background, KEYFRAME_COLOR, 0.14);
 		}
 
+		let mut surface = bounds;
+		match self.join {
+			Some(Join::Right) => surface.width += self.overhang,
+			Some(Join::Left) => {
+				surface.x -= self.overhang;
+				surface.width += self.overhang;
+			}
+			None => {}
+		}
 		renderer.fill_quad(
 			renderer::Quad {
-				bounds,
+				bounds: surface,
 				border: Border {
 					radius: self.corner_radius(),
 					width: if editing { 1.0 } else { 0.0 },
