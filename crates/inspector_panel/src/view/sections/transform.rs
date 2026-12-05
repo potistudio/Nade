@@ -161,9 +161,9 @@ pub(crate) fn property_row<'a>(
 			let link = widgets::tip(
 				button(button_body_center(icon(
 					if ui.scale_linked {
-						Icon::LinkVertical
+						Icon::LinkHorizontal
 					} else {
-						Icon::UnlinkVertical
+						Icon::UnlinkHorizontal
 					},
 					12.0,
 					if ui.scale_linked {
