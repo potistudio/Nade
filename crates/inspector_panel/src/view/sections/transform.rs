@@ -1,6 +1,6 @@
 //! Transform section: keyframe-aware anchor / position / scale / rotation / opacity rows.
 
-use iced::widget::{Space, button, row, slider, tooltip};
+use iced::widget::{Space, button, container, row, slider, stack, tooltip};
 use iced::{Alignment, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
@@ -14,6 +14,10 @@ use crate::state::InspectorUi;
 use crate::target::LayerTarget;
 use crate::view::{LABEL_WIDTH, ROW_HEIGHT, property_name};
 use crate::{InspectorMessage, PropertyGroup};
+
+/// Width of the proportion link laid over the seam between the scale fields. It stays inside the
+/// fields' own text padding so it never covers a value.
+const SCALE_LINK_WIDTH: f32 = 14.0;
 
 pub(crate) fn reset_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -161,21 +165,20 @@ pub(crate) fn property_row<'a>(
 					},
 				)))
 				.padding(0)
-				.width(20)
+				.width(SCALE_LINK_WIDTH)
 				.height(ROW_HEIGHT)
 				.style(widgets::button_toggle(ui.scale_linked))
 				.on_press(InspectorMessage::ToggleScaleLink),
 				"Constrain Proportions",
 				tooltip::Position::Top,
 			);
-			row![
+			let fields = row![
 				field(TransformProperty::ScaleX)
 					.prefix("X", AXIS_X_COLOR)
 					.scale(100.0)
 					.suffix("%")
 					.step(0.005)
 					.precision(1),
-				link,
 				field(TransformProperty::ScaleY)
 					.prefix("Y", AXIS_Y_COLOR)
 					.scale(100.0)
@@ -183,9 +186,9 @@ pub(crate) fn property_row<'a>(
 					.step(0.005)
 					.precision(1),
 			]
-			.spacing(SPACE_1)
-			.align_y(Alignment::Center)
-			.into()
+			.spacing(SPACE_1);
+			// The link straddles the seam between the two fields instead of taking a column of its own.
+			stack![fields, container(link).center(Length::Fill),].into()
 		}
 		PropertyGroup::Opacity => {
 			let opacity = value(TransformProperty::Opacity);
