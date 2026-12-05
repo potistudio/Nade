@@ -7,7 +7,7 @@ use iced::widget::{Space, button, column, container, pick_list, row, slider, sta
 use iced::{Alignment, Element, Font, Length, Padding, font};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	ACCENT_BRIGHT_COLOR, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_MUTED_COLOR,
+	ACCENT_BRIGHT_COLOR, FONT_TINY, FONT_UI, MONOSPACE_FONT, SPACE_1, SPACE_2, SPACE_3, TEXT_MUTED_COLOR,
 	TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
