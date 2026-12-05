@@ -26,7 +26,10 @@ pub(crate) fn keyed<'a>(
 ) -> Element<'a, InspectorMessage> {
 	row![
 		keys,
-		ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR).width(LABEL_WIDTH),
+		ui_label(label, FONT_UI)
+			.color(TEXT_SECONDARY_COLOR)
+			.width(LABEL_WIDTH)
+			.align_x(Alignment::End),
 		content,
 	]
 	.spacing(SPACE_1)

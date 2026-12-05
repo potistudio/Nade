@@ -109,7 +109,12 @@ pub(crate) fn composition_view<'a>(
 	.wrap()
 	.vertical_spacing(SPACE_2);
 
-	let setting_label = |label: &'a str| ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR).width(76);
+	let setting_label = |label: &'a str| {
+		ui_label(label, FONT_UI)
+			.color(TEXT_SECONDARY_COLOR)
+			.width(76)
+			.align_x(Alignment::End)
+	};
 	let settings = container(
 		column![
 			row![setting_label("Duration"), duration]

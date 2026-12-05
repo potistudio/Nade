@@ -156,6 +156,7 @@ fn content_row<'a>(document: &'a TextDocument, time: f32, ui: &'a InspectorUi) -
 		cluster,
 		container(ui_label("Content", FONT_UI).color(TEXT_SECONDARY_COLOR))
 			.width(LABEL_WIDTH)
+			.align_x(Alignment::End)
 			.height(ROW_HEIGHT)
 			.align_y(Alignment::Center),
 		editor,

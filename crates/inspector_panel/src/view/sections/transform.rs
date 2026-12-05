@@ -214,7 +214,8 @@ pub(crate) fn property_row<'a>(
 		key_cluster(layer, group),
 		ui_label(group.label(), FONT_UI)
 			.color(TEXT_SECONDARY_COLOR)
-			.width(LABEL_WIDTH),
+			.width(LABEL_WIDTH)
+			.align_x(Alignment::End),
 		fields,
 	]
 	.spacing(SPACE_1)

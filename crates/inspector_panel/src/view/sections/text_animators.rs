@@ -593,7 +593,8 @@ fn plain_row<'a>(
 		no_keys(),
 		ui_label(label, FONT_UI)
 			.color(TEXT_SECONDARY_COLOR)
-			.width(ANIMATOR_LABEL_WIDTH),
+			.width(ANIMATOR_LABEL_WIDTH)
+			.align_x(Alignment::End),
 		content,
 	]
 	.spacing(SPACE_1)
@@ -614,6 +615,7 @@ fn channel_row<'a>(
 		.color(TEXT_SECONDARY_COLOR)
 		.wrapping(Wrapping::None)
 		.width(ANIMATOR_LABEL_WIDTH)
+		.align_x(Alignment::End)
 		.into();
 	keyed_row(animator, group, time, label, content)
 }

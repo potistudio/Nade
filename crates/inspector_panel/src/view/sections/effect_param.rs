@@ -217,7 +217,8 @@ pub(crate) fn effect_param_row<'a>(
 		ui_label(spec.name, FONT_UI)
 			.color(TEXT_SECONDARY_COLOR)
 			.wrapping(iced::widget::text::Wrapping::None)
-			.width(EFFECT_LABEL_WIDTH),
+			.width(EFFECT_LABEL_WIDTH)
+			.align_x(Alignment::End),
 		control,
 	]
 	.spacing(SPACE_1)
