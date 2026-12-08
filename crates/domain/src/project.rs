@@ -39,7 +39,10 @@ pub struct Project {
 /// ID counters of a [`Project`].
 ///
 /// Each counter only grows, so the ID of a removed item is never handed out again.
+/// A counter missing from the file reads as 0 and is raised to the largest existing ID + 1
+/// on allocation, so counters can be added later without breaking older files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct NextIds {
 	asset: usize,
 	composition: usize,
@@ -410,7 +413,10 @@ impl Project {
 /// 4: text styles and spans may carry effect stacks (`effects`, `effect_scope`); older files
 ///    read with empty stacks, and older versions refuse these files instead of silently
 ///    dropping the text effects.
-const PROJECT_FORMAT: u32 = 4;
+/// 5: the project and each composition store ID counters (`next_ids`, `next_instance_id`);
+///    older files allocate after the largest existing ID, and older versions refuse these
+///    files because they would allocate IDs that are already in use.
+const PROJECT_FORMAT: u32 = 5;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
@@ -633,6 +639,52 @@ mod tests {
 		assert_eq!(opened.asset(clip).unwrap().name, "clip");
 		assert_eq!(opened.asset(hero).unwrap().name, "Hero.mov");
 		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn opening_format_4_allocates_after_the_largest_ids() {
+		let dir = std::env::temp_dir().join(format!("nade-counters-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("Counters.nade");
+
+		let mut project = Project::default();
+		project.create_asset("A", AssetType::Video);
+		let asset = project.create_asset("B", AssetType::Video);
+		project.create_composition("A", 16, 16, 30.0);
+		let comp = project.create_composition("B", 16, 16, 30.0);
+		let node = project.create_node();
+		let layer = project.composition_mut(&comp).unwrap().add_instance(node).id();
+		project.save_as(&path).unwrap();
+
+		// A format 4 file has no ID counters at all.
+		let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+		file["format"] = 4.into();
+		file.as_object_mut().unwrap().remove("next_ids");
+		for composition in file["compositions"].as_array_mut().unwrap() {
+			composition.as_object_mut().unwrap().remove("next_instance_id");
+		}
+		std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+		let mut opened = Project::open(&path).unwrap();
+		assert_eq!(opened.create_asset("C", AssetType::Video).value(), asset.value() + 1);
+		assert_eq!(opened.create_composition("C", 16, 16, 30.0).value(), comp.value() + 1);
+		assert_eq!(opened.create_node().value(), node.value() + 1);
+		let next_layer = opened.composition_mut(&comp).unwrap().add_instance(node).id();
+		assert_eq!(next_layer.value(), layer.value() + 1);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn missing_counters_inside_next_ids_read_as_zero() {
+		let ids: NextIds = serde_json::from_str(r#"{"asset": 3}"#).unwrap();
+		assert_eq!(
+			ids,
+			NextIds {
+				asset: 3,
+				composition: 0,
+				node: 0
+			}
+		);
 	}
 
 	#[test]
