@@ -20,18 +20,25 @@ use app::NadeApp;
 const INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter/Inter_regular.otf");
 const JETBRAINS_MONO_FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf");
 
-fn load_app_icon() -> Option<iced::window::Icon> {
-	let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-		.parent()?
-		.parent()?
-		.join("assets/icons/x1024.png");
+/// Window icon (PNG). Embedded so that the binary does not depend on the
+/// build machine's source tree at run time.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/x1024.png");
 
-	let image = image::open(&icon_path).ok()?.into_rgba8();
+/// Decodes [`APP_ICON_PNG`] into a window icon. Returns `None` and logs a
+/// warning when decoding fails.
+fn load_app_icon() -> Option<iced::window::Icon> {
+	let image = match image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png) {
+		Ok(image) => image.into_rgba8(),
+		Err(error) => {
+			log::warn!("failed to decode the app icon: {error}");
+			return None;
+		}
+	};
 	let (width, height) = image.dimensions();
 
-	let rgba = image.into_raw();
-
-	iced::window::icon::from_rgba(rgba, width, height).ok()
+	iced::window::icon::from_rgba(image.into_raw(), width, height)
+		.inspect_err(|error| log::warn!("invalid app icon: {error}"))
+		.ok()
 }
 
 /// Entry point of the application (desktop)
