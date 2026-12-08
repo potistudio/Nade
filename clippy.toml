@@ -1,5 +1,4 @@
-# テストコードでは unwrap・expect・dbg!・println! を許可する。
-# restriction 系の lint を有効にしたときに、テストまで警告対象にしないための設定。
+# restriction 系 lint を有効にした場合に、テストコードを警告対象から除外する。
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true

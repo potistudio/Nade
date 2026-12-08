@@ -19,18 +19,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      # rust-toolchain.toml のツールチェーンを入れる
+      # 引数を省略した場合、rust-toolchain.toml で指定したツールチェーンと components を導入する。
       - run: rustup toolchain install
       - run: cargo fmt --all --check
 
   check:
     name: Clippy and tests
-    # 開発環境と同じ Windows で検証する。
-    # .cargo/config.toml の Linux 向け設定は nightly 専用フラグを含むため使わない。
+    # .cargo/config.toml の Linux 向け rustflags は nightly 専用の -Z フラグを含み、
+    # stable ツールチェーンではビルドできないため、Windows で実行する。
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      # .cargo/config.toml が rustc-wrapper に sccache を指定している
+      # .cargo/config.toml の rustc-wrapper が sccache を要求するため、CI でも sccache を経由させる。
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
     steps:
