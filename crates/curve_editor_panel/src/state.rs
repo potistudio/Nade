@@ -250,3 +250,501 @@ impl CurveEditorState {
 		})
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use nade_core::Interpolation;
+
+	/// Canvas size matching the default viewport.
+	const VIEW: Size = Size {
+		width: 800.0,
+		height: 360.0,
+	};
+
+	fn message(
+		state: &mut CurveEditorState,
+		animation: &mut TransformAnimation,
+		message: CurveEditorMessage,
+		current_time: f32,
+	) -> CurveEditorUpdate {
+		state.apply_message(animation, &Transform::default(), message, current_time)
+	}
+
+	fn canvas(
+		state: &mut CurveEditorState,
+		animation: &mut TransformAnimation,
+		event: CurveCanvasEvent,
+		current_time: f32,
+	) -> CurveEditorUpdate {
+		message(state, animation, CurveEditorMessage::CanvasEvent(event), current_time)
+	}
+
+	fn press(
+		state: &mut CurveEditorState,
+		animation: &mut TransformAnimation,
+		position: Point,
+		button: mouse::Button,
+	) -> CurveEditorUpdate {
+		canvas(
+			state,
+			animation,
+			CurveCanvasEvent::MousePressed {
+				position,
+				button,
+				bounds: VIEW,
+			},
+			0.0,
+		)
+	}
+
+	fn move_to(state: &mut CurveEditorState, animation: &mut TransformAnimation, position: Point) -> CurveEditorUpdate {
+		canvas(
+			state,
+			animation,
+			CurveCanvasEvent::MouseMoved { position, bounds: VIEW },
+			0.0,
+		)
+	}
+
+	fn release(state: &mut CurveEditorState, animation: &mut TransformAnimation, button: mouse::Button) {
+		canvas(state, animation, CurveCanvasEvent::MouseReleased(button), 0.0);
+	}
+
+	fn wheel(state: &mut CurveEditorState, position: Point, delta: mouse::ScrollDelta) {
+		canvas(
+			state,
+			&mut TransformAnimation::default(),
+			CurveCanvasEvent::MouseWheelScrolled {
+				position,
+				delta,
+				bounds: VIEW,
+			},
+			0.0,
+		);
+	}
+
+	/// Animation whose Position X curve has the given `(time, value)` keys, with their ids.
+	fn position_x_keys(keys: &[(f32, f32)]) -> (TransformAnimation, Vec<u64>) {
+		let mut animation = TransformAnimation::default();
+		let curve = animation.curve_mut(TransformProperty::PositionX);
+		let ids = keys.iter().map(|&(time, value)| curve.add_key(time, value)).collect();
+		(animation, ids)
+	}
+
+	fn key(animation: &TransformAnimation, id: u64) -> nade_core::Keyframe {
+		*animation
+			.curve(TransformProperty::PositionX)
+			.key(id)
+			.expect("key exists")
+	}
+
+	fn assert_close(actual: f32, expected: f32) {
+		assert!((actual - expected).abs() < 1e-3, "expected {expected}, got {actual}");
+	}
+
+	/// Switching channels drops the key selection of the previous channel.
+	#[test]
+	fn select_property_switches_channel_and_clears_the_selected_key() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		state.selected_key = Some(3);
+
+		let update = message(
+			&mut state,
+			&mut animation,
+			CurveEditorMessage::SelectProperty(TransformProperty::Opacity),
+			0.0,
+		);
+		assert_eq!(state.selected_property, TransformProperty::Opacity);
+		assert_eq!(state.selected_key, None);
+		assert!(!update.curve_changed);
+	}
+
+	/// Add Key keys the selected channel at the playhead with the base value
+	/// when the curve is empty, and selects the new key.
+	#[test]
+	fn add_key_uses_the_base_value_on_an_empty_curve() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		let base = Transform {
+			position: [50.0, 0.0, 0.0],
+			..Transform::default()
+		};
+
+		let update = state.apply_message(&mut animation, &base, CurveEditorMessage::AddKey, 1.5);
+		assert!(update.curve_changed);
+		let keys = animation.curve(TransformProperty::PositionX).keys();
+		assert_eq!(keys.len(), 1);
+		assert_eq!((keys[0].time, keys[0].value), (1.5, 50.0));
+		assert_eq!(state.selected_key, Some(keys[0].id));
+		assert!(animation.curve(TransformProperty::Opacity).is_empty());
+	}
+
+	/// On an animated channel, Add Key bakes the curve's current value.
+	#[test]
+	fn add_key_bakes_the_evaluated_curve_value() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(0.0, 10.0), (2.0, 20.0)]);
+		animation
+			.curve_mut(TransformProperty::PositionX)
+			.set_interpolation(ids[0], Interpolation::Linear);
+
+		message(&mut state, &mut animation, CurveEditorMessage::AddKey, 1.0);
+		let id = state.selected_key.expect("new key is selected");
+		assert!(!ids.contains(&id));
+		let added = key(&animation, id);
+		assert_eq!(added.time, 1.0);
+		assert_close(added.value, 15.0);
+		assert_eq!(animation.curve(TransformProperty::PositionX).keys().len(), 3);
+	}
+
+	/// Delete removes only the selected key and clears the selection; without a
+	/// selection it changes nothing. The canvas Delete key behaves the same.
+	#[test]
+	fn delete_removes_the_selected_key_only() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0), (2.0, 60.0), (3.0, 70.0)]);
+
+		state.selected_key = Some(ids[1]);
+		let update = message(&mut state, &mut animation, CurveEditorMessage::DeleteSelected, 0.0);
+		assert!(update.curve_changed);
+		assert_eq!(state.selected_key, None);
+		let remaining: Vec<u64> = animation
+			.curve(TransformProperty::PositionX)
+			.keys()
+			.iter()
+			.map(|key| key.id)
+			.collect();
+		assert_eq!(remaining, vec![ids[0], ids[2]]);
+
+		let update = message(&mut state, &mut animation, CurveEditorMessage::DeleteSelected, 0.0);
+		assert!(!update.curve_changed);
+		assert_eq!(animation.curve(TransformProperty::PositionX).keys().len(), 2);
+
+		state.selected_key = Some(ids[0]);
+		let update = canvas(&mut state, &mut animation, CurveCanvasEvent::DeletePressed, 0.0);
+		assert!(update.curve_changed);
+		assert_eq!(state.selected_key, None);
+		assert_eq!(animation.curve(TransformProperty::PositionX).keys().len(), 1);
+
+		let update = canvas(&mut state, &mut animation, CurveCanvasEvent::DeletePressed, 0.0);
+		assert!(!update.curve_changed);
+	}
+
+	/// Interpolation changes apply to the selected key and need a selection.
+	#[test]
+	fn set_interpolation_applies_to_the_selected_key() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0), (2.0, 60.0)]);
+
+		let update = message(
+			&mut state,
+			&mut animation,
+			CurveEditorMessage::SetInterpolation(Interpolation::Hold),
+			0.0,
+		);
+		assert!(!update.curve_changed);
+		assert_eq!(key(&animation, ids[0]).interpolation, Interpolation::Bezier);
+
+		state.selected_key = Some(ids[1]);
+		let update = message(
+			&mut state,
+			&mut animation,
+			CurveEditorMessage::SetInterpolation(Interpolation::Hold),
+			0.0,
+		);
+		assert!(update.curve_changed);
+		assert_eq!(key(&animation, ids[1]).interpolation, Interpolation::Hold);
+		assert_eq!(key(&animation, ids[0]).interpolation, Interpolation::Bezier);
+		assert_eq!(state.selected_key, Some(ids[1]));
+	}
+
+	/// Pressing on a key selects it; dragging moves it in time and value (never
+	/// before zero); releasing the left button ends the drag.
+	#[test]
+	fn key_drag_selects_moves_and_ends_on_release() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0)]);
+
+		let on_key = state.curve_to_screen(1.0, 50.0);
+		let pressed = press(
+			&mut state,
+			&mut animation,
+			Point::new(on_key.x + 1.0, on_key.y + 1.0),
+			mouse::Button::Left,
+		);
+		assert_eq!(state.selected_key, Some(ids[0]));
+		assert_eq!(pressed.playhead_time, None);
+		assert!(!pressed.curve_changed);
+
+		let target = state.curve_to_screen(2.0, 80.0);
+		let moved = move_to(&mut state, &mut animation, target);
+		assert!(moved.curve_changed);
+		assert_eq!(moved.playhead_time, None);
+		let dragged = key(&animation, ids[0]);
+		assert_close(dragged.time, 2.0);
+		assert_close(dragged.value, 80.0);
+
+		move_to(&mut state, &mut animation, Point::new(0.0, target.y));
+		assert_eq!(key(&animation, ids[0]).time, 0.0);
+
+		// Releasing another button does not end a left-button drag.
+		release(&mut state, &mut animation, mouse::Button::Middle);
+		assert!(move_to(&mut state, &mut animation, target).curve_changed);
+
+		release(&mut state, &mut animation, mouse::Button::Left);
+		let elsewhere = state.curve_to_screen(4.0, 10.0);
+		let after = move_to(&mut state, &mut animation, elsewhere);
+		assert!(!after.curve_changed);
+		assert_close(key(&animation, ids[0]).time, 2.0);
+		assert_eq!(state.selected_key, Some(ids[0]));
+	}
+
+	/// The Bezier handles of the selected key can be grabbed and dragged.
+	#[test]
+	fn handle_drag_moves_the_selected_keys_handle() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0), (2.0, 50.0)]);
+
+		let on_key = state.curve_to_screen(1.0, 50.0);
+		press(&mut state, &mut animation, on_key, mouse::Button::Left);
+		release(&mut state, &mut animation, mouse::Button::Left);
+		assert_eq!(state.selected_key, Some(ids[0]));
+
+		let [handle_time, handle_value] = key(&animation, ids[0]).handle_position(HandleSide::Right);
+		let on_handle = state.curve_to_screen(handle_time, handle_value);
+		let pressed = press(&mut state, &mut animation, on_handle, mouse::Button::Left);
+		assert_eq!(pressed.playhead_time, None);
+		assert_eq!(state.selected_key, Some(ids[0]));
+
+		let target = state.curve_to_screen(1.5, 70.0);
+		let moved = move_to(&mut state, &mut animation, target);
+		assert!(moved.curve_changed);
+		let handled = key(&animation, ids[0]);
+		assert_close(handled.right_handle[0], 0.5);
+		assert_close(handled.right_handle[1], 20.0);
+		assert_eq!((handled.time, handled.value), (1.0, 50.0));
+	}
+
+	/// Handles of an unselected key are not hit; the press seeks the playhead instead.
+	#[test]
+	fn handles_of_unselected_keys_are_not_grabbable() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0), (2.0, 50.0)]);
+		let before = key(&animation, ids[0]);
+
+		let [handle_time, handle_value] = before.handle_position(HandleSide::Right);
+		let on_handle = state.curve_to_screen(handle_time, handle_value);
+		let pressed = press(&mut state, &mut animation, on_handle, mouse::Button::Left);
+		assert_eq!(state.selected_key, None);
+		assert_close(pressed.playhead_time.expect("seeks"), handle_time);
+
+		let target = state.curve_to_screen(1.5, 70.0);
+		let moved = move_to(&mut state, &mut animation, target);
+		assert!(!moved.curve_changed);
+		assert_eq!(key(&animation, ids[0]), before);
+	}
+
+	/// Clicking empty canvas clears the key selection, seeks the playhead (not
+	/// before zero) and keeps scrubbing while the button is held.
+	#[test]
+	fn empty_click_deselects_and_scrubs_the_playhead() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, ids) = position_x_keys(&[(1.0, 50.0)]);
+		state.selected_key = Some(ids[0]);
+
+		let pressed = press(&mut state, &mut animation, Point::new(320.0, 10.0), mouse::Button::Left);
+		assert_eq!(state.selected_key, None);
+		assert_close(pressed.playhead_time.expect("seeks"), 3.0);
+		assert!(!pressed.curve_changed);
+
+		let moved = move_to(&mut state, &mut animation, Point::new(420.0, 10.0));
+		assert_close(moved.playhead_time.expect("scrubs"), 4.0);
+		let moved = move_to(&mut state, &mut animation, Point::new(0.0, 10.0));
+		assert_eq!(moved.playhead_time, Some(0.0));
+
+		release(&mut state, &mut animation, mouse::Button::Left);
+		assert_eq!(
+			move_to(&mut state, &mut animation, Point::new(320.0, 10.0)).playhead_time,
+			None
+		);
+
+		let pressed = press(&mut state, &mut animation, Point::new(5.0, 10.0), mouse::Button::Left);
+		assert_eq!(pressed.playhead_time, Some(0.0));
+	}
+
+	/// Pressing on the playhead grabs it without seeking; dragging then scrubs.
+	#[test]
+	fn pressing_the_playhead_grabs_it_without_seeking() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		let current_time = 2.0;
+		let playhead_x = state.time_to_x(current_time);
+
+		let pressed = canvas(
+			&mut state,
+			&mut animation,
+			CurveCanvasEvent::MousePressed {
+				position: Point::new(playhead_x + HIT_RADIUS - 1.0, 10.0),
+				button: mouse::Button::Left,
+				bounds: VIEW,
+			},
+			current_time,
+		);
+		assert_eq!(pressed.playhead_time, None);
+
+		let moved = move_to(&mut state, &mut animation, Point::new(playhead_x + 100.0, 10.0));
+		assert_close(moved.playhead_time.expect("scrubs"), 3.0);
+	}
+
+	/// Middle-drag pans the view incrementally until the middle button is released.
+	#[test]
+	fn middle_drag_pans_the_view() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		let origin = state.curve_to_screen(0.0, 0.0);
+
+		let pressed = press(
+			&mut state,
+			&mut animation,
+			Point::new(100.0, 100.0),
+			mouse::Button::Middle,
+		);
+		assert_eq!(pressed.playhead_time, None);
+		move_to(&mut state, &mut animation, Point::new(150.0, 80.0));
+		assert_eq!(
+			state.curve_to_screen(0.0, 0.0),
+			Point::new(origin.x + 50.0, origin.y - 20.0)
+		);
+		move_to(&mut state, &mut animation, Point::new(160.0, 80.0));
+		assert_eq!(
+			state.curve_to_screen(0.0, 0.0),
+			Point::new(origin.x + 60.0, origin.y - 20.0)
+		);
+
+		// Releasing the left button does not end a middle-button pan.
+		release(&mut state, &mut animation, mouse::Button::Left);
+		move_to(&mut state, &mut animation, Point::new(170.0, 80.0));
+		assert_eq!(
+			state.curve_to_screen(0.0, 0.0),
+			Point::new(origin.x + 70.0, origin.y - 20.0)
+		);
+
+		release(&mut state, &mut animation, mouse::Button::Middle);
+		let after = move_to(&mut state, &mut animation, Point::new(300.0, 300.0));
+		assert_eq!(after.playhead_time, None);
+		assert_eq!(
+			state.curve_to_screen(0.0, 0.0),
+			Point::new(origin.x + 70.0, origin.y - 20.0)
+		);
+	}
+
+	/// Wheel zoom scales both axes and keeps the curve point under the cursor in place.
+	#[test]
+	fn wheel_zoom_keeps_the_point_under_the_cursor() {
+		let cursor = Point::new(300.0, 100.0);
+		for amount in [1.0, -1.0, 3.0] {
+			let mut state = CurveEditorState::default();
+			let before = state.screen_to_curve(cursor);
+			let (x_scale, y_scale) = (state.x_scale, state.y_scale);
+
+			wheel(&mut state, cursor, mouse::ScrollDelta::Lines { x: 0.0, y: amount });
+			if amount > 0.0 {
+				assert!(state.x_scale > x_scale && state.y_scale > y_scale);
+			} else {
+				assert!(state.x_scale < x_scale && state.y_scale < y_scale);
+			}
+			let after = state.screen_to_curve(cursor);
+			assert_close(after[0], before[0]);
+			assert_close(after[1], before[1]);
+		}
+	}
+
+	/// Pixel deltas zoom 30 times slower than line deltas, and one event's
+	/// zoom factor is capped.
+	#[test]
+	fn wheel_zoom_normalises_pixels_and_caps_the_factor() {
+		let cursor = Point::new(300.0, 100.0);
+		let mut lines = CurveEditorState::default();
+		let mut pixels = CurveEditorState::default();
+		wheel(&mut lines, cursor, mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+		wheel(&mut pixels, cursor, mouse::ScrollDelta::Pixels { x: 0.0, y: 30.0 });
+		assert_close(lines.x_scale, pixels.x_scale);
+		assert_close(lines.y_scale, pixels.y_scale);
+
+		let mut capped = CurveEditorState::default();
+		let x_scale = capped.x_scale;
+		wheel(&mut capped, cursor, mouse::ScrollDelta::Lines { x: 0.0, y: 100.0 });
+		assert_close(capped.x_scale, x_scale * 4.0);
+	}
+
+	/// Frame All fits the keys of every channel into the viewport with a 20 px margin.
+	#[test]
+	fn frame_all_fits_keys_of_every_channel() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, _) = position_x_keys(&[(1.0, 0.0), (3.0, 100.0)]);
+		animation.curve_mut(TransformProperty::Opacity).add_key(5.0, 1.0);
+
+		let update = message(&mut state, &mut animation, CurveEditorMessage::FrameAll, 0.0);
+		assert!(!update.curve_changed);
+
+		let top_left = state.curve_to_screen(1.0, 100.0);
+		let bottom_right = state.curve_to_screen(5.0, 0.0);
+		assert_close(top_left.x, 20.0);
+		assert_close(top_left.y, 20.0);
+		assert_close(bottom_right.x, VIEW.width - 20.0);
+		assert_close(bottom_right.y, VIEW.height - 20.0);
+	}
+
+	/// A single key is framed at the left margin and the vertical centre.
+	#[test]
+	fn frame_all_with_a_single_key_stays_finite() {
+		let mut state = CurveEditorState::default();
+		let (mut animation, _) = position_x_keys(&[(2.0, 5.0)]);
+
+		message(&mut state, &mut animation, CurveEditorMessage::FrameAll, 0.0);
+		assert!(state.x_scale.is_finite() && state.y_scale.is_finite());
+		let point = state.curve_to_screen(2.0, 5.0);
+		assert_close(point.x, 20.0);
+		assert_close(point.y, VIEW.height * 0.5);
+	}
+
+	/// Frame All on an animation without keys leaves the view untouched.
+	#[test]
+	fn frame_all_without_keys_keeps_the_view() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		let before = (state.x_scale, state.y_scale, state.offset);
+
+		message(&mut state, &mut animation, CurveEditorMessage::FrameAll, 0.0);
+		assert_eq!((state.x_scale, state.y_scale, state.offset), before);
+	}
+
+	/// Screen and curve coordinates convert back and forth after pan and zoom.
+	#[test]
+	fn screen_and_curve_coordinates_round_trip() {
+		let mut state = CurveEditorState::default();
+		let mut animation = TransformAnimation::default();
+		press(
+			&mut state,
+			&mut animation,
+			Point::new(100.0, 100.0),
+			mouse::Button::Middle,
+		);
+		move_to(&mut state, &mut animation, Point::new(137.0, 61.0));
+		release(&mut state, &mut animation, mouse::Button::Middle);
+		wheel(
+			&mut state,
+			Point::new(250.0, 90.0),
+			mouse::ScrollDelta::Lines { x: 0.0, y: 2.0 },
+		);
+
+		for (time, value) in [(0.0, 0.0), (1.25, -40.0), (7.5, 300.0)] {
+			let [back_time, back_value] = state.screen_to_curve(state.curve_to_screen(time, value));
+			assert_close(back_time, time);
+			assert_close(back_value, value);
+		}
+		assert_close(state.x_to_time(state.time_to_x(3.3)), 3.3);
+	}
+}
