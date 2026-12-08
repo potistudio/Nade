@@ -77,7 +77,9 @@ impl ExportSettings {
 		};
 		args.extend(["-map".to_string(), video.to_string()]);
 		if !audio.is_empty() {
-			args.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"].map(String::from));
+			// ffmpeg 9.1 の aac エンコーダーは、無音から立ち上がるモノラル音声を 192kbps で符号化すると
+			// 処理が終了しない。出力をステレオに固定してこの条件を回避する。
+			args.extend(["-map", "[aout]", "-c:a", "aac", "-ac", "2", "-b:a", "192k"].map(String::from));
 		}
 		args.extend(
 			[
@@ -316,6 +318,7 @@ mod tests {
 			"clips past the end are dropped: {graph}"
 		);
 		assert!(args.windows(2).any(|pair| pair == ["-ss", "0.500000"]));
+		assert!(args.windows(2).any(|pair| pair == ["-ac", "2"]), "{args:?}");
 	}
 
 	#[test]
