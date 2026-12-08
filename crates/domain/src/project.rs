@@ -31,6 +31,30 @@ pub struct Project {
 
 	/// Vector of nodes in the project
 	nodes: Vec<Node>,
+
+	/// IDs handed to the next created asset, composition and node.
+	next_ids: NextIds,
+}
+
+/// ID counters of a [`Project`].
+///
+/// Each counter only grows, so the ID of a removed item is never handed out again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NextIds {
+	asset: usize,
+	composition: usize,
+	node: usize,
+}
+
+impl NextIds {
+	/// Takes the next ID from `counter`. The ID is at least `after_existing`
+	/// (the largest existing ID + 1), so it never collides with a live item even
+	/// when the counter was not stored.
+	fn take(counter: &mut usize, after_existing: usize) -> usize {
+		let id = (*counter).max(after_existing);
+		*counter = id + 1;
+		id
+	}
 }
 
 impl Project {
@@ -45,6 +69,7 @@ impl Project {
 			compositions: HashMap::new(),
 			assets: Vec::new(),
 			nodes: Vec::new(),
+			next_ids: NextIds::default(),
 		}
 	}
 
@@ -106,7 +131,13 @@ impl Project {
 
 	/// Adds a new asset under an optional parent folder.
 	pub fn create_asset_in(&mut self, parent: Option<AssetId>, name: impl Into<String>, kind: AssetType) -> AssetId {
-		let id = AssetId::new(self.assets.len());
+		let after_existing = self
+			.assets
+			.iter()
+			.map(|asset| asset.id().value() + 1)
+			.max()
+			.unwrap_or(0);
+		let id = AssetId::new(NextIds::take(&mut self.next_ids.asset, after_existing));
 		self.assets.push(Asset::new(id, name.into(), kind, parent));
 
 		if let Some(parent_id) = parent
@@ -142,8 +173,8 @@ impl Project {
 
 	/// Adds a new composition to the project with the given description and returns its ID
 	pub fn create_composition(&mut self, name: impl Into<String>, width: u32, height: u32, fps: f32) -> CompositionId {
-		// 削除があっても衝突しないよう最大 ID の次を採番する
-		let id = CompositionId::new(self.compositions.keys().map(|id| id.value() + 1).max().unwrap_or(0));
+		let after_existing = self.compositions.keys().map(|id| id.value() + 1).max().unwrap_or(0);
+		let id = CompositionId::new(NextIds::take(&mut self.next_ids.composition, after_existing));
 		let composition = Composition::new(id, name, width, height, fps);
 
 		self.compositions.insert(id, composition);
@@ -238,7 +269,8 @@ impl Project {
 
 	/// Adds a new node to the project and returns its ID
 	pub fn create_node(&mut self) -> NodeId {
-		let id = NodeId::new(self.nodes.len());
+		let after_existing = self.nodes.iter().map(|node| node.id().value() + 1).max().unwrap_or(0);
+		let id = NodeId::new(NextIds::take(&mut self.next_ids.node, after_existing));
 		let node = Node::new(id);
 
 		self.nodes.push(node);
@@ -325,6 +357,7 @@ impl Project {
 			compositions,
 			assets: &self.assets,
 			nodes: self.nodes.len(),
+			next_ids: self.next_ids,
 		};
 		let json = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
 		// 書き込み途中で落ちても元のファイルを壊さないよう、一時ファイルから置き換える
@@ -364,6 +397,8 @@ impl Project {
 				.collect(),
 			assets: migrate_assets(file.format, file.assets),
 			nodes: (0..file.nodes).map(|index| Node::new(NodeId::new(index))).collect(),
+			// 古いファイルには無い。採番時に既存の最大 ID + 1 以上へ補正される
+			next_ids: file.next_ids.unwrap_or_default(),
 		})
 	}
 }
@@ -407,6 +442,7 @@ struct ProjectFileRef<'a> {
 	compositions: Vec<&'a Composition>,
 	assets: &'a [Asset],
 	nodes: usize,
+	next_ids: NextIds,
 }
 
 #[derive(serde::Deserialize)]
@@ -418,6 +454,8 @@ struct ProjectFile {
 	compositions: Vec<Composition>,
 	assets: Vec<Asset>,
 	nodes: usize,
+	#[serde(default)]
+	next_ids: Option<NextIds>,
 }
 
 /// Editable state of a project at one point in time.
@@ -475,6 +513,37 @@ mod tests {
 	}
 
 	#[test]
+	fn ids_are_not_reused_after_removal() {
+		let mut project = Project::default();
+		project.create_asset("A", AssetType::Video);
+		let b = project.create_asset("B", AssetType::Video);
+		// アセット削除 API はまだ無いので、削除済みの状態を直接作る
+		project.assets.retain(|asset| asset.id() != b);
+		let c = project.create_asset("C", AssetType::Video);
+		assert_ne!(c, b);
+
+		project.create_node();
+		let node = project.create_node();
+		project.nodes.retain(|item| item.id() != node);
+		assert_ne!(project.create_node(), node);
+
+		project.create_composition("A", 16, 16, 30.0);
+		let comp = project.create_composition("B", 16, 16, 30.0);
+		project.compositions.remove(&comp);
+		assert_ne!(project.create_composition("C", 16, 16, 30.0), comp);
+	}
+
+	#[test]
+	fn ids_survive_undo_of_a_creation() {
+		let mut project = Project::default();
+		let before = project.snapshot();
+		let undone = project.create_composition("Undone", 16, 16, 30.0);
+		project.restore(before);
+
+		assert_ne!(project.create_composition("Next", 16, 16, 30.0), undone);
+	}
+
+	#[test]
 	fn snapshot_restores_compositions() {
 		let mut project = Project::default();
 		let comp = project.create_composition("Main", 1920, 1080, 30.0);
@@ -518,6 +587,7 @@ mod tests {
 		let opened = Project::open(&path).unwrap();
 		assert_eq!(opened.snapshot(), project.snapshot());
 		assert_eq!(opened.name(), "Round Trip");
+		assert_eq!(opened.next_ids, project.next_ids);
 		assert_eq!(opened.path(), Some(&path));
 		assert_eq!(opened.asset(clip), project.asset(clip));
 		assert_eq!(opened.nodes().len(), 1);
