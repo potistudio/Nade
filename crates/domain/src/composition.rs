@@ -35,6 +35,12 @@ pub struct Composition {
 
 	/// Vector of instances in the composition
 	instances: Vec<Instance>,
+
+	/// ID handed to the next added instance. It only grows, so the ID of a removed
+	/// instance is never reused. Files without this field fall back to the largest
+	/// existing ID + 1.
+	#[serde(default)]
+	next_instance_id: usize,
 }
 
 impl Composition {
@@ -52,6 +58,7 @@ impl Composition {
 			background: [0.0, 0.0, 0.0, 1.0],
 			work_area: None,
 			instances: Vec::new(),
+			next_instance_id: 0,
 		}
 	}
 
@@ -170,7 +177,8 @@ impl Composition {
 		duration: f32,
 	) -> &mut Instance {
 		let name = name.into();
-		let instance = Instance::new(self.next_instance_id(), node_id, &name, start_time, duration);
+		// ID は insert_instance で採番する
+		let instance = Instance::new(InstanceId::new(0), node_id, &name, start_time, duration);
 		let id = self.insert_instance(instance, None);
 		self.get_mut(id).expect("just inserted")
 	}
@@ -186,7 +194,8 @@ impl Composition {
 		track: usize,
 	) -> &mut Instance {
 		let name = name.into();
-		let instance = Instance::new(self.next_instance_id(), node_id, &name, start_time, duration);
+		// ID は insert_instance で採番する
+		let instance = Instance::new(InstanceId::new(0), node_id, &name, start_time, duration);
 		let id = self.insert_instance(instance, Some(track));
 		self.get_mut(id).expect("just inserted")
 	}
@@ -196,21 +205,26 @@ impl Composition {
 		self.is_track_free(track, start_time, duration, None)
 	}
 
-	/// 削除後も ID が衝突しないよう、既存の最大 ID の次を採番する
-	fn next_instance_id(&self) -> InstanceId {
-		InstanceId::new(
-			self.instances
-				.iter()
-				.map(|instance| instance.id().value() + 1)
-				.max()
-				.unwrap_or(0),
-		)
+	/// Allocates a new instance ID.
+	///
+	/// The ID is the larger of the counter and the largest existing ID + 1, so it
+	/// never collides with an existing or previously removed instance.
+	fn alloc_instance_id(&mut self) -> InstanceId {
+		let after_existing = self
+			.instances
+			.iter()
+			.map(|instance| instance.id().value() + 1)
+			.max()
+			.unwrap_or(0);
+		let id = self.next_instance_id.max(after_existing);
+		self.next_instance_id = id + 1;
+		InstanceId::new(id)
 	}
 
 	/// 既存インスタンスの複製（コピー＆ペースト等）を新しい ID で追加する。
 	/// `track` が空いていればそこへ、そうでなければ空いているトラックへ置く。
 	pub fn insert_instance(&mut self, mut instance: Instance, track: Option<usize>) -> InstanceId {
-		let id = self.next_instance_id();
+		let id = self.alloc_instance_id();
 		instance.set_id(id);
 		let (start, duration) = (instance.start_time(), instance.duration());
 		let track_index = track
@@ -229,9 +243,8 @@ impl Composition {
 
 	/// `time` でインスタンスを 2 つに分割し、後半の ID を返す
 	pub fn split_instance(&mut self, id: InstanceId, time: f32) -> Option<InstanceId> {
-		let next_id = self.next_instance_id();
-		let instance = self.get_mut(id)?;
-		let mut right = instance.split_at(time)?;
+		let mut right = self.get_mut(id)?.split_at(time)?;
+		let next_id = self.alloc_instance_id();
 		right.set_id(next_id);
 		self.instances.push(right);
 		Some(next_id)
@@ -486,6 +499,32 @@ mod tests {
 
 		assert_ne!(b, c);
 		assert!(composition.get(b).is_some_and(|instance| instance.name() == "B"));
+	}
+
+	#[test]
+	fn instance_ids_are_not_reused_after_removing_the_newest() {
+		let mut composition = Composition::new(CompositionId::new(0), "Test", 1920, 1080, 60.0);
+		composition.add_instance_named(NodeId::new(0), "A");
+		let b = composition.add_instance_named(NodeId::new(1), "B").id();
+		composition.remove(b);
+		let c = composition.add_instance_named(NodeId::new(2), "C").id();
+		let split = composition.split_instance(c, 1.0).unwrap();
+
+		assert_ne!(c, b);
+		assert_ne!(split, b);
+		assert_ne!(split, c);
+	}
+
+	#[test]
+	fn instance_ids_continue_after_the_largest_when_the_counter_is_missing() {
+		let mut composition = Composition::new(CompositionId::new(0), "Test", 1920, 1080, 60.0);
+		composition.add_instance_named(NodeId::new(0), "A");
+		let b = composition.add_instance_named(NodeId::new(1), "B").id();
+		// 古いファイルを読んだ状態（カウンタ無し）を再現する
+		composition.next_instance_id = 0;
+		let c = composition.add_instance_named(NodeId::new(2), "C").id();
+
+		assert_eq!(c.value(), b.value() + 1);
 	}
 
 	fn approx(a: [f32; 2], b: [f32; 2]) -> bool {
