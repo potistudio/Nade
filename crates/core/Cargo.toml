@@ -2,8 +2,12 @@
 name = "nade_core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 bytes = "1.12.1"

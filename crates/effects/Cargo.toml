@@ -2,6 +2,7 @@
 name = "nade_effects"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
@@ -9,7 +10,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-log.workspace = true
 nade_core = { path = "../core" }
 nade_effect_model.workspace = true
 rayon = "1.12.0"

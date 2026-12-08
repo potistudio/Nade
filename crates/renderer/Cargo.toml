@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 publish.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true
@@ -15,7 +16,6 @@ nade_core.workspace = true
 nade_domain.workspace = true
 nade_effects.workspace = true
 nade_encoder.workspace = true
-env_logger.workspace = true
 log.workspace = true
 nade_media.workspace = true
 nade_text_render.workspace = true

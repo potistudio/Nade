@@ -3,6 +3,7 @@ name = "nade_cli"
 description = "Nade app (CLI)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
@@ -11,4 +12,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-uuid = { version = "1.19.0", features = ["v4"] }
+uuid.workspace = true

@@ -3124,7 +3124,6 @@ dependencies = [
  "nade_constants",
  "nade_core",
  "nade_domain",
- "uuid",
 ]
 
 [[package]]
@@ -3192,7 +3191,6 @@ dependencies = [
 name = "nade_effects"
 version = "0.0.1"
 dependencies = [
- "log",
  "nade_core",
  "nade_effect_model",
  "rayon",
@@ -3278,7 +3276,6 @@ name = "nade_renderer"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "env_logger",
  "image",
  "log",
  "nade_core",

@@ -59,10 +59,8 @@ nade_domain = { path = "crates/domain" }
 nade_effect_model = { path = "crates/effect_model" }
 nade_effects = { path = "crates/effects" }
 nade_encoder = { path = "crates/encoder" }
-nade_engine = { path = "crates/engine" }
 nade_inspector_panel = { path = "crates/inspector_panel" }
 nade_media = { path = "crates/media" }
-nade_operators = { path = "crates/operators" }
 nade_timeline_panel = { path = "crates/timeline_panel" }
 nade_text_render = { path = "crates/text_render" }
 nade_typography = { path = "crates/typography" }
