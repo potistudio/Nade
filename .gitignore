@@ -6,3 +6,6 @@ target/
 
 # Personal references
 refs/
+
+# Rendered output
+*.mp4
