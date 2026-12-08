@@ -702,3 +702,497 @@ impl TimelineInteraction {
 		self.pending_reorder.take()
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use crate::interaction::{DragState, TimelineInteraction};
+	use crate::message::{TimelineCanvasEvent, TimelineMessage, TimelineUpdate};
+	use iced::keyboard::Modifiers;
+	use iced::{Point, Rectangle};
+	use nade_constants::timeline::*;
+	use nade_core::{TimelineClip, TimelineModel, TimelineTrack};
+
+	/// Canvas bounds in window coordinates. Wide enough for ~10 s at the default zoom.
+	const BOUNDS: Rectangle = Rectangle {
+		x: 0.0,
+		y: 0.0,
+		width: 1200.0,
+		height: 400.0,
+	};
+
+	/// Window y of the top of the first track lane.
+	fn lanes_top() -> f32 {
+		BOUNDS.y + RANGE_SLIDER_HEIGHT + RULER_HEIGHT
+	}
+
+	/// Window x of `time` at the default zoom and scroll.
+	fn x_at(time: f32) -> f32 {
+		BOUNDS.x + TRACK_LABEL_WIDTH + time * PIXELS_PER_SECOND
+	}
+
+	/// Window point at `time` on the vertical middle of `track`.
+	fn at(time: f32, track: usize) -> Point {
+		Point::new(x_at(time), lanes_top() + (track as f32 + 0.5) * TRACK_HEIGHT)
+	}
+
+	/// Window point on the reorder handle of `track`.
+	fn handle_of(track: usize) -> Point {
+		Point::new(BOUNDS.x + TRACK_HANDLE_WIDTH * 0.5, at(0.0, track).y)
+	}
+
+	/// Builds a model with one track per entry; each clip is `(id, start, duration)`.
+	fn model_with(tracks: &[&[(usize, f32, f32)]]) -> TimelineModel {
+		let mut model = TimelineModel::new();
+		for (index, clips) in tracks.iter().enumerate() {
+			let mut track = TimelineTrack::new(&format!("Track {index}"));
+			for &(id, start, duration) in *clips {
+				track.add_clip(TimelineClip::new(id, &format!("Clip {id}"), start, duration));
+			}
+			model.add_track(track);
+		}
+		model
+	}
+
+	fn send(state: &mut TimelineInteraction, model: &mut TimelineModel, event: TimelineCanvasEvent) -> TimelineUpdate {
+		state.apply_message(model, TimelineMessage::CanvasEvent(event), 0.0)
+	}
+
+	fn press(
+		state: &mut TimelineInteraction,
+		model: &mut TimelineModel,
+		position: Point,
+		modifiers: Modifiers,
+	) -> TimelineUpdate {
+		send(
+			state,
+			model,
+			TimelineCanvasEvent::MousePressed {
+				position,
+				bounds: BOUNDS,
+				modifiers,
+			},
+		)
+	}
+
+	fn move_to(state: &mut TimelineInteraction, model: &mut TimelineModel, position: Point) -> TimelineUpdate {
+		send(
+			state,
+			model,
+			TimelineCanvasEvent::MouseMoved {
+				position,
+				bounds: BOUNDS,
+			},
+		)
+	}
+
+	fn release(state: &mut TimelineInteraction, model: &mut TimelineModel) -> TimelineUpdate {
+		send(state, model, TimelineCanvasEvent::MouseReleased)
+	}
+
+	/// `(start_time, duration)` of a clip.
+	fn span(model: &TimelineModel, track: usize, id: usize) -> (f32, f32) {
+		let clip = TimelineInteraction::find_clip(model, track, id).expect("clip exists");
+		(clip.start_time, clip.duration)
+	}
+
+	fn assert_close(actual: f32, expected: f32) {
+		assert!((actual - expected).abs() < 1e-4, "expected {expected}, got {actual}");
+	}
+
+	fn assert_span(model: &TimelineModel, track: usize, id: usize, start: f32, duration: f32) {
+		let (actual_start, actual_duration) = span(model, track, id);
+		assert_close(actual_start, start);
+		assert_close(actual_duration, duration);
+	}
+
+	/// Pressing the body of a clip selects it and drags it by the pointer delta;
+	/// releasing ends the drag and reports the clip as modified.
+	#[test]
+	fn clip_drag_moves_by_pointer_delta_and_ends_on_release() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		let pressed = press(&mut state, &mut model, at(2.0, 0), Modifiers::empty());
+		assert!(!pressed.clip_modified);
+		assert_eq!(state.selected_clip, Some((0, 0)));
+		assert!(state.is_dragging_clip());
+		assert!(!state.is_duplicating_clip());
+
+		let moved = move_to(&mut state, &mut model, at(3.5, 0));
+		assert!(moved.clip_modified);
+		assert_span(&model, 0, 0, 2.5, 2.0);
+
+		let released = release(&mut state, &mut model);
+		assert!(released.clip_modified);
+		assert!(!state.is_dragging_clip());
+		assert!(matches!(state.drag_state, DragState::None));
+
+		// After release, pointer motion no longer moves the clip.
+		move_to(&mut state, &mut model, at(6.0, 0));
+		assert_span(&model, 0, 0, 2.5, 2.0);
+	}
+
+	/// A clip dragged past the start of the timeline stops at time zero.
+	#[test]
+	fn clip_drag_stops_at_time_zero() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(2.0, 0), Modifiers::empty());
+		move_to(&mut state, &mut model, at(0.3, 0));
+		assert_span(&model, 0, 0, 0.0, 2.0);
+	}
+
+	/// Dragging right into a neighbour snaps the clip flush against the
+	/// neighbour's left edge instead of overlapping it.
+	#[test]
+	fn clip_drag_right_snaps_before_a_blocker() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 3.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::empty());
+		move_to(&mut state, &mut model, at(3.0, 0));
+		assert_span(&model, 0, 0, 2.0, 1.0);
+		assert_span(&model, 0, 1, 3.0, 1.0);
+	}
+
+	/// Once the cursor crosses the blocker's right edge, the clip jumps past it.
+	#[test]
+	fn clip_drag_right_jumps_past_a_blocker_the_cursor_crossed() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 3.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::empty());
+		move_to(&mut state, &mut model, at(4.2, 0));
+		assert_span(&model, 0, 0, 4.0, 1.0);
+		assert_span(&model, 0, 1, 3.0, 1.0);
+	}
+
+	/// Dragging left into a neighbour snaps the clip flush against the
+	/// neighbour's right edge.
+	#[test]
+	fn clip_drag_left_snaps_after_a_blocker() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 3.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(3.5, 0), Modifiers::empty());
+		move_to(&mut state, &mut model, at(1.3, 0));
+		assert_span(&model, 0, 1, 1.0, 1.0);
+		assert_span(&model, 0, 0, 0.0, 1.0);
+	}
+
+	/// When the snap target is itself occupied, the clip keeps its last valid
+	/// position rather than overlapping anything.
+	#[test]
+	fn clip_drag_keeps_position_when_the_snap_target_is_occupied() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 1.2, 0.4), (2, 2.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::empty());
+		// Proposed start 1.9 hits clip 2; snapping before it (1.0) would overlap clip 1.
+		move_to(&mut state, &mut model, at(2.4, 0));
+		assert_span(&model, 0, 0, 0.0, 1.0);
+		assert_span(&model, 0, 1, 1.2, 0.4);
+		assert_span(&model, 0, 2, 2.0, 1.0);
+	}
+
+	/// Dragging the left edge trims the start while the end stays fixed, down to
+	/// the minimum clip duration.
+	#[test]
+	fn left_edge_trim_keeps_the_end_fixed() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(
+			&mut state,
+			&mut model,
+			Point::new(x_at(1.0) + 2.0, at(0.0, 0).y),
+			Modifiers::empty(),
+		);
+		assert!(matches!(state.drag_state, DragState::ClipResizeLeft { .. }));
+		assert!(state.is_dragging_clip());
+
+		let moved = move_to(&mut state, &mut model, at(0.5, 0));
+		assert!(moved.clip_modified);
+		assert_span(&model, 0, 0, 0.5, 2.5);
+
+		move_to(&mut state, &mut model, at(2.95, 0));
+		assert_span(&model, 0, 0, 3.0 - MIN_CLIP_DURATION, MIN_CLIP_DURATION);
+
+		assert!(release(&mut state, &mut model).clip_modified);
+		assert!(!state.is_dragging_clip());
+	}
+
+	/// The left edge cannot be trimmed over the clip to its left.
+	#[test]
+	fn left_edge_trim_stops_at_the_previous_clip() {
+		let mut model = model_with(&[&[(1, 0.0, 0.6), (0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(
+			&mut state,
+			&mut model,
+			Point::new(x_at(1.0) + 2.0, at(0.0, 0).y),
+			Modifiers::empty(),
+		);
+		move_to(&mut state, &mut model, at(0.2, 0));
+		assert_span(&model, 0, 0, 0.6, 2.4);
+		assert_span(&model, 0, 1, 0.0, 0.6);
+	}
+
+	/// Dragging the right edge changes the duration only, down to the minimum
+	/// clip duration.
+	#[test]
+	fn right_edge_trim_keeps_the_start_fixed() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(
+			&mut state,
+			&mut model,
+			Point::new(x_at(3.0) - 2.0, at(0.0, 0).y),
+			Modifiers::empty(),
+		);
+		assert!(matches!(state.drag_state, DragState::ClipResizeRight { .. }));
+
+		move_to(&mut state, &mut model, at(4.0, 0));
+		assert_span(&model, 0, 0, 1.0, 3.0);
+
+		move_to(&mut state, &mut model, at(0.5, 0));
+		assert_span(&model, 0, 0, 1.0, MIN_CLIP_DURATION);
+
+		assert!(release(&mut state, &mut model).clip_modified);
+	}
+
+	/// The right edge cannot be trimmed over the clip to its right.
+	#[test]
+	fn right_edge_trim_stops_at_the_next_clip() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0), (1, 3.5, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(
+			&mut state,
+			&mut model,
+			Point::new(x_at(3.0) - 2.0, at(0.0, 0).y),
+			Modifiers::empty(),
+		);
+		move_to(&mut state, &mut model, at(5.0, 0));
+		assert_span(&model, 0, 0, 1.0, 2.5);
+		assert_span(&model, 0, 1, 3.5, 1.0);
+	}
+
+	/// Shift on a clip edge still trims; duplication only starts from the body.
+	#[test]
+	fn shift_on_a_clip_edge_trims_instead_of_duplicating() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(
+			&mut state,
+			&mut model,
+			Point::new(x_at(1.0) + 2.0, at(0.0, 0).y),
+			Modifiers::SHIFT,
+		);
+		assert!(matches!(state.drag_state, DragState::ClipResizeLeft { .. }));
+		assert!(!state.is_duplicating_clip());
+	}
+
+	/// Shift+drag on a clip body leaves the original in place and drags a single
+	/// copy of it; release keeps both. (Copy ids and cross-track moves are
+	/// covered by issue #15 and not asserted here.)
+	#[test]
+	fn shift_drag_duplicates_and_leaves_the_original_in_place() {
+		let mut model = model_with(&[&[(0, 1.0, 2.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(2.0, 0), Modifiers::SHIFT);
+		assert!(state.is_duplicating_clip());
+		assert!(state.is_dragging_clip());
+		assert_eq!(model.tracks[0].clips.len(), 1, "pressing alone does not copy");
+
+		let copy_span = |model: &TimelineModel| {
+			let copies: Vec<_> = model.tracks[0].clips.iter().filter(|clip| clip.id != 0).collect();
+			assert_eq!(copies.len(), 1, "exactly one copy while dragging");
+			(copies[0].start_time, copies[0].duration, copies[0].name.clone())
+		};
+
+		assert!(move_to(&mut state, &mut model, at(5.0, 0)).clip_modified);
+		assert_span(&model, 0, 0, 1.0, 2.0);
+		let (start, duration, name) = copy_span(&model);
+		assert_close(start, 4.0);
+		assert_close(duration, 2.0);
+		assert_eq!(name, "Clip 0");
+
+		// Further motion moves the same copy instead of adding more.
+		move_to(&mut state, &mut model, at(6.0, 0));
+		assert_span(&model, 0, 0, 1.0, 2.0);
+		assert_close(copy_span(&model).0, 5.0);
+
+		assert!(release(&mut state, &mut model).clip_modified);
+		assert!(!state.is_duplicating_clip());
+		assert!(!state.is_dragging_clip());
+		assert_span(&model, 0, 0, 1.0, 2.0);
+		assert_close(copy_span(&model).0, 5.0);
+	}
+
+	/// With several clips selected, dragging one moves them together and the
+	/// group stops as soon as any member would hit an unselected clip.
+	#[test]
+	fn group_drag_stops_at_the_first_collision() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 1.2, 0.5), (2, 3.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		// Rubber-band select clips 0 and 1 from the empty space between 1 and 2.
+		press(&mut state, &mut model, at(2.2, 0), Modifiers::empty());
+		assert!(matches!(state.drag_state, DragState::RangeSelect { .. }));
+		let selecting = move_to(&mut state, &mut model, at(0.5, 0));
+		assert!(!selecting.clip_modified);
+		assert!(state.selection_rect.is_some());
+		assert_eq!(state.selected_clips, vec![(0, 0), (0, 1)]);
+		assert!(!release(&mut state, &mut model).clip_modified);
+		assert!(state.selection_rect.is_none());
+		assert_eq!(state.selected_clips, vec![(0, 0), (0, 1)]);
+
+		// Grabbing a selected clip keeps the group selection.
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::empty());
+		assert_eq!(state.selected_clips, vec![(0, 0), (0, 1)]);
+
+		// Requested delta is +2.0, but clip 1 reaches clip 2 after +1.3.
+		move_to(&mut state, &mut model, at(2.5, 0));
+		assert_span(&model, 0, 0, 1.3, 1.0);
+		assert_span(&model, 0, 1, 2.5, 0.5);
+		assert_span(&model, 0, 2, 3.0, 1.0);
+
+		// Dragging far left stops when the leading clip reaches time zero.
+		move_to(&mut state, &mut model, at(-5.0, 0));
+		assert_span(&model, 0, 0, 0.0, 1.0);
+		assert_span(&model, 0, 1, 1.2, 0.5);
+
+		assert!(release(&mut state, &mut model).clip_modified);
+	}
+
+	/// Ctrl/Cmd+click toggles clips in the multi-selection without dragging;
+	/// a plain click falls back to a single selection; clicking empty space clears it.
+	#[test]
+	fn modifier_click_toggles_selection_and_plain_click_replaces_it() {
+		let mut model = model_with(&[&[(0, 0.0, 1.0), (1, 2.0, 1.0)]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::COMMAND);
+		assert!(!state.is_dragging_clip());
+		release(&mut state, &mut model);
+		assert_eq!(state.selected_clip_ids(), vec![(0, 0)]);
+
+		press(&mut state, &mut model, at(2.5, 0), Modifiers::COMMAND);
+		release(&mut state, &mut model);
+		assert_eq!(state.selected_clip_ids(), vec![(0, 0), (0, 1)]);
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::COMMAND);
+		release(&mut state, &mut model);
+		assert_eq!(state.selected_clip_ids(), vec![(0, 1)]);
+
+		press(&mut state, &mut model, at(0.5, 0), Modifiers::empty());
+		release(&mut state, &mut model);
+		assert_eq!(state.selected_clip, Some((0, 0)));
+		assert!(state.selected_clips.is_empty());
+
+		press(&mut state, &mut model, at(6.0, 0), Modifiers::empty());
+		release(&mut state, &mut model);
+		assert!(state.selected_clip_ids().is_empty());
+	}
+
+	/// Pressing a track's reorder handle selects the track and starts a reorder;
+	/// releasing without moving to another slot requests nothing.
+	#[test]
+	fn track_reorder_press_and_release_in_place_requests_nothing() {
+		let mut model = model_with(&[&[], &[], &[]]);
+		let mut state = TimelineInteraction::new();
+
+		let pressed = press(&mut state, &mut model, handle_of(1), Modifiers::empty());
+		assert!(!pressed.clip_modified);
+		assert_eq!(state.selected_track_index, Some(1));
+		assert!(matches!(
+			state.drag_state,
+			DragState::ReorderTrack {
+				from_index: 1,
+				current_index: 1
+			}
+		));
+		assert_eq!(state.get_reorder_indices(), None);
+
+		let released = release(&mut state, &mut model);
+		assert!(!released.clip_modified);
+		assert!(matches!(state.drag_state, DragState::None));
+		assert_eq!(state.take_reorder(), None);
+	}
+
+	/// Dragging a track to the top requests a move to index 0 on release. The
+	/// request is handed over once and the model itself is left to the caller.
+	#[test]
+	fn track_reorder_to_the_top_is_requested_once_on_release() {
+		let mut model = model_with(&[&[], &[], &[]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, handle_of(2), Modifiers::empty());
+		move_to(
+			&mut state,
+			&mut model,
+			Point::new(5.0, lanes_top() + TRACK_HEIGHT * 0.1),
+		);
+		assert_eq!(state.get_reorder_indices(), Some((2, 0)));
+
+		// Above the lanes clamps to the first slot.
+		move_to(&mut state, &mut model, Point::new(5.0, lanes_top() - 100.0));
+		assert_eq!(state.get_reorder_indices(), Some((2, 0)));
+
+		// Nothing is applied while dragging.
+		assert_eq!(state.take_reorder(), None);
+		let names: Vec<_> = model.tracks.iter().map(|track| track.name.as_str()).collect();
+		assert_eq!(names, ["Track 0", "Track 1", "Track 2"]);
+
+		release(&mut state, &mut model);
+		assert_eq!(state.get_reorder_indices(), None);
+		assert_eq!(state.take_reorder(), Some((2, 0)));
+		assert_eq!(state.take_reorder(), None);
+	}
+
+	/// Dragging a track down requests a move further down.
+	#[test]
+	fn track_reorder_downwards_requests_a_later_slot() {
+		let mut model = model_with(&[&[], &[], &[]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, handle_of(0), Modifiers::empty());
+		move_to(
+			&mut state,
+			&mut model,
+			Point::new(5.0, lanes_top() + TRACK_HEIGHT * 2.0),
+		);
+		release(&mut state, &mut model);
+		assert!(matches!(state.take_reorder(), Some((0, to)) if to > 0));
+	}
+
+	/// Moving away and back to the original slot before releasing requests nothing.
+	#[test]
+	fn track_reorder_back_to_the_original_slot_requests_nothing() {
+		let mut model = model_with(&[&[], &[], &[]]);
+		let mut state = TimelineInteraction::new();
+
+		press(&mut state, &mut model, handle_of(1), Modifiers::empty());
+		move_to(
+			&mut state,
+			&mut model,
+			Point::new(5.0, lanes_top() + TRACK_HEIGHT * 2.9),
+		);
+		assert!(state.get_reorder_indices().is_some());
+		move_to(
+			&mut state,
+			&mut model,
+			Point::new(5.0, lanes_top() + TRACK_HEIGHT * 1.2),
+		);
+		assert_eq!(state.get_reorder_indices(), None);
+
+		release(&mut state, &mut model);
+		assert_eq!(state.take_reorder(), None);
+	}
+}
