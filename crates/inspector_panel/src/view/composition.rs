@@ -1,11 +1,11 @@
-//! Composition settings: facts, duration, background and nesting.
+//! Composition settings: facts, size, duration, background and nesting.
 
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, tooltip};
 use iced::{Alignment, Border, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	FONT_TINY, FONT_TITLE, FONT_UI, LABEL_COLORS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_MUTED_COLOR,
-	TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
+	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_TINY, FONT_TITLE, FONT_UI, LABEL_COLORS, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+	SPACE_5, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_core::CompositionSummary;
@@ -15,6 +15,9 @@ use crate::draggable_number::number_field;
 use crate::target::CompositionChoice;
 use crate::view::header::badge;
 use crate::view::{ROW_HEIGHT, property_name};
+
+/// Largest composition side the size fields accept, in pixels.
+const MAX_COMPOSITION_SIDE: f32 = 16384.0;
 
 pub(crate) fn composition_view<'a>(
 	summary: CompositionSummary<'a>,
@@ -45,7 +48,6 @@ pub(crate) fn composition_view<'a>(
 
 	let facts = container(
 		column![
-			fact("Resolution", format!("{} × {}", summary.width, summary.height)),
 			fact("Frame Rate", format!("{:.2} fps", summary.fps)),
 			fact("Layers", layers.to_string()),
 		]
@@ -53,6 +55,29 @@ pub(crate) fn composition_view<'a>(
 	)
 	.padding([SPACE_3, SPACE_4 + 2.0])
 	.style(widgets::card);
+
+	let (width, height) = (summary.width, summary.height);
+	// 1 px 未満や巨大な値は丸めて送る（コンポ側でも 1 px 以上に揃える）
+	let pixels = |value: f32| value.round().clamp(1.0, MAX_COMPOSITION_SIDE) as u32;
+	let size = row![
+		number_field(width as f32, move |value| InspectorMessage::SetCompositionSize {
+			width: pixels(value),
+			height,
+		})
+		.prefix("W", AXIS_X_COLOR)
+		.suffix(" px")
+		.step(1.0)
+		.precision(0),
+		number_field(height as f32, move |value| InspectorMessage::SetCompositionSize {
+			width,
+			height: pixels(value),
+		})
+		.prefix("H", AXIS_Y_COLOR)
+		.suffix(" px")
+		.step(1.0)
+		.precision(0),
+	]
+	.spacing(SPACE_1);
 
 	let duration = row![
 		number_field(summary.duration, InspectorMessage::SetCompositionDuration)
@@ -112,6 +137,10 @@ pub(crate) fn composition_view<'a>(
 	let setting_label = |label: &'a str| property_name(ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR), 76.0);
 	let settings = container(
 		column![
+			row![setting_label("Size"), size]
+				.spacing(SPACE_1)
+				.align_y(Alignment::Center)
+				.height(ROW_HEIGHT),
 			row![setting_label("Duration"), duration]
 				.spacing(SPACE_1)
 				.align_y(Alignment::Center)

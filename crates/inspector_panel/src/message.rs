@@ -678,6 +678,11 @@ pub enum InspectorMessage {
 	SetSolidMatchesComposition(bool),
 	/// Scale the layer so its picture fits the composition frame.
 	FitToComposition,
+	/// Composition frame size in pixels.
+	SetCompositionSize {
+		width: u32,
+		height: u32,
+	},
 	/// Composition length in seconds.
 	SetCompositionDuration(f32),
 	/// Trim / extend the composition to end with its last layer.

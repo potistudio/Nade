@@ -2857,7 +2857,8 @@ impl NadeApp {
 			| InspectorMessage::AddEffect(_)
 			| InspectorMessage::RemoveAllEffects
 			| InspectorMessage::Effect { .. } => self.edit_selected_layer(msg),
-			InspectorMessage::SetCompositionDuration(_)
+			InspectorMessage::SetCompositionSize { .. }
+			| InspectorMessage::SetCompositionDuration(_)
 			| InspectorMessage::FitCompositionToLayers
 			| InspectorMessage::SetCompositionBackground(_) => self.apply_composition_setting(msg),
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
@@ -3336,10 +3337,18 @@ impl NadeApp {
 	}
 
 	fn apply_composition_setting(&mut self, msg: InspectorMessage) {
-		let Some(comp) = self.active_composition.and_then(|id| self.project.composition_mut(&id)) else {
+		let Some(composition) = self.active_composition else {
+			return;
+		};
+		let Some(comp) = self.project.composition_mut(&composition) else {
 			return;
 		};
 		match msg {
+			InspectorMessage::SetCompositionSize { width, height } => {
+				comp.set_size(width, height);
+				// プレビューの解像度もコンポに合わせる（追従する平面は描画時に新しいサイズを使う）
+				self.sync_preview_size_from_composition(composition);
+			}
 			InspectorMessage::SetCompositionDuration(seconds) => comp.set_duration(seconds),
 			InspectorMessage::FitCompositionToLayers => {
 				let end = comp.content_end();
