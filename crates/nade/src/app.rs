@@ -2070,7 +2070,7 @@ impl NadeApp {
 			comp.set_duration(end);
 		}
 		// コピー後の取り消しで平面アセットが消えていたら、貼り付けた平面に新しいアセットを作る
-		self.project.adopt_unbacked_solids();
+		self.project.repair_solid_layers();
 		self.finish_layer_edit(composition, last);
 		self.show_toast(Icon::Insert, "Pasted");
 	}
@@ -3585,10 +3585,10 @@ impl NadeApp {
 	/// it is free for the clip's span, otherwise a new track opened there.
 	fn asset_drop(&self, drag: &AssetDrag) -> Option<AssetDrop> {
 		let slot = self.timeline.state.drop_slot(&self.timeline.model)?;
-		let duration = self.asset_clip_duration(drag.asset)?;
 		let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
 		let fps = self.composition_fps().max(1.0);
 		let start = (slot.time * fps).round() / fps;
+		let duration = self.asset_clip_duration(drag.asset, start)?;
 		// 最後のトラックより下は、そのまま新しいトラックになる
 		let insert =
 			slot.lane < self.timeline.model.tracks.len() && !composition.is_track_free_at(slot.lane, start, duration);
@@ -3647,13 +3647,13 @@ impl NadeApp {
 		Some((kind, duration))
 	}
 
-	/// Clip length of a footage asset placed on the timeline. A solid spans the open
-	/// composition, like a new solid does.
-	fn asset_clip_duration(&self, id: AssetId) -> Option<f32> {
+	/// Clip length of a footage asset placed on the timeline at `start`. A solid runs from
+	/// `start` to the end of the open composition, so placing it never lengthens the composition.
+	fn asset_clip_duration(&self, id: AssetId, start: f32) -> Option<f32> {
 		match self.project.asset(id)?.kind() {
 			AssetType::Solid => {
 				let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
-				Some(composition.duration().max(1.0 / self.composition_fps().max(1.0)))
+				Some((composition.duration() - start).max(1.0 / self.composition_fps().max(1.0)))
 			}
 			_ => self.asset_clip(id).map(|(_, duration)| duration),
 		}
@@ -3677,7 +3677,10 @@ impl NadeApp {
 			return;
 		};
 		let (content, duration) = if asset.kind() == AssetType::Solid {
-			let (Some(content), Some(duration)) = (self.project.solid_content(id), self.asset_clip_duration(id)) else {
+			let (Some(content), Some(duration)) =
+				(self.project.solid_content(id), self.asset_clip_duration(id, start_time))
+			else {
+				self.show_toast(Icon::Close, format!("“{name}” has no solid settings"));
 				return;
 			};
 			(content, duration)
