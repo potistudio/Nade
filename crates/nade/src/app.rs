@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, NodeId, update};
 use nade_domain::{
-	AssetType, Composition, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project,
+	AssetType, Composition, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project, SolidSettings,
 	TransformAnimation, TransformProperty,
 };
 use nade_renderer::Scene;
@@ -530,13 +530,15 @@ impl NadeApp {
 		let main = project.create_composition("Main Composition", 1920, 1080, 60.0);
 		let scene = project.create_composition("Scene 1", 1280, 720, 30.0);
 
+		let rectangle = project.create_solid("Rectangle", SolidSettings::new(320.0, 180.0, [0.29, 0.47, 0.96, 1.0]));
+		let rectangle = project.solid_content(rectangle).unwrap_or_default();
 		let node_rect = project.create_node();
 		let node_title = project.create_node();
 		let node_badge = project.create_node();
 		if let Some(comp) = project.composition_mut(&main) {
 			let rect = comp.add_instance_named(node_rect, "Rectangle");
 			rect.transform.position = [-120.0, 40.0, 0.0];
-			rect.set_content(InstanceContent::solid(320.0, 180.0, [0.29, 0.47, 0.96, 1.0]));
+			rect.set_content(rectangle);
 
 			let title = comp.add_instance_named(node_title, "Title");
 			title.transform.position = [0.0, -60.0, 0.0];
@@ -2067,6 +2069,8 @@ impl NadeApp {
 		if end > comp.duration() {
 			comp.set_duration(end);
 		}
+		// コピー後の取り消しで平面アセットが消えていたら、貼り付けた平面に新しいアセットを作る
+		self.project.adopt_unbacked_solids();
 		self.finish_layer_edit(composition, last);
 		self.show_toast(Icon::Insert, "Pasted");
 	}
@@ -2917,7 +2921,17 @@ impl NadeApp {
 		else {
 			return;
 		};
+		let solid_before = obj.content().as_solid().copied();
 		let outcome = apply_layer_edit(obj, msg, &ctx);
+		let solid_after = obj.content().as_solid().copied();
+
+		// 平面の設定はアセットのもの: 同じ平面を使う全レイヤーへ反映する
+		if let Some(after) = solid_after
+			&& solid_before != Some(after)
+			&& let Some(asset) = after.asset
+		{
+			self.project.set_solid_settings(asset, after.settings);
+		}
 
 		if let Some(name) = outcome.renamed {
 			for clip in self
@@ -3382,6 +3396,13 @@ impl NadeApp {
 					.as_composition()
 					.and_then(|id| self.project.composition(&id))
 					.map(|nested| nested.name());
+				let solid = obj.content().as_solid().and_then(|source| source.asset).and_then(|id| {
+					let asset = self.project.asset(id)?;
+					Some(nade_inspector_panel::SolidAsset {
+						name: &asset.name,
+						layers: self.project.solid_usage(id),
+					})
+				});
 				InspectorTarget::Layer(LayerTarget {
 					instance: obj,
 					time: self.current_model.preview.time,
@@ -3389,6 +3410,7 @@ impl NadeApp {
 					fps: self.composition_fps(),
 					parents,
 					nested,
+					solid,
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
@@ -3780,20 +3802,28 @@ impl NadeApp {
 			self.show_toast(Icon::Close, "Open a composition first");
 			return;
 		};
-		let existing: Vec<String> = self
-			.project
-			.composition(&composition_id)
-			.map(|comp| comp.all_objects().map(|obj| obj.name().to_string()).collect())
-			.unwrap_or_default();
-		let name = unique_numbered_name("Solid", &existing);
+		let Some(comp) = self.project.composition(&composition_id) else {
+			return;
+		};
+		let color = nade_constants::style::label_color(comp.len());
+		let settings = SolidSettings::new(
+			comp.width() as f32,
+			comp.height() as f32,
+			[color.r, color.g, color.b, 1.0],
+		);
+		let duration = comp.duration();
+		// 平面はプロジェクトの「Solids」フォルダのアセットになり、レイヤーはそれを再生する
+		let name = self.project.next_solid_name();
+		let asset = self.project.create_solid(name.clone(), settings);
+		let Some(content) = self.project.solid_content(asset) else {
+			return;
+		};
 		let node_id = self.project.create_node();
 		let Some(comp) = self.project.composition_mut(&composition_id) else {
 			return;
 		};
-		let (width, height, duration) = (comp.width() as f32, comp.height() as f32, comp.duration());
-		let color = nade_constants::style::label_color(comp.len());
 		let instance = comp.add_instance_at(node_id, name.clone(), 0.0, duration);
-		instance.set_content(InstanceContent::solid(width, height, [color.r, color.g, color.b, 1.0]));
+		instance.set_content(content);
 		let instance_id = instance.id();
 
 		self.rebuild_timeline_for_composition(composition_id);

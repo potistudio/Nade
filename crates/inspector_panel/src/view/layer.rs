@@ -74,7 +74,7 @@ pub(crate) fn layer_view<'a>(
 			None,
 			ui,
 			now,
-			solid_rows(source.settings.size(), source.settings.color, ui),
+			solid_rows(source.settings.size(), source.settings.color, layer.solid, ui),
 		));
 	}
 
