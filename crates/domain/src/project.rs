@@ -195,7 +195,7 @@ impl Project {
 		id
 	}
 
-	/// `"Solid N"` with the smallest `N` (from 1) that no solid asset uses.
+	/// Name for a new solid that no solid asset uses: `"Solid"`, then `"Solid 2"`, `"Solid 3"`, …
 	pub fn next_solid_name(&self) -> String {
 		let names: std::collections::HashSet<&str> = self
 			.assets
@@ -203,8 +203,8 @@ impl Project {
 			.filter(|asset| asset.kind() == AssetType::Solid)
 			.map(|asset| asset.name.as_str())
 			.collect();
-		(1..)
-			.map(|number| format!("Solid {number}"))
+		std::iter::once("Solid".to_string())
+			.chain((2..).map(|number| format!("Solid {number}")))
 			.find(|name| !names.contains(name.as_str()))
 			.unwrap_or_default()
 	}
@@ -841,7 +841,7 @@ mod tests {
 	fn solids_are_assets_in_the_solids_folder() {
 		let mut project = Project::default();
 		let settings = SolidSettings::new(1920.0, 1080.0, [1.0, 0.0, 0.0, 1.0]);
-		assert_eq!(project.next_solid_name(), "Solid 1");
+		assert_eq!(project.next_solid_name(), "Solid");
 		let first = project.create_solid(project.next_solid_name(), settings);
 		let second = project.create_solid(project.next_solid_name(), settings);
 
@@ -850,12 +850,13 @@ mod tests {
 		assert_eq!(project.asset(folder).unwrap().children, [first, second]);
 		assert_eq!(project.root_assets(), [folder]);
 		assert_eq!(project.asset(second).unwrap().name, "Solid 2");
+		assert_eq!(project.next_solid_name(), "Solid 3");
 		assert_eq!(project.asset(first).unwrap().kind(), AssetType::Solid);
 		assert_eq!(project.solid_settings(first), Some(settings));
 		assert!(project.solid_content(folder).is_none(), "folders are not solids");
 
 		project.asset_mut(first).unwrap().name = "Backdrop".into();
-		assert_eq!(project.next_solid_name(), "Solid 1");
+		assert_eq!(project.next_solid_name(), "Solid");
 	}
 
 	/// Solid Settings change the asset and every layer that plays it, in every composition.
