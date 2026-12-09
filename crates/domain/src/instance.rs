@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use nade_effect_model::{EffectKind, EffectStack, EvaluatedEffect, LayerEffect};
 
+use crate::solid::{SolidSettings, SolidSource};
+
 /// A scalar channel of an instance transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -219,8 +221,8 @@ pub enum InstanceContent {
 	Empty,
 	/// テキストレイヤー（リッチテキスト・段落・アピアランス・アニメーション）
 	Text(Box<TextDocument>),
-	/// 単色の平面（ソリッド）
-	Solid { width: f32, height: f32, color: [f32; 4] },
+	/// 単色の平面（ソリッド）。平面アセットの設定のコピーを持つ
+	Solid(SolidSource),
 	/// 画像・動画・音声フッテージ
 	Media(MediaSource),
 	/// 別のコンポジション（ネスト / プリコンポーズ）
@@ -233,7 +235,7 @@ pub enum InstanceContent {
 enum InstanceContentWire {
 	Empty,
 	Text(TextWire),
-	Solid { width: f32, height: f32, color: [f32; 4] },
+	Solid(SolidSource),
 	Media(MediaSource),
 	Composition(CompositionId),
 }
@@ -323,7 +325,7 @@ impl From<InstanceContentWire> for InstanceContent {
 				legacy.spacing,
 				legacy.fill_color,
 			)),
-			InstanceContentWire::Solid { width, height, color } => Self::Solid { width, height, color },
+			InstanceContentWire::Solid(source) => Self::Solid(source),
 			InstanceContentWire::Media(source) => Self::Media(source),
 			InstanceContentWire::Composition(id) => Self::Composition(id),
 		}
@@ -384,27 +386,27 @@ impl InstanceContent {
 				FillStyle::Solid(color) => Some(color),
 				_ => None,
 			},
-			Self::Solid { color, .. } => Some(color),
+			Self::Solid(source) => Some(&mut source.settings.color),
 			_ => None,
 		}
 	}
 
-	/// A solid of the given size and color.
+	/// A solid of the given size and color that no asset backs.
 	pub fn solid(width: f32, height: f32, color: [f32; 4]) -> Self {
-		Self::Solid { width, height, color }
+		Self::Solid(SolidSource::unbacked(SolidSettings::new(width, height, color)))
 	}
 
-	/// `[width, height]` and color of a solid.
-	pub fn as_solid(&self) -> Option<([f32; 2], [f32; 4])> {
+	/// The solid a solid layer draws.
+	pub fn as_solid(&self) -> Option<&SolidSource> {
 		match self {
-			Self::Solid { width, height, color } => Some(([*width, *height], *color)),
+			Self::Solid(source) => Some(source),
 			_ => None,
 		}
 	}
 
-	pub fn solid_size_mut(&mut self) -> Option<(&mut f32, &mut f32)> {
+	pub fn solid_mut(&mut self) -> Option<&mut SolidSource> {
 		match self {
-			Self::Solid { width, height, .. } => Some((width, height)),
+			Self::Solid(source) => Some(source),
 			_ => None,
 		}
 	}
@@ -435,7 +437,7 @@ impl InstanceContent {
 		match self {
 			Self::Empty => "Null Object",
 			Self::Text(_) => "Text Layer",
-			Self::Solid { .. } => "Solid Layer",
+			Self::Solid(_) => "Solid Layer",
 			Self::Media(source) => match source.kind {
 				MediaKind::Image => "Image Layer",
 				MediaKind::Video => "Video Layer",
@@ -1072,7 +1074,8 @@ mod tests {
 	fn solid_color_is_editable_as_fill() {
 		let mut content = InstanceContent::solid(100.0, 50.0, [1.0, 0.0, 0.0, 1.0]);
 		content.fill_color_mut().expect("solid has a fill")[1] = 1.0;
-		assert_eq!(content.as_solid(), Some(([100.0, 50.0], [1.0, 1.0, 0.0, 1.0])));
+		let settings = content.as_solid().expect("solid").settings;
+		assert_eq!(settings, SolidSettings::new(100.0, 50.0, [1.0, 1.0, 0.0, 1.0]));
 		assert_eq!(content.kind_label(), "Solid Layer");
 	}
 

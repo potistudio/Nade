@@ -239,15 +239,15 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			}
 		}
 		InspectorMessage::SetSolidSize { width, height } => {
-			if let Some((slot_width, slot_height)) = obj.content_mut().solid_size_mut() {
-				*slot_width = width.max(1.0);
-				*slot_height = height.max(1.0);
+			if let Some(source) = obj.content_mut().solid_mut() {
+				source.settings.width = width.max(1.0);
+				source.settings.height = height.max(1.0);
 			}
 		}
 		InspectorMessage::FitToComposition => {
 			let [width, height] = match obj.content() {
 				InstanceContent::Media(source) => source.size(),
-				InstanceContent::Solid { width, height, .. } => [*width, *height],
+				InstanceContent::Solid(source) => source.settings.size(),
 				_ => [0.0, 0.0],
 			};
 			if width > 0.0 && height > 0.0 {
@@ -1541,11 +1541,7 @@ mod tests {
 	#[test]
 	fn fit_to_composition_fits_solids() {
 		let mut obj = layer();
-		obj.set_content(InstanceContent::Solid {
-			width: 100.0,
-			height: 50.0,
-			color: [1.0; 4],
-		});
+		obj.set_content(InstanceContent::solid(100.0, 50.0, [1.0; 4]));
 
 		let outcome = apply_layer_edit(&mut obj, InspectorMessage::FitToComposition, &ctx());
 
@@ -3454,11 +3450,7 @@ mod tests {
 	#[test]
 	fn text_targets_fall_back_to_the_layer_elsewhere() {
 		let mut obj = layer();
-		obj.set_content(InstanceContent::Solid {
-			width: 100.0,
-			height: 100.0,
-			color: [1.0; 4],
-		});
+		obj.set_content(InstanceContent::solid(100.0, 100.0, [1.0; 4]));
 		apply_layer_edit(
 			&mut obj,
 			InspectorMessage::AddEffect(EffectKind::Tint),

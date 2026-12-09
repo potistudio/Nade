@@ -305,6 +305,11 @@ impl Composition {
 		self.instances.iter()
 	}
 
+	/// 全インスタンスを可変参照で走査
+	pub fn all_objects_mut(&mut self) -> impl Iterator<Item = &mut Instance> {
+		self.instances.iter_mut()
+	}
+
 	/// IDでオブジェクトを取得
 	pub fn get(&self, id: InstanceId) -> Option<&Instance> {
 		self.instances.iter().find(|obj| obj.id() == id)

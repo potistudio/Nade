@@ -66,7 +66,7 @@ pub(crate) fn layer_view<'a>(
 		));
 	}
 
-	if let Some((size, color)) = instance.content().as_solid() {
+	if let Some(source) = instance.content().as_solid() {
 		sections = sections.push(section(
 			Section::Solid,
 			Icon::LayerSolid,
@@ -74,7 +74,7 @@ pub(crate) fn layer_view<'a>(
 			None,
 			ui,
 			now,
-			solid_rows(size, color, ui),
+			solid_rows(source.settings.size(), source.settings.color, ui),
 		));
 	}
 

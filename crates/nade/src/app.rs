@@ -2743,7 +2743,7 @@ impl NadeApp {
 							([bounds.width(), bounds.height()], bounds.center())
 						}
 					}
-					InstanceContent::Solid { width, height, .. } => centered([*width, *height]),
+					InstanceContent::Solid(source) => centered(source.settings.size()),
 					InstanceContent::Media(source) => centered(source.size()),
 					InstanceContent::Composition(id) => centered(
 						self.project

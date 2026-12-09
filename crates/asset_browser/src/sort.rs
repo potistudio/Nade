@@ -121,6 +121,7 @@ fn kind_rank(kind: AssetType) -> u8 {
 		AssetType::Video => 2,
 		AssetType::Image => 3,
 		AssetType::Audio => 4,
+		AssetType::Solid => 5,
 	}
 }
 

@@ -200,9 +200,9 @@ fn layer_kind(composition: CompositionId, instance: &Instance, time: f32) -> Opt
 	let kind = match instance.content() {
 		InstanceContent::Empty => return None,
 		InstanceContent::Text(document) => LayerKind::Text(Box::new(document.evaluate(time))),
-		InstanceContent::Solid { width, height, color } => LayerKind::Solid {
-			size: [*width, *height],
-			color: *color,
+		InstanceContent::Solid(source) => LayerKind::Solid {
+			size: source.settings.size(),
+			color: source.settings.color,
 		},
 		InstanceContent::Media(source) => match source.kind {
 			MediaKind::Audio => return None,
