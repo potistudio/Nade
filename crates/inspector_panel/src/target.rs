@@ -13,19 +13,9 @@ pub struct LayerTarget<'a> {
 	pub parents: Vec<ParentChoice>,
 	/// Name of the composition a comp layer plays.
 	pub nested: Option<&'a str>,
-	/// The solid asset a solid layer plays.
-	pub solid: Option<SolidAsset<'a>>,
 	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
 	/// non-empty the Text section shows and edits the selection's style.
 	pub text_selection: Option<std::ops::Range<usize>>,
-}
-
-/// The solid asset behind a solid layer. Its settings are shared by every layer that plays it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SolidAsset<'a> {
-	pub name: &'a str,
-	/// Layers, in every composition, that play the solid (this one included).
-	pub layers: usize,
 }
 
 /// An entry of the Parent picker.

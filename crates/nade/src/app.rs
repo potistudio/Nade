@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, NodeId, update};
 use nade_domain::{
-	AssetType, Composition, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project, SolidSettings,
+	AssetType, Composition, Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, Project,
 	TransformAnimation, TransformProperty,
 };
 use nade_renderer::Scene;
@@ -530,15 +530,13 @@ impl NadeApp {
 		let main = project.create_composition("Main Composition", 1920, 1080, 60.0);
 		let scene = project.create_composition("Scene 1", 1280, 720, 30.0);
 
-		let rectangle = project.create_solid("Rectangle", SolidSettings::new(320.0, 180.0, [0.29, 0.47, 0.96, 1.0]));
-		let rectangle = project.solid_content(rectangle).unwrap_or_default();
 		let node_rect = project.create_node();
 		let node_title = project.create_node();
 		let node_badge = project.create_node();
 		if let Some(comp) = project.composition_mut(&main) {
 			let rect = comp.add_instance_named(node_rect, "Rectangle");
 			rect.transform.position = [-120.0, 40.0, 0.0];
-			rect.set_content(rectangle);
+			rect.set_content(InstanceContent::solid(320.0, 180.0, [0.29, 0.47, 0.96, 1.0]));
 
 			let title = comp.add_instance_named(node_title, "Title");
 			title.transform.position = [0.0, -60.0, 0.0];
@@ -2069,8 +2067,6 @@ impl NadeApp {
 		if end > comp.duration() {
 			comp.set_duration(end);
 		}
-		// コピー後の取り消しで平面アセットが消えていたら、貼り付けた平面に新しいアセットを作る
-		self.project.repair_solid_layers();
 		self.finish_layer_edit(composition, last);
 		self.show_toast(Icon::Insert, "Pasted");
 	}
@@ -2747,7 +2743,7 @@ impl NadeApp {
 							([bounds.width(), bounds.height()], bounds.center())
 						}
 					}
-					InstanceContent::Solid(source) => centered(source.settings.size()),
+					InstanceContent::Solid { width, height, .. } => centered([*width, *height]),
 					InstanceContent::Media(source) => centered(source.size()),
 					InstanceContent::Composition(id) => centered(
 						self.project
@@ -2921,17 +2917,7 @@ impl NadeApp {
 		else {
 			return;
 		};
-		let solid_before = obj.content().as_solid().copied();
 		let outcome = apply_layer_edit(obj, msg, &ctx);
-		let solid_after = obj.content().as_solid().copied();
-
-		// 平面の設定はアセットのもの: 同じ平面を使う全レイヤーへ反映する
-		if let Some(after) = solid_after
-			&& solid_before != Some(after)
-			&& let Some(asset) = after.asset
-		{
-			self.project.set_solid_settings(asset, after.settings);
-		}
 
 		if let Some(name) = outcome.renamed {
 			for clip in self
@@ -3396,13 +3382,6 @@ impl NadeApp {
 					.as_composition()
 					.and_then(|id| self.project.composition(&id))
 					.map(|nested| nested.name());
-				let solid = obj.content().as_solid().and_then(|source| source.asset).and_then(|id| {
-					let asset = self.project.asset(id)?;
-					Some(nade_inspector_panel::SolidAsset {
-						name: &asset.name,
-						layers: self.project.solid_usage(id),
-					})
-				});
 				InspectorTarget::Layer(LayerTarget {
 					instance: obj,
 					time: self.current_model.preview.time,
@@ -3410,7 +3389,6 @@ impl NadeApp {
 					fps: self.composition_fps(),
 					parents,
 					nested,
-					solid,
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
@@ -3454,7 +3432,7 @@ impl NadeApp {
 	fn apply_assets_message(&mut self, msg: AssetBrowserMessage) -> Task<Message> {
 		// メディアの行を押したら、そのままタイムラインへドラッグできるよう構えておく
 		if let AssetBrowserMessage::Select(id) = msg
-			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_footage())
+			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_media())
 		{
 			let origin = last_cursor();
 			self.asset_drag = Some(AssetDrag {
@@ -3585,10 +3563,10 @@ impl NadeApp {
 	/// it is free for the clip's span, otherwise a new track opened there.
 	fn asset_drop(&self, drag: &AssetDrag) -> Option<AssetDrop> {
 		let slot = self.timeline.state.drop_slot(&self.timeline.model)?;
+		let (_, duration) = self.asset_clip(drag.asset)?;
 		let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
 		let fps = self.composition_fps().max(1.0);
 		let start = (slot.time * fps).round() / fps;
-		let duration = self.asset_clip_duration(drag.asset, start)?;
 		// 最後のトラックより下は、そのまま新しいトラックになる
 		let insert =
 			slot.lane < self.timeline.model.tracks.len() && !composition.is_track_free_at(slot.lane, start, duration);
@@ -3647,19 +3625,7 @@ impl NadeApp {
 		Some((kind, duration))
 	}
 
-	/// Clip length of a footage asset placed on the timeline at `start`. A solid runs from
-	/// `start` to the end of the open composition, so placing it never lengthens the composition.
-	fn asset_clip_duration(&self, id: AssetId, start: f32) -> Option<f32> {
-		match self.project.asset(id)?.kind() {
-			AssetType::Solid => {
-				let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
-				Some((composition.duration() - start).max(1.0 / self.composition_fps().max(1.0)))
-			}
-			_ => self.asset_clip(id).map(|(_, duration)| duration),
-		}
-	}
-
-	/// Adds a footage asset (media or solid) as a layer starting at `start_time`.
+	/// Adds a media asset as a layer starting at `start_time`.
 	///
 	/// `placement` puts it on a given track (opening a new one there first
 	/// when asked); without it the first free track is used.
@@ -3667,37 +3633,20 @@ impl NadeApp {
 		let Some(asset) = self.project.asset(id) else {
 			return;
 		};
-		if !asset.kind().is_footage() {
-			log::debug!("Add to timeline ignored for non-footage asset");
+		if !asset.kind().is_media() {
+			log::debug!("Add to timeline ignored for non-media asset");
 			return;
 		}
 		let name = asset.name.clone();
+		let (Some(path), Some(info), Some((kind, duration))) =
+			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
+		else {
+			self.show_toast(Icon::Close, format!("“{name}” has no media file"));
+			return;
+		};
 		let Some(composition_id) = self.active_composition else {
 			self.show_toast(Icon::Close, "Open a composition first");
 			return;
-		};
-		let (content, duration) = if asset.kind() == AssetType::Solid {
-			let (Some(content), Some(duration)) =
-				(self.project.solid_content(id), self.asset_clip_duration(id, start_time))
-			else {
-				self.show_toast(Icon::Close, format!("“{name}” has no solid settings"));
-				return;
-			};
-			(content, duration)
-		} else {
-			let (Some(path), Some(info), Some((kind, duration))) =
-				(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
-			else {
-				self.show_toast(Icon::Close, format!("“{name}” has no media file"));
-				return;
-			};
-			let source = MediaSource {
-				asset: id,
-				kind,
-				path,
-				info,
-			};
-			(InstanceContent::Media(source), duration)
 		};
 
 		let node_id = self.project.create_node();
@@ -3714,15 +3663,19 @@ impl NadeApp {
 			}
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
-		// コンポより大きい素材はフレームに収まるよう縮小する（平面は設定した大きさのまま置く）
-		if let Some(source) = content.as_media() {
-			let [width, height] = source.size();
-			if width > 0.0 && height > 0.0 {
-				let fit = (comp_width / width).min(comp_height / height).min(1.0);
-				instance.transform.scale = [fit, fit, 1.0];
-			}
+		let source = MediaSource {
+			asset: id,
+			kind,
+			path,
+			info,
+		};
+		// コンポより大きい素材はフレームに収まるよう縮小する
+		let [width, height] = source.size();
+		if width > 0.0 && height > 0.0 {
+			let fit = (comp_width / width).min(comp_height / height).min(1.0);
+			instance.transform.scale = [fit, fit, 1.0];
 		}
-		instance.set_content(content);
+		instance.set_content(InstanceContent::Media(source));
 		let instance_id = instance.id();
 		// 素材がコンポの尺を越えるなら尺を伸ばす
 		let end = start_time + duration;
@@ -3827,28 +3780,20 @@ impl NadeApp {
 			self.show_toast(Icon::Close, "Open a composition first");
 			return;
 		};
-		let Some(comp) = self.project.composition(&composition_id) else {
-			return;
-		};
-		let color = nade_constants::style::label_color(comp.len());
-		let settings = SolidSettings::new(
-			comp.width() as f32,
-			comp.height() as f32,
-			[color.r, color.g, color.b, 1.0],
-		);
-		let duration = comp.duration();
-		// 平面はプロジェクトの「Solids」フォルダのアセットになり、レイヤーはそれを再生する
-		let name = self.project.next_solid_name();
-		let asset = self.project.create_solid(name.clone(), settings);
-		let Some(content) = self.project.solid_content(asset) else {
-			return;
-		};
+		let existing: Vec<String> = self
+			.project
+			.composition(&composition_id)
+			.map(|comp| comp.all_objects().map(|obj| obj.name().to_string()).collect())
+			.unwrap_or_default();
+		let name = unique_numbered_name("Solid", &existing);
 		let node_id = self.project.create_node();
 		let Some(comp) = self.project.composition_mut(&composition_id) else {
 			return;
 		};
+		let (width, height, duration) = (comp.width() as f32, comp.height() as f32, comp.duration());
+		let color = nade_constants::style::label_color(comp.len());
 		let instance = comp.add_instance_at(node_id, name.clone(), 0.0, duration);
-		instance.set_content(content);
+		instance.set_content(InstanceContent::solid(width, height, [color.r, color.g, color.b, 1.0]));
 		let instance_id = instance.id();
 
 		self.rebuild_timeline_for_composition(composition_id);
