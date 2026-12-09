@@ -239,15 +239,15 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			}
 		}
 		InspectorMessage::SetSolidSize { width, height } => {
-			if let Some((slot_width, slot_height)) = obj.content_mut().solid_size_mut() {
-				*slot_width = width.max(1.0);
-				*slot_height = height.max(1.0);
-			}
+			obj.content_mut().set_solid_size([width.max(1.0), height.max(1.0)]);
+		}
+		InspectorMessage::SetSolidMatchesComposition(matches) => {
+			obj.content_mut().set_solid_matches_composition(matches, ctx.frame);
 		}
 		InspectorMessage::FitToComposition => {
 			let [width, height] = match obj.content() {
 				InstanceContent::Media(source) => source.size(),
-				InstanceContent::Solid { width, height, .. } => [*width, *height],
+				InstanceContent::Solid { .. } => obj.content().as_solid(ctx.frame).map_or([0.0, 0.0], |(size, _)| size),
 				_ => [0.0, 0.0],
 			};
 			if width > 0.0 && height > 0.0 {
@@ -1541,11 +1541,7 @@ mod tests {
 	#[test]
 	fn fit_to_composition_fits_solids() {
 		let mut obj = layer();
-		obj.set_content(InstanceContent::Solid {
-			width: 100.0,
-			height: 50.0,
-			color: [1.0; 4],
-		});
+		obj.set_content(InstanceContent::solid(100.0, 50.0, [1.0; 4]));
 
 		let outcome = apply_layer_edit(&mut obj, InspectorMessage::FitToComposition, &ctx());
 
@@ -1553,6 +1549,47 @@ mod tests {
 		assert_eq!(obj.property_at(TransformProperty::ScaleX, 1.0), 19.2);
 		assert_eq!(obj.property_at(TransformProperty::ScaleY, 1.0), 19.2);
 		assert!(outcome.toast.is_some());
+	}
+
+	/// The match toggle fixes a solid at its drawn size, and typing a size turns matching off.
+	#[test]
+	fn solid_size_edits_switch_between_matching_and_fixed() {
+		let mut obj = layer();
+		obj.set_content(InstanceContent::composition_solid([640.0, 360.0], [1.0; 4]));
+		let frame = ctx().frame;
+		assert_eq!(obj.content().as_solid(frame).unwrap().0, frame);
+
+		apply_layer_edit(&mut obj, InspectorMessage::SetSolidMatchesComposition(false), &ctx());
+		assert_eq!(obj.content().solid_matches_composition(), Some(false));
+		assert_eq!(
+			obj.content().as_solid([1.0, 1.0]).unwrap().0,
+			frame,
+			"keeps the size it had"
+		);
+
+		apply_layer_edit(&mut obj, InspectorMessage::SetSolidMatchesComposition(true), &ctx());
+		apply_layer_edit(
+			&mut obj,
+			InspectorMessage::SetSolidSize {
+				width: 100.0,
+				height: 0.0,
+			},
+			&ctx(),
+		);
+		assert_eq!(obj.content().solid_matches_composition(), Some(false));
+		assert_eq!(obj.content().as_solid(frame).unwrap().0, [100.0, 1.0]);
+	}
+
+	/// A solid that matches the composition already fills it.
+	#[test]
+	fn fit_to_composition_keeps_matching_solids_at_full_size() {
+		let mut obj = layer();
+		obj.set_content(InstanceContent::composition_solid([640.0, 360.0], [1.0; 4]));
+
+		apply_layer_edit(&mut obj, InspectorMessage::FitToComposition, &ctx());
+
+		assert_eq!(obj.property_at(TransformProperty::ScaleX, 1.0), 1.0);
+		assert_eq!(obj.property_at(TransformProperty::ScaleY, 1.0), 1.0);
 	}
 
 	fn text_layer() -> Instance {
@@ -3454,11 +3491,7 @@ mod tests {
 	#[test]
 	fn text_targets_fall_back_to_the_layer_elsewhere() {
 		let mut obj = layer();
-		obj.set_content(InstanceContent::Solid {
-			width: 100.0,
-			height: 100.0,
-			color: [1.0; 4],
-		});
+		obj.set_content(InstanceContent::solid(100.0, 100.0, [1.0; 4]));
 		apply_layer_edit(
 			&mut obj,
 			InspectorMessage::AddEffect(EffectKind::Tint),

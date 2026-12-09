@@ -99,6 +99,13 @@ impl Composition {
 		self.end_time = self.start_time + f64::from(seconds.max(frame));
 	}
 
+	/// Changes the frame size in pixels (at least 1 × 1). Solids that match the composition
+	/// follow it.
+	pub fn set_size(&mut self, width: u32, height: u32) {
+		self.width = width.max(1);
+		self.height = height.max(1);
+	}
+
 	/// Background color (RGBA, 0..1)
 	pub fn background(&self) -> [f32; 4] {
 		self.background
@@ -456,6 +463,15 @@ impl Composition {
 mod tests {
 	use super::*;
 	use nade_core::NodeId;
+
+	#[test]
+	fn set_size_keeps_at_least_one_pixel() {
+		let mut composition = Composition::new(CompositionId::new(0), "Main", 640, 360, 30.0);
+		composition.set_size(1280, 720);
+		assert_eq!((composition.width(), composition.height()), (1280, 720));
+		composition.set_size(0, 0);
+		assert_eq!((composition.width(), composition.height()), (1, 1));
+	}
 
 	/// A free track takes the new layer; an occupied one falls back to a free track.
 	#[test]

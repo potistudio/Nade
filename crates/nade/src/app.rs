@@ -2743,7 +2743,12 @@ impl NadeApp {
 							([bounds.width(), bounds.height()], bounds.center())
 						}
 					}
-					InstanceContent::Solid { width, height, .. } => centered([*width, *height]),
+					InstanceContent::Solid { .. } => centered(
+						instance
+							.content()
+							.as_solid([comp.width() as f32, comp.height() as f32])
+							.map_or([0.0, 0.0], |(size, _)| size),
+					),
 					InstanceContent::Media(source) => centered(source.size()),
 					InstanceContent::Composition(id) => centered(
 						self.project
@@ -2846,6 +2851,7 @@ impl NadeApp {
 			| InspectorMessage::SetFillRgb(_)
 			| InspectorMessage::HexSubmitted
 			| InspectorMessage::SetSolidSize { .. }
+			| InspectorMessage::SetSolidMatchesComposition(_)
 			| InspectorMessage::FitToComposition
 			| InspectorMessage::SetBlendMode(_)
 			| InspectorMessage::AddEffect(_)
@@ -3387,6 +3393,7 @@ impl NadeApp {
 					time: self.current_model.preview.time,
 					label: nade_constants::style::label_color(obj.track_index()),
 					fps: self.composition_fps(),
+					frame: [comp.width() as f32, comp.height() as f32],
 					parents,
 					nested,
 					text_selection: self.inline_text_selection(instance),
@@ -3790,10 +3797,14 @@ impl NadeApp {
 		let Some(comp) = self.project.composition_mut(&composition_id) else {
 			return;
 		};
-		let (width, height, duration) = (comp.width() as f32, comp.height() as f32, comp.duration());
+		let (frame, duration) = ([comp.width() as f32, comp.height() as f32], comp.duration());
 		let color = nade_constants::style::label_color(comp.len());
 		let instance = comp.add_instance_at(node_id, name.clone(), 0.0, duration);
-		instance.set_content(InstanceContent::solid(width, height, [color.r, color.g, color.b, 1.0]));
+		// 新しい平面はコンポと同じ大きさのまま、コンポのサイズ変更に追従する
+		instance.set_content(InstanceContent::composition_solid(
+			frame,
+			[color.r, color.g, color.b, 1.0],
+		));
 		let instance_id = instance.id();
 
 		self.rebuild_timeline_for_composition(composition_id);

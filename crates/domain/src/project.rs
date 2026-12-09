@@ -416,7 +416,10 @@ impl Project {
 /// 5: the project and each composition store ID counters (`next_ids`, `next_instance_id`);
 ///    older files allocate after the largest existing ID, and older versions refuse these
 ///    files because they would allocate IDs that are already in use.
-const PROJECT_FORMAT: u32 = 5;
+/// 6: solids may match their composition size (`matches_composition`); older files read with
+///    fixed-size solids, and older versions refuse these files instead of drawing such solids
+///    at a stale fixed size.
+const PROJECT_FORMAT: u32 = 6;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;

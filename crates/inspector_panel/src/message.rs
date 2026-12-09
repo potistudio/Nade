@@ -674,6 +674,8 @@ pub enum InspectorMessage {
 		width: f32,
 		height: f32,
 	},
+	/// Whether a solid layer has the size of its composition (it follows composition resizes).
+	SetSolidMatchesComposition(bool),
 	/// Scale the layer so its picture fits the composition frame.
 	FitToComposition,
 	/// Composition length in seconds.

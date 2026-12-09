@@ -549,6 +549,48 @@ mod tests {
 		assert!((x - 50.0).abs() < 1e-3 && (y - 60.0).abs() < 1e-3, "({x}, {y})");
 	}
 
+	/// A solid that matches its composition takes the size of the composition it is drawn in,
+	/// also after the composition is resized and inside a nested composition.
+	#[test]
+	fn composition_solids_take_their_composition_size() {
+		let mut project = nade_domain::Project::default();
+		let main = project.create_composition("Main", 100, 100, 30.0);
+		let inner = project.create_composition("Inner", 40, 20, 30.0);
+		for id in [main, inner] {
+			let comp = project.composition_mut(&id).unwrap();
+			let solid = comp.add_instance_named(NodeId::new(0), "Solid");
+			solid.set_content(InstanceContent::composition_solid([1.0, 1.0], [1.0; 4]));
+		}
+		let layer = project
+			.composition_mut(&main)
+			.unwrap()
+			.add_instance_named(NodeId::new(1), "Inner");
+		layer.set_content(InstanceContent::Composition(inner));
+		project.composition_mut(&main).unwrap().set_size(64, 32);
+
+		let comp = project.composition(&main).unwrap();
+		let scene = Scene::from_composition(comp, 0.0, 1.0, |_| true, &project);
+		let sizes: Vec<[f32; 2]> = scene
+			.layers
+			.iter()
+			.flat_map(|layer| match &layer.kind {
+				LayerKind::Solid { size, .. } => vec![*size],
+				LayerKind::Nested { scene, .. } => scene
+					.layers
+					.iter()
+					.filter_map(|layer| match layer.kind {
+						LayerKind::Solid { size, .. } => Some(size),
+						_ => None,
+					})
+					.collect(),
+				_ => Vec::new(),
+			})
+			.collect();
+		assert_eq!(sizes.len(), 2);
+		assert!(sizes.contains(&[64.0, 32.0]), "{sizes:?}");
+		assert!(sizes.contains(&[40.0, 20.0]), "{sizes:?}");
+	}
+
 	#[test]
 	fn nested_compositions_render_inside_their_layer() {
 		let mut project = nade_domain::Project::default();

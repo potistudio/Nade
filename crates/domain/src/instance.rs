@@ -220,7 +220,16 @@ pub enum InstanceContent {
 	/// テキストレイヤー（リッチテキスト・段落・アピアランス・アニメーション）
 	Text(Box<TextDocument>),
 	/// 単色の平面（ソリッド）
-	Solid { width: f32, height: f32, color: [f32; 4] },
+	///
+	/// `matches_composition` の間はコンポと同じ大きさで描き、`width` / `height` は
+	/// 固定サイズへ戻したときの大きさとして持つだけになる。
+	Solid {
+		width: f32,
+		height: f32,
+		color: [f32; 4],
+		#[serde(default)]
+		matches_composition: bool,
+	},
 	/// 画像・動画・音声フッテージ
 	Media(MediaSource),
 	/// 別のコンポジション（ネスト / プリコンポーズ）
@@ -233,7 +242,13 @@ pub enum InstanceContent {
 enum InstanceContentWire {
 	Empty,
 	Text(TextWire),
-	Solid { width: f32, height: f32, color: [f32; 4] },
+	Solid {
+		width: f32,
+		height: f32,
+		color: [f32; 4],
+		#[serde(default)]
+		matches_composition: bool,
+	},
 	Media(MediaSource),
 	Composition(CompositionId),
 }
@@ -323,7 +338,17 @@ impl From<InstanceContentWire> for InstanceContent {
 				legacy.spacing,
 				legacy.fill_color,
 			)),
-			InstanceContentWire::Solid { width, height, color } => Self::Solid { width, height, color },
+			InstanceContentWire::Solid {
+				width,
+				height,
+				color,
+				matches_composition,
+			} => Self::Solid {
+				width,
+				height,
+				color,
+				matches_composition,
+			},
 			InstanceContentWire::Media(source) => Self::Media(source),
 			InstanceContentWire::Composition(id) => Self::Composition(id),
 		}
@@ -389,24 +414,86 @@ impl InstanceContent {
 		}
 	}
 
-	/// A solid of the given size and color.
+	/// A solid of a fixed size (composition pixels) and color.
 	pub fn solid(width: f32, height: f32, color: [f32; 4]) -> Self {
-		Self::Solid { width, height, color }
+		Self::Solid {
+			width,
+			height,
+			color,
+			matches_composition: false,
+		}
 	}
 
-	/// `[width, height]` and color of a solid.
-	pub fn as_solid(&self) -> Option<([f32; 2], [f32; 4])> {
+	/// A solid that always has the size of its composition. `frame` is the composition size
+	/// now, kept as the size the solid returns to when it stops matching.
+	pub fn composition_solid(frame: [f32; 2], color: [f32; 4]) -> Self {
+		Self::Solid {
+			width: frame[0],
+			height: frame[1],
+			color,
+			matches_composition: true,
+		}
+	}
+
+	/// Drawn `[width, height]` and color of a solid in a composition of size `frame`.
+	pub fn as_solid(&self, frame: [f32; 2]) -> Option<([f32; 2], [f32; 4])> {
 		match self {
-			Self::Solid { width, height, color } => Some(([*width, *height], *color)),
+			Self::Solid {
+				width,
+				height,
+				color,
+				matches_composition,
+			} => Some((if *matches_composition { frame } else { [*width, *height] }, *color)),
 			_ => None,
 		}
 	}
 
-	pub fn solid_size_mut(&mut self) -> Option<(&mut f32, &mut f32)> {
+	/// Whether a solid has the size of its composition (`None` for other layers).
+	pub fn solid_matches_composition(&self) -> Option<bool> {
 		match self {
-			Self::Solid { width, height, .. } => Some((width, height)),
+			Self::Solid {
+				matches_composition, ..
+			} => Some(*matches_composition),
 			_ => None,
 		}
+	}
+
+	/// Gives a solid a fixed size; it stops matching the composition. Returns `false` for other
+	/// layers.
+	pub fn set_solid_size(&mut self, size: [f32; 2]) -> bool {
+		match self {
+			Self::Solid {
+				width,
+				height,
+				matches_composition,
+				..
+			} => {
+				[*width, *height] = size;
+				*matches_composition = false;
+				true
+			}
+			_ => false,
+		}
+	}
+
+	/// Makes a solid follow its composition size, or fixes it at the size it has now in a
+	/// composition of size `frame` (so turning it off does not change the picture). Returns
+	/// `false` for other layers.
+	pub fn set_solid_matches_composition(&mut self, matches: bool, frame: [f32; 2]) -> bool {
+		let Some((size, _)) = self.as_solid(frame) else {
+			return false;
+		};
+		if let Self::Solid {
+			width,
+			height,
+			matches_composition,
+			..
+		} = self
+		{
+			[*width, *height] = size;
+			*matches_composition = matches;
+		}
+		true
 	}
 
 	pub fn as_media(&self) -> Option<&MediaSource> {
@@ -1068,11 +1155,48 @@ mod tests {
 		assert!(instance.split_at(5.0).is_none());
 	}
 
+	/// A composition solid takes the size of whatever composition it is drawn in.
+	#[test]
+	fn composition_solids_follow_the_frame() {
+		let mut content = InstanceContent::composition_solid([1920.0, 1080.0], [1.0; 4]);
+		assert_eq!(content.as_solid([1280.0, 720.0]), Some(([1280.0, 720.0], [1.0; 4])));
+		assert_eq!(content.solid_matches_composition(), Some(true));
+
+		// Turning it off keeps the size it has now.
+		assert!(content.set_solid_matches_composition(false, [1280.0, 720.0]));
+		assert_eq!(content.as_solid([640.0, 360.0]), Some(([1280.0, 720.0], [1.0; 4])));
+
+		// Typing a size fixes it again.
+		assert!(content.set_solid_matches_composition(true, [640.0, 360.0]));
+		assert!(content.set_solid_size([10.0, 20.0]));
+		assert_eq!(content.as_solid([640.0, 360.0]), Some(([10.0, 20.0], [1.0; 4])));
+		assert_eq!(content.solid_matches_composition(), Some(false));
+		assert!(!InstanceContent::Empty.set_solid_size([1.0, 1.0]));
+	}
+
+	/// Solids saved before the flag existed keep their fixed size.
+	#[test]
+	fn older_solids_read_as_fixed() {
+		let content: InstanceContent =
+			serde_json::from_str(r#"{"Solid":{"width":10.0,"height":20.0,"color":[1.0,1.0,1.0,1.0]}}"#).unwrap();
+		assert_eq!(content, InstanceContent::solid(10.0, 20.0, [1.0; 4]));
+		let json = serde_json::to_string(&InstanceContent::composition_solid([4.0, 4.0], [1.0; 4])).unwrap();
+		assert_eq!(
+			serde_json::from_str::<InstanceContent>(&json)
+				.unwrap()
+				.solid_matches_composition(),
+			Some(true)
+		);
+	}
+
 	#[test]
 	fn solid_color_is_editable_as_fill() {
 		let mut content = InstanceContent::solid(100.0, 50.0, [1.0, 0.0, 0.0, 1.0]);
 		content.fill_color_mut().expect("solid has a fill")[1] = 1.0;
-		assert_eq!(content.as_solid(), Some(([100.0, 50.0], [1.0, 1.0, 0.0, 1.0])));
+		assert_eq!(
+			content.as_solid([1920.0, 1080.0]),
+			Some(([100.0, 50.0], [1.0, 1.0, 0.0, 1.0]))
+		);
 		assert_eq!(content.kind_label(), "Solid Layer");
 	}
 

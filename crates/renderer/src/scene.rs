@@ -146,7 +146,7 @@ fn build(
 			let matrix = output.then_apply(composition.world_matrix(instance.id(), time));
 			let kind = match instance.content().as_composition() {
 				Some(id) => nested_layer(id, instance, time, matrix, library, stack)?,
-				None => layer_kind(composition.id(), instance, time)?,
+				None => layer_kind(composition, instance, time)?,
 			};
 			scene_layer(instance, time, factor, matrix, kind)
 		})
@@ -196,14 +196,15 @@ fn scene_layer(instance: &Instance, time: f32, factor: f32, matrix: Affine, kind
 	})
 }
 
-fn layer_kind(composition: CompositionId, instance: &Instance, time: f32) -> Option<LayerKind> {
+fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Option<LayerKind> {
+	let frame = [composition.width() as f32, composition.height() as f32];
 	let kind = match instance.content() {
 		InstanceContent::Empty => return None,
 		InstanceContent::Text(document) => LayerKind::Text(Box::new(document.evaluate(time))),
-		InstanceContent::Solid { width, height, color } => LayerKind::Solid {
-			size: [*width, *height],
-			color: *color,
-		},
+		InstanceContent::Solid { .. } => {
+			let (size, color) = instance.content().as_solid(frame)?;
+			LayerKind::Solid { size, color }
+		}
 		InstanceContent::Media(source) => match source.kind {
 			MediaKind::Audio => return None,
 			MediaKind::Image => LayerKind::Still {
@@ -217,7 +218,7 @@ fn layer_kind(composition: CompositionId, instance: &Instance, time: f32) -> Opt
 			MediaKind::Video => LayerKind::Video {
 				path: source.path.clone(),
 				// 同じファイルを複数のコンポで使ってもデコーダを分ける
-				key: ((composition.value() as u64) << 32) | instance.id().value() as u64,
+				key: ((composition.id().value() as u64) << 32) | instance.id().value() as u64,
 				info: source.info,
 				source_time: instance.source_time_at(time),
 			},

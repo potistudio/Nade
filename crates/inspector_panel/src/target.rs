@@ -9,6 +9,8 @@ pub struct LayerTarget<'a> {
 	pub time: f32,
 	pub label: Color,
 	pub fps: f32,
+	/// Size of the layer's composition in pixels.
+	pub frame: [f32; 2],
 	/// Layers this one may be parented to (no cycles), plus "None".
 	pub parents: Vec<ParentChoice>,
 	/// Name of the composition a comp layer plays.
