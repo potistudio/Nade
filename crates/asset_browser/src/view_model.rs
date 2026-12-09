@@ -57,6 +57,8 @@ pub struct AssetRow<'a> {
 	pub depth: usize,
 	pub label: &'a str,
 	pub kind: AssetType,
+	/// RGB (0..255) of a solid asset, used to tint its glyph.
+	pub solid_rgb: Option<[u8; 3]>,
 	/// Structural children exist, so the disclosure chevron is shown.
 	pub has_children: bool,
 	/// Children are currently listed under this row.
@@ -120,7 +122,7 @@ impl AssetBrowserState {
 			.iter()
 			.filter_map(OutlineRow::asset)
 			.find(|row| row.selected)
-			.is_some_and(|row| row.kind.is_media());
+			.is_some_and(|row| row.kind.is_footage());
 
 		let drop_target = self.drop_hover.then(|| DropTarget {
 			folder: self
@@ -166,6 +168,12 @@ impl AssetBrowserState {
 			depth,
 			label: &asset.name,
 			kind: asset.kind(),
+			solid_rgb: asset.solid.map(|solid| {
+				let [red, green, blue, _] = solid
+					.color
+					.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+				[red, green, blue]
+			}),
 			has_children,
 			expanded,
 			selected: self.selected_id == Some(id),
@@ -414,6 +422,23 @@ mod tests {
 				folder: Some("Footage"),
 			})
 		);
+	}
+
+	/// Solid rows carry their color so the glyph shows it.
+	#[test]
+	fn solid_rows_carry_their_color() {
+		let mut project = project();
+		let solid = project.create_solid("Red", nade_domain::SolidSettings::new(8.0, 8.0, [1.0, 0.5, 0.0, 1.0]));
+		let mut state = AssetBrowserState::default();
+		state.expanded_ids.insert(project.solids_folder());
+		state.selected_id = Some(solid);
+
+		let view = state.view_model(&project);
+
+		assert_eq!(labels(&view), [nade_domain::SOLIDS_FOLDER, "Red"]);
+		assert_eq!(asset_row(&view, 0).solid_rgb, None);
+		assert_eq!(asset_row(&view, 1).solid_rgb, Some([255, 128, 0]));
+		assert!(view.can_add_to_timeline, "solids go to the timeline like footage");
 	}
 
 	/// Only a selected media asset that is on screen can go to the timeline.

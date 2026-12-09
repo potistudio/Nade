@@ -211,7 +211,8 @@ fn empty_state<'a>(searching: bool) -> Element<'a, AssetBrowserMessage> {
 }
 
 fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
-	let (glyph, color) = kind_glyph(row.kind);
+	let (glyph, kind_color) = kind_glyph(row.kind);
+	let color = row.solid_rgb.and_then(solid_tint).unwrap_or(kind_color);
 	TreeRow {
 		depth: row.depth,
 		disclosure: row.has_children.then_some(Disclosure {
@@ -326,6 +327,16 @@ fn kind_glyph(kind: AssetType) -> (Icon, Color) {
 		AssetType::Solid => (Icon::LayerSolid, TEXT_SECONDARY_COLOR),
 	}
 }
+
+/// Glyph color of a solid: its own color, unless it is too dark to read on the panel.
+fn solid_tint([red, green, blue]: [u8; 3]) -> Option<Color> {
+	let color = Color::from_rgb8(red, green, blue);
+	let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+	(luminance >= MIN_SOLID_TINT_LUMINANCE).then_some(color)
+}
+
+/// Darker solids keep the kind color, since their glyph would vanish into the background.
+const MIN_SOLID_TINT_LUMINANCE: f32 = 0.15;
 
 fn kind_meta(kind: AssetType) -> Option<&'static str> {
 	match kind {

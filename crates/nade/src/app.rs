@@ -3454,7 +3454,7 @@ impl NadeApp {
 	fn apply_assets_message(&mut self, msg: AssetBrowserMessage) -> Task<Message> {
 		// メディアの行を押したら、そのままタイムラインへドラッグできるよう構えておく
 		if let AssetBrowserMessage::Select(id) = msg
-			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_media())
+			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_footage())
 		{
 			let origin = last_cursor();
 			self.asset_drag = Some(AssetDrag {
@@ -3585,7 +3585,7 @@ impl NadeApp {
 	/// it is free for the clip's span, otherwise a new track opened there.
 	fn asset_drop(&self, drag: &AssetDrag) -> Option<AssetDrop> {
 		let slot = self.timeline.state.drop_slot(&self.timeline.model)?;
-		let (_, duration) = self.asset_clip(drag.asset)?;
+		let duration = self.asset_clip_duration(drag.asset)?;
 		let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
 		let fps = self.composition_fps().max(1.0);
 		let start = (slot.time * fps).round() / fps;
@@ -3647,7 +3647,19 @@ impl NadeApp {
 		Some((kind, duration))
 	}
 
-	/// Adds a media asset as a layer starting at `start_time`.
+	/// Clip length of a footage asset placed on the timeline. A solid spans the open
+	/// composition, like a new solid does.
+	fn asset_clip_duration(&self, id: AssetId) -> Option<f32> {
+		match self.project.asset(id)?.kind() {
+			AssetType::Solid => {
+				let composition = self.active_composition.and_then(|id| self.project.composition(&id))?;
+				Some(composition.duration().max(1.0 / self.composition_fps().max(1.0)))
+			}
+			_ => self.asset_clip(id).map(|(_, duration)| duration),
+		}
+	}
+
+	/// Adds a footage asset (media or solid) as a layer starting at `start_time`.
 	///
 	/// `placement` puts it on a given track (opening a new one there first
 	/// when asked); without it the first free track is used.
@@ -3655,20 +3667,34 @@ impl NadeApp {
 		let Some(asset) = self.project.asset(id) else {
 			return;
 		};
-		if !asset.kind().is_media() {
-			log::debug!("Add to timeline ignored for non-media asset");
+		if !asset.kind().is_footage() {
+			log::debug!("Add to timeline ignored for non-footage asset");
 			return;
 		}
 		let name = asset.name.clone();
-		let (Some(path), Some(info), Some((kind, duration))) =
-			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
-		else {
-			self.show_toast(Icon::Close, format!("“{name}” has no media file"));
-			return;
-		};
 		let Some(composition_id) = self.active_composition else {
 			self.show_toast(Icon::Close, "Open a composition first");
 			return;
+		};
+		let (content, duration) = if asset.kind() == AssetType::Solid {
+			let (Some(content), Some(duration)) = (self.project.solid_content(id), self.asset_clip_duration(id)) else {
+				return;
+			};
+			(content, duration)
+		} else {
+			let (Some(path), Some(info), Some((kind, duration))) =
+				(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
+			else {
+				self.show_toast(Icon::Close, format!("“{name}” has no media file"));
+				return;
+			};
+			let source = MediaSource {
+				asset: id,
+				kind,
+				path,
+				info,
+			};
+			(InstanceContent::Media(source), duration)
 		};
 
 		let node_id = self.project.create_node();
@@ -3685,19 +3711,15 @@ impl NadeApp {
 			}
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
-		let source = MediaSource {
-			asset: id,
-			kind,
-			path,
-			info,
-		};
-		// コンポより大きい素材はフレームに収まるよう縮小する
-		let [width, height] = source.size();
-		if width > 0.0 && height > 0.0 {
-			let fit = (comp_width / width).min(comp_height / height).min(1.0);
-			instance.transform.scale = [fit, fit, 1.0];
+		// コンポより大きい素材はフレームに収まるよう縮小する（平面は設定した大きさのまま置く）
+		if let Some(source) = content.as_media() {
+			let [width, height] = source.size();
+			if width > 0.0 && height > 0.0 {
+				let fit = (comp_width / width).min(comp_height / height).min(1.0);
+				instance.transform.scale = [fit, fit, 1.0];
+			}
 		}
-		instance.set_content(InstanceContent::Media(source));
+		instance.set_content(content);
 		let instance_id = instance.id();
 		// 素材がコンポの尺を越えるなら尺を伸ばす
 		let end = start_time + duration;
