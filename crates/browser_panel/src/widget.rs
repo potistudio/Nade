@@ -137,7 +137,7 @@ fn view_instance<'a>(
 	let glyph = match instance.content() {
 		nade_domain::InstanceContent::Text(_) => Icon::LayerText,
 		nade_domain::InstanceContent::Empty => Icon::LayerNull,
-		nade_domain::InstanceContent::Solid { .. } => Icon::LayerSolid,
+		nade_domain::InstanceContent::Solid(_) => Icon::LayerSolid,
 		nade_domain::InstanceContent::Media(source) => match source.kind {
 			nade_domain::MediaKind::Image => Icon::Image,
 			nade_domain::MediaKind::Video => Icon::Video,
