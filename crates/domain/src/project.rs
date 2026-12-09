@@ -134,7 +134,11 @@ impl Project {
 	}
 
 	/// Adds a new asset under an optional parent folder.
+	///
+	/// A `parent` that is not an existing folder (one an undo removed while an import was in
+	/// flight) puts the asset at the root instead, so it never ends up outside the tree.
 	pub fn create_asset_in(&mut self, parent: Option<AssetId>, name: impl Into<String>, kind: AssetType) -> AssetId {
+		let parent = parent.filter(|id| self.asset(*id).is_some_and(|asset| asset.kind() == AssetType::Folder));
 		let after_existing = self
 			.assets
 			.iter()
@@ -252,17 +256,19 @@ impl Project {
 		Some(layers)
 	}
 
-	/// Makes every solid layer play a solid asset.
+	/// Makes every solid layer play a solid asset and draw that asset's settings.
 	///
-	/// A layer whose asset is missing (or is not a solid) loses it first. Each layer without an
-	/// asset then gets its own new solid asset, named after the layer, with the layer's
-	/// settings, so no two of them start out linked. Returns how many assets were created.
-	pub fn adopt_unbacked_solids(&mut self) -> usize {
-		let solids: std::collections::HashSet<AssetId> = self
+	/// A layer whose asset exists takes the asset's settings, so a copy that drifted (a
+	/// hand-edited file) cannot spread to the other layers on its next edit. A layer whose asset
+	/// is missing (or is not a solid) loses it; each layer without an asset then gets its own new
+	/// solid asset, named after the layer, with the layer's settings, so no two of them start out
+	/// linked. Returns how many assets were created.
+	pub fn repair_solid_layers(&mut self) -> usize {
+		let solids: HashMap<AssetId, SolidSettings> = self
 			.assets
 			.iter()
-			.filter(|asset| asset.kind() == AssetType::Solid && asset.solid.is_some())
-			.map(Asset::id)
+			.filter(|asset| asset.kind() == AssetType::Solid)
+			.filter_map(|asset| Some((asset.id(), asset.solid?)))
 			.collect();
 		let mut composition_ids: Vec<CompositionId> = self.compositions.keys().copied().collect();
 		composition_ids.sort();
@@ -273,16 +279,16 @@ impl Project {
 				continue;
 			};
 			for instance in composition.all_objects_mut() {
-				let name = instance.name().to_string();
-				let id = instance.id();
 				let Some(source) = instance.content_mut().solid_mut() else {
 					continue;
 				};
-				if source.asset.is_some_and(|asset| !solids.contains(&asset)) {
-					source.asset = None;
-				}
-				if source.asset.is_none() {
-					unbacked.push((composition_id, id, name, source.settings));
+				match source.asset.and_then(|asset| solids.get(&asset)) {
+					Some(settings) => source.settings = *settings,
+					None => {
+						source.asset = None;
+						let settings = source.settings;
+						unbacked.push((composition_id, instance.id(), instance.name().to_string(), settings));
+					}
 				}
 			}
 		}
@@ -538,7 +544,7 @@ impl Project {
 			next_ids: file.next_ids.unwrap_or_default(),
 		};
 		// 形式 5 以前の平面はレイヤーに直接埋め込まれている。レイヤーごとに平面アセットを作る
-		project.adopt_unbacked_solids();
+		project.repair_solid_layers();
 		Ok(project)
 	}
 }
@@ -925,8 +931,8 @@ mod tests {
 			(first, second, stale.id())
 		};
 
-		assert_eq!(project.adopt_unbacked_solids(), 3);
-		assert_eq!(project.adopt_unbacked_solids(), 0, "a second pass finds nothing");
+		assert_eq!(project.repair_solid_layers(), 3);
+		assert_eq!(project.repair_solid_layers(), 0, "a second pass finds nothing");
 
 		let first = layer_solid(&project, main, first);
 		let second = layer_solid(&project, main, second);
@@ -937,6 +943,43 @@ mod tests {
 		assert_eq!(project.asset(assets[0]).unwrap().name, "Back");
 		assert_eq!(project.solid_settings(assets[2]), Some(stale.settings));
 		assert_eq!(project.solid_usage(assets[0]), 1);
+	}
+
+	/// A layer copy that disagrees with its asset takes the asset's settings.
+	#[test]
+	fn drifted_solid_layers_take_their_asset_settings() {
+		let mut project = Project::default();
+		let main = project.create_composition("Main", 1920, 1080, 30.0);
+		let red = SolidSettings::new(100.0, 100.0, [1.0, 0.0, 0.0, 1.0]);
+		let solid = project.create_solid("Red", red);
+		let layer = solid_layer(&mut project, main, solid);
+		project
+			.composition_mut(&main)
+			.and_then(|comp| comp.get_mut(layer))
+			.and_then(|layer| layer.content_mut().solid_mut())
+			.unwrap()
+			.settings
+			.color = [0.0, 0.0, 1.0, 1.0];
+
+		assert_eq!(project.repair_solid_layers(), 0);
+		assert_eq!(layer_solid(&project, main, layer), SolidSource::from_asset(solid, red));
+	}
+
+	/// An import whose folder an undo removed lands at the root.
+	#[test]
+	fn assets_whose_parent_is_gone_land_at_the_root() {
+		let mut project = Project::default();
+		let before = project.snapshot();
+		let folder = project.create_folder("Footage", None);
+		project.restore(before);
+		let clip = project.create_asset("clip.mov", AssetType::Video);
+
+		let orphan = project.create_asset_in(Some(folder), "late.mov", AssetType::Video);
+		let not_folder = project.create_asset_in(Some(clip), "inside.mov", AssetType::Video);
+
+		assert_eq!(project.asset(orphan).unwrap().parent, None);
+		assert_eq!(project.asset(not_folder).unwrap().parent, None);
+		assert_eq!(project.root_assets(), [clip, orphan, not_folder]);
 	}
 
 	/// A format 5 file stored solids inside the layers; opening it moves them into assets.

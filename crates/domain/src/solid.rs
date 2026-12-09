@@ -13,7 +13,7 @@ pub struct SolidSettings {
 	pub width: f32,
 	/// Height in composition pixels.
 	pub height: f32,
-	/// Linear RGBA, 0..1.
+	/// RGBA, 0..1, in the same space as the other colors of a project.
 	pub color: [f32; 4],
 }
 
