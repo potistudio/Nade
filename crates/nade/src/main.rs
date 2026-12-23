@@ -16,6 +16,13 @@ mod widgets;
 mod workspace;
 
 use app::NadeApp;
+use tracing_subscriber::EnvFilter;
+
+#[cfg(debug_assertions)]
+const DEFAULT_LOG_FILTER: &str = "nade=debug,nade_audio=debug,nade_encoder=debug,nade_engine=debug,nade_media=debug,nade_timeline_panel=debug,nade_typography=debug";
+
+#[cfg(not(debug_assertions))]
+const DEFAULT_LOG_FILTER: &str = "nade=info,nade_audio=info,nade_encoder=info,nade_engine=info,nade_media=info,nade_timeline_panel=info,nade_typography=info";
 
 const INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter/Inter_regular.otf");
 const JETBRAINS_MONO_FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf");
@@ -43,25 +50,16 @@ fn load_app_icon() -> Option<iced::window::Icon> {
 
 /// Entry point of the application (desktop)
 pub fn main() -> iced::Result {
-	// TODO: 環境変数の設定を抽出する
-	// NOTE: 複雑化した際に検討する
+	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+	tracing_subscriber::fmt().with_env_filter(filter).init();
+
+	// 入力遅延を避けるため immediate を既定にする。外部指定は優先する。
 	#[allow(unsafe_code)]
 	unsafe {
-		if std::env::var("RUST_LOG").is_err() {
-			#[cfg(debug_assertions)]
-			std::env::set_var("RUST_LOG", "nade=debug");
-
-			#[cfg(not(debug_assertions))]
-			std::env::set_var("RUST_LOG", "nade=info");
-		}
-
-		// 入力遅延を避けるため immediate を既定にする。外部指定は優先する。
 		if std::env::var("ICED_PRESENT_MODE").is_err() {
 			std::env::set_var("ICED_PRESENT_MODE", "immediate");
 		}
 	}
-
-	env_logger::init();
 
 	#[cfg(target_os = "macos")]
 	#[allow(unsafe_code)]

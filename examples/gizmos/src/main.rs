@@ -8,7 +8,9 @@ use gizmos::GizmosApp;
 use iced::Theme;
 
 fn main() -> iced::Result {
-	env_logger::init();
+	tracing_subscriber::fmt()
+		.with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+		.init();
 
 	iced::application(GizmosApp::default, GizmosApp::update, GizmosApp::view)
 		.theme(theme)

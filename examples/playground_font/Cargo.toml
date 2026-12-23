@@ -12,6 +12,6 @@ workspace = true
 [dependencies]
 eframe = { version = "0.36.2", features = ["wgpu"] }
 egui = { version = "0.36.2", features = ["rayon"] }
-env_logger.workspace = true
+tracing-subscriber.workspace = true
 log.workspace = true
 swash = "0.2.10"

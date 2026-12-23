@@ -12,5 +12,4 @@ workspace = true
 [dependencies]
 nade_constants.workspace = true
 iced = { version = "0.14", features = ["canvas"] }
-env_logger.workspace = true
-log.workspace = true
+tracing-subscriber.workspace = true

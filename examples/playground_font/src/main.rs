@@ -32,10 +32,9 @@ impl eframe::App for FontPlaygroundApp {
 }
 
 fn main() -> eframe::Result<()> {
-	unsafe {
-		std::env::set_var("RUST_LOG", "debug");
-	}
-	env_logger::init();
+	let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+		.unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug"));
+	tracing_subscriber::fmt().with_env_filter(filter).init();
 
 	let options = eframe::NativeOptions { ..Default::default() };
 
