@@ -9,8 +9,7 @@
 //! cursor movement on a [`TextLayout`]; [`TextDocument`] has the matching grapheme-safe rich
 //! text editing API.
 //! [`animator`] evaluates per-character [`TextAnimator`]s on a [`TextLayout`] into per-glyph
-//! transforms, opacity and color blends. [`srt`] parses `.srt` subtitles into cues, clips or a
-//! source text track.
+//! transforms, opacity and color blends.
 //! [`cache`] holds the bounded [`TextLayoutCache`] that keeps real-time playback from re-shaping
 //! unchanged text, on the generic [`lru`] the renderer's glyph mask cache shares.
 
@@ -23,7 +22,6 @@ pub mod lru;
 pub mod model;
 pub mod paint;
 pub mod shaper;
-pub mod srt;
 
 pub use animator::{
 	ColorBlend, GlyphEvalTransform, MAX_SKEW_DEG, TargetBlend, TextAnimatorPreset, WidthBlend, animate_layout,
@@ -42,7 +40,3 @@ pub use layout::{
 };
 pub use model::*;
 pub use paint::{ClusterSelection, PaintNode, TextCoverage, TextPaintList};
-pub use srt::{
-	SubtitleClip, SubtitleCue, apply_subtitle_style, cues_to_clips, cues_to_source_text_document, is_valid_cue,
-	parse_srt,
-};

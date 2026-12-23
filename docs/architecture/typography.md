@@ -25,7 +25,7 @@
 ```mermaid
 flowchart TD
   nade_core["nade_core<br/>(AnimationCurve, Affine, AssetId, Transform)"]
-  nade_typography["nade_typography<br/>(model, FontCatalog, shaper, layout,<br/>animator, cache, lru, interactive, srt)"]
+  nade_typography["nade_typography<br/>(model, FontCatalog, shaper, layout,<br/>animator, cache, lru, interactive)"]
   nade_text_render["nade_text_render<br/>(rasterizer, GlyphMaskCache)"]
   nade_domain["nade_domain<br/>(InstanceContent::Text, TextWire v2→v3,<br/>InstanceKey::Text)"]
   nade_effects["nade_effects<br/>(Surface, apply_stack)"]
@@ -53,7 +53,7 @@ flowchart TD
 | クレート | タイポグラフィにおける責務 |
 | --- | --- |
 | `nade_core` | `AnimationCurve`, `Keyframe`, `Interpolation`, `Affine`, `BlendMode`, `AssetId`, `Transform` など汎用プリミティブの提供（デシリアライズ正規化・非有限値ガード、レガシー `TextObject` 互換型を含む） |
-| `nade_typography` | データモデル定義 (`model/*`, overflow-safe `next_free_id`)、`EvaluatedText` 評価、`FontCatalog`（OS 管理読み取り専用システムフォントかつ `>= 16 MiB` のみ `memmap2`、その他はヒープ読込）、段落単位 BiDi (`ParagraphBidi`) / UAX #14 禁則 / シェーピング (`shaper`)、論理軸レイアウト (`layout_text`, `TextLayout`)、アニメーター計算 (`evaluate_animators`, `animate_layout`)、Bounded LRU キャッシュ (`cache::TextLayoutCache`、汎用 `lru::Lru`)、インタラクティブ幾何 (`interactive::{Caret, CaretAffinity, hit_test_caret, caret_segment_for, selection_rects, move_caret, hit_test, caret_segment, move_cursor}`)、SRT パーサ＆コンバータ (`srt::{parse_srt, is_valid_cue, cues_to_clips, cues_to_source_text_document}`) |
+| `nade_typography` | データモデル定義 (`model/*`, overflow-safe `next_free_id`)、`EvaluatedText` 評価、`FontCatalog`（OS 管理読み取り専用システムフォントかつ `>= 16 MiB` のみ `memmap2`、その他はヒープ読込）、段落単位 BiDi (`ParagraphBidi`) / UAX #14 禁則 / シェーピング (`shaper`)、論理軸レイアウト (`layout_text`, `TextLayout`)、アニメーター計算 (`evaluate_animators`, `animate_layout`)、Bounded LRU キャッシュ (`cache::TextLayoutCache`、汎用 `lru::Lru`)、インタラクティブ幾何 (`interactive::{Caret, CaretAffinity, hit_test_caret, caret_segment_for, selection_rects, move_caret, hit_test, caret_segment, move_cursor}`) |
 | `nade_domain` | `InstanceContent::Text(Box<TextDocument>)` の保持、`TextWire` による v2/v3 互換デシリアライズ（空 `{}`・未知キーのみオブジェクト拒否）、`InstanceKey::Text(TextKeyRef)` によるキーハンドル管理、`Instance::{move_to, key_times, keys_at, move_key, easy_ease, split_at}` のテキストへの伝播、`Project::open` の `MAX_PROJECT_NODES` 上限検証 |
 | `nade_text_render` | オフスクリーン 5 パス＋高速パスラスタライズ (`rasterizer::{render_text_layer, render_text_layer_cached, TextLayer}`)、グリフマスク / アウトラインの Bounded LRU (`cache::GlyphMaskCache`) |
 | `nade_renderer` | `Scene::from_composition` で `LayerKind::Text(Box<EvaluatedText>)` を構築。`Compositor` が `TextLayoutCache` と `GlyphMaskCache` を所有し、`src/text.rs` が薄いアダプタ（`draw_text`, `blend_onto`, `measure_text_document`, `measure_text`）として `nade_text_render::render_text_layer_cached` の `TextLayer` を `paint.opacity` / `paint.blend` で合成 |
@@ -808,19 +808,7 @@ pub struct TextAnimator {
    - **1/4 px サブピクセル位相 (`PHASE_STEPS = 4.0`)**: グリフのキャンバス配置座標の小数部を 1/4 px 単位（4×4 位相）で量子化してキャッシュするため、平行移動するタイトルやパン操作ではフレーム間でマスクを再利用できる。
    - **巨大マスクのキャッシュバイパス**: 単一マスクの推定サイズが **`MAX_CACHED_MASK_BYTES = 256 KiB`**（`256 << 10`、約 512×512 px）を超える巨大ズーム文字はキャッシュへ格納せず、可視領域へクリップして直接ラスタライズ（`rasterize_into`）する。
 
-### 6.2 SRT 字幕インポート
-
-#### SRT 字幕インポート (`nade_typography::srt`)
-
-- **`parse_srt(input: &str) -> Vec<SubtitleCue>`**:
-  UTF-8 BOM 自動除去、CRLF/CR 正規化、`HH:MM:SS,mmm` / `.` 区切り / 1〜3 桁ミリ秒 / 時省略 / WebVTT 末尾設定に対応し、欠番や不正行にも耐性を持つ。インラインの `<b>`/`<strong>`, `<i>`/`<em>`, `<u>`, `<font color="...">`（`#RGB`, `#RRGGBB`, `#RRGGBBAA`, 名前付き色）を `StyleSpan` へ、`<br>` を `\n` へ変換し、未知タグは除去しつつリテラル `<` は保持する。
-- **2 通りのコンポジション取り込み変換（プログラム生成キューの検証付き）**:
-  いずれのインポーターも **`is_valid_cue`**（`start_secs`・`end_secs` が有限かつ `start_secs >= 0.0` かつ `end_secs > start_secs`）でフィルタし、非有限・負時刻・非正時間長のプログラム生成キューを安全にスキップする。
-  - **モード A: 個別クリップ展開 (`cues_to_clips`)** — 有効な各字幕を独立した `SubtitleClip { name, start_time, duration, document }` へ展開。
-  - **モード B: 単一レイヤー `SourceTextTrack` 統合 (`cues_to_source_text_document`)** — 有効な全字幕を 1 つの `TextDocument` の `SourceTextTrack`（コンポジション時刻の Hold キー）へ統合し、字幕間の空白区間および最終字幕終了後には空文字キーを自動挿入、重複時間帯の字幕は後続開始キーで自然に引き継ぐ（ベース `document.text` は空文字 `""`）。
-- **字幕ルック (`apply_subtitle_style`)**: 両モードとも 42px Weight 600 白文字 + 黒 4px `Outside` ストローク + 半透明角丸 `PerLine` 座布団を適用する。文字列・スパン・Source Text キーは保持し、置き換わったストロークの旧アニメカーブはクリアする。
-
-### 6.3 実装マイルストーン (M1 〜 M6) 達成状況
+### 6.2 実装マイルストーン (M1 〜 M6) 達成状況
 
 | マイルストーン | 状態 | スコープと実装成果物 |
 | --- | --- | --- |
@@ -829,4 +817,4 @@ pub struct TextAnimator {
 | **M3: アピアランス・合成パイプライン** | **実装済み** | オフスクリーン 5 パス Premultiplied RGBA 合成＋ストローク無し高速パス、`backdrop` 確保なしの `glyph_rect` 作業領域（行優先 `GlyphTarget::for_each`）、3 領域不透明度重み付け合成 `(p, q, 1 - p - q)` & 多重フェードストローク用 `shared_q`、多重 `TextStroke`（`Outside`/`Center`, `Round`/`Miter`/`Bevel`, `PaintOrder`, ドロップストロークシルエット、ゼロ幅スキップ）、線形変換前焼き込みによる均一ストローク幅、`TextBackground`（`Block`/`PerLine`, `n = 4` 超楕円角丸, 枠線, 画面空間 AA）、Premultiplied LUT 線形/放射グラデーション、`TextDecoration` |
 | **M4: モーショングラフィックス & キーフレーム** | **実装済み**（一部 UI は将来拡張） | `AnimationCurve` / `SourceTextTrack` 正規化デシリアライズ＆非有限ガード、`TextAnimation` チャンネル評価、`TextAnimator`（`RangeSelector`, `AnchorGrouping`, `grouping_alignment`, `TargetBlend`, 4 組み込みアニメータープリセット）、`next_free_id`、キー長計上付き `TextLayoutCache` / `GlyphMaskCache` / アウトラインキャッシュ、`InstanceKey::Text(TextKeyRef)` によるタイムラインひし形表示・ドラッグ・Easy Ease 連携（※ `nade_curve_editor_panel` のテキストカーブ表示・編集は今後実装予定） |
 | **M5: リッチテキスト & ビューア直接編集** | **実装済み** | `TextDocument` の書記素クラスタ安全編集 API、`TextLayout::{hit_test_caret, caret_segment_for, selection_rects, move_caret}`（BiDi `Caret`/`CaretAffinity` + 後方互換 API）、`InlineTextEdit` + `InlineTextOverlay` + `InputMethodArea`（`PanelSystem::focus_content` / `viewer_focused` && `!ime_suspended` 連動 IME ゲーティング、`NumberField` 全角 IME 捕捉）、ショートカット抑止、600ms 無変化破棄付き Undo 結合、`nade_inspector_panel` 拡張（スパン保持 `SetText`、`set_animator_color`、クランプ、`KeyState`・レイヤーキー維持） |
-| **M6: ワークフロー & SRT** | **実装済み** | `nade_typography::srt`（堅牢パーサ + `is_valid_cue` フィルタ付き `cues_to_clips` / `cues_to_source_text_document` の 2 モード変換）、キャッシュ上限（256 レイアウト / 32 MiB、2048 マスク / 32 MiB + 8 MiB アウトライン、256 KiB 単一マスク閾値）と実時間検証 |
+| **M6: キャッシュ上限 & 実時間検証** | **実装済み** | キャッシュ上限（256 レイアウト / 32 MiB、2048 マスク / 32 MiB + 8 MiB アウトライン、256 KiB 単一マスク閾値）と実時間検証 |

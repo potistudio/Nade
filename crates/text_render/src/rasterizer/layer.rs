@@ -2340,18 +2340,6 @@ mod tests {
 	}
 
 	#[test]
-	fn subtitle_look_renders() {
-		let mut document = TextDocument::new("Subtitle 字幕 123");
-		nade_typography::apply_subtitle_style(&mut document);
-		let evaluated = document.evaluate(0.0);
-		let layout = layout_text(&evaluated, &FontCatalog::with_bundled_only());
-		let center = layout.layout_bounds.center();
-		let matrix = Affine::translate((256.0 - center[0]).round(), (256.0 - center[1]).round());
-		let layer = render_text_layer(&layout, &evaluated, &matrix, [512, 512]).expect("renders");
-		assert!(layer.pixels.iter().any(|pixel| pixel[3] > 0.01));
-	}
-
-	#[test]
 	fn split_coverage_adds_up_to_the_whole_layer() {
 		let mut text = document("AB CD", 48.0, TextAppearance::default());
 		text.default_style.tracking = 400.0;
