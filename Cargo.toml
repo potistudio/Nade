@@ -46,11 +46,14 @@ all = "warn"
 iced_wgpu = { path = "vendor/iced_wgpu" }
 
 [workspace.dependencies]
-anyhow = "1.0.104"
-tracing = "0.1.44"
+anyhow = "1.0.105"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 iced = { version = "0.14.0", features = ["advanced", "canvas", "svg"] }
 iced-squircle = "1.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+
+# Nade
 nade_audio = { path = "crates/audio" }
 nade_constants = { path = "crates/constants" }
 nade_core = { path = "crates/core" }
@@ -65,4 +68,3 @@ nade_timeline_panel = { path = "crates/timeline_panel" }
 nade_text_render = { path = "crates/text_render" }
 nade_typography = { path = "crates/typography" }
 nade_viewer_panel = { path = "crates/viewer_panel" }
-serde = { version = "1.0.229", features = ["derive"] }
