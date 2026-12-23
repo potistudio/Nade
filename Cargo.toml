@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/*", "crates/*", "examples/*"]
+members = ["crates/*", "examples/*"]
 default-members = ["crates/nade"]
 
 [workspace.package]
