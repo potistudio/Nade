@@ -66,4 +66,3 @@ nade_text_render = { path = "crates/text_render" }
 nade_typography = { path = "crates/typography" }
 nade_viewer_panel = { path = "crates/viewer_panel" }
 serde = { version = "1.0.229", features = ["derive"] }
-uuid = { version = "1.29.2", features = ["v4", "serde"] }
