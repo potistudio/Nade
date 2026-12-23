@@ -316,7 +316,7 @@ fn move_pinned_keys(layer: &mut Instance, keys: &[InstanceKey], time: f32) {
 }
 
 /// Main application state managing the UI, rendering, and project data
-pub(super) struct NadeApp {
+pub(super) struct App {
 	/// Project data (assets, metadata, etc.)
 	project: Project,
 
@@ -413,7 +413,7 @@ pub(super) struct NadeApp {
 }
 
 //==== Iced API ================================================================
-impl NadeApp {
+impl App {
 	pub(super) fn new() -> (Self, Task<Message>) {
 		let (project, main_comp, assets_folder) = Self::create_sample_project();
 		let mut project_pane = ProjectPaneState::default();

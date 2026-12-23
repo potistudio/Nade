@@ -15,7 +15,7 @@ mod theme;
 mod widgets;
 mod workspace;
 
-use app::NadeApp;
+use app::App;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(debug_assertions)]
@@ -77,13 +77,13 @@ fn main() -> iced::Result {
 		..Default::default()
 	};
 
-	iced::application(NadeApp::new, NadeApp::update, NadeApp::view)
+	iced::application(App::new, App::update, App::view)
 		.settings(iced::Settings {
 			// Disable vsync to avoid input latency.
 			vsync: false,
 			..Default::default()
 		})
-		.subscription(NadeApp::subscription)
+		.subscription(App::subscription)
 		.theme(nade_constants::style::app_theme())
 		.font(INTER_FONT)
 		.font(JETBRAINS_MONO_FONT)
