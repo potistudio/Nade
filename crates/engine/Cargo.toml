@@ -11,5 +11,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-log.workspace = true
+tracing.workspace = true
 nade_constants.workspace = true

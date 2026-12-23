@@ -12,6 +12,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-log.workspace = true
+tracing.workspace = true
 nade_core = { path = "../core" }
 nade_media.workspace = true

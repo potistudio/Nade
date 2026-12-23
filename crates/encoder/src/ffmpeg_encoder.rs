@@ -224,7 +224,7 @@ impl FfmpegEncoder {
 
 impl Encoder for FfmpegEncoder {
 	fn prepare(&mut self) -> Result<()> {
-		log::debug!("Preparing FFmpeg encoder: {:?}", self.settings);
+		tracing::debug!("Preparing FFmpeg encoder: {:?}", self.settings);
 		let mut child = Command::new(nade_media::ffmpeg_path())
 			.args(self.settings.ffmpeg_args())
 			.stdin(Stdio::piped())
@@ -246,7 +246,7 @@ impl Encoder for FfmpegEncoder {
 	}
 
 	fn encode_frame(&mut self, frame: &FrameBuffer, index: u32) -> Result<()> {
-		log::trace!("Encoding frame [{index}]");
+		tracing::trace!("Encoding frame [{index}]");
 		let stdin = self.stdin.as_mut().context("encoder is not prepared")?;
 		if let Err(error) = stdin.write_all(&frame.data) {
 			drop(self.stdin.take());
@@ -263,7 +263,7 @@ impl Encoder for FfmpegEncoder {
 		drop(self.stdin.take());
 		let status = self.ffmpeg.take().context("encoder is not prepared")?.wait()?;
 		let output = self.error_output();
-		log::debug!("Finished FFmpeg with status: {status}");
+		tracing::debug!("Finished FFmpeg with status: {status}");
 		if !status.success() {
 			bail!("ffmpeg failed ({status}): {output}");
 		}

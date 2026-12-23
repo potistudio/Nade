@@ -15,4 +15,4 @@ workspace = true
 nade_core.workspace = true
 nade_constants.workspace = true
 iced.workspace = true
-log.workspace = true
+tracing.workspace = true

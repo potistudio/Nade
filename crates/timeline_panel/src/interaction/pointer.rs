@@ -90,7 +90,7 @@ impl TimelineInteraction {
 
 				// Check if click is in the reorder handle area (left side)
 				if pos.x >= track_left && pos.x <= handle_right {
-					log::info!("Track reorder started: track_index={}", track_index);
+					tracing::info!("Track reorder started: track_index={}", track_index);
 					self.selected_track_index = Some(track_index);
 					self.drag_state = DragState::ReorderTrack {
 						from_index: track_index,

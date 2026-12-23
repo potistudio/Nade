@@ -85,7 +85,7 @@ impl AudioPreview {
 			}
 			Ok(None) => false,
 			Err(error) => {
-				log::warn!("audio: {error:#}");
+				tracing::warn!("audio: {error:#}");
 				false
 			}
 		}
@@ -184,7 +184,7 @@ fn start(clips: &[AudioClip], from: f32, until: f32) -> Result<Option<Playback>>
 		return Err(error);
 	}
 
-	log::debug!(
+	tracing::debug!(
 		"audio: playing {} clip(s) from {from:.3}s at {rate} Hz × {channels}",
 		clips.len()
 	);
@@ -298,13 +298,13 @@ fn spawn_decoder(child: Child, shared: Arc<Shared>) -> Result<()> {
 			let status = if stopped { None } else { Some(child.wait()) };
 			let log = stderr.and_then(|handle| handle.join().ok()).unwrap_or_default();
 			if let Some(error) = read_error {
-				log::warn!("audio: reading ffmpeg output: {error}");
+				tracing::warn!("audio: reading ffmpeg output: {error}");
 			}
 			if let Some(status) = status {
 				match status {
 					Ok(status) if status.success() => {}
-					Ok(status) => log::warn!("audio: ffmpeg stopped ({status}): {}", log.trim()),
-					Err(error) => log::warn!("audio: waiting for ffmpeg: {error}"),
+					Ok(status) => tracing::warn!("audio: ffmpeg stopped ({status}): {}", log.trim()),
+					Err(error) => tracing::warn!("audio: waiting for ffmpeg: {error}"),
 				}
 			}
 		})
@@ -340,7 +340,7 @@ fn run_output(
 			drop(stream);
 		}
 		Err(error) => {
-			log::warn!("audio: {error:#}");
+			tracing::warn!("audio: {error:#}");
 			shared.stop.store(true, Ordering::Relaxed);
 		}
 	}
@@ -376,7 +376,7 @@ where
 				}
 			},
 			move |error| {
-				log::warn!("audio stream error: {error}");
+				tracing::warn!("audio stream error: {error}");
 				error_shared.stop.store(true, Ordering::Relaxed);
 				error_shared.ended.store(true, Ordering::Release);
 			},

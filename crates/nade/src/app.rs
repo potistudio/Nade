@@ -614,7 +614,7 @@ impl NadeApp {
 			match effect {
 				CoreEffect::RenderFrame { time, width, height } => {
 					if !self.spawn_render(time, width, height) {
-						log::trace!("Skipping frame render - render worker busy");
+						tracing::trace!("Skipping frame render - render worker busy");
 					}
 				}
 			}
@@ -896,7 +896,7 @@ impl NadeApp {
 					match self.project.save_as(&path) {
 						Ok(()) => self.show_toast(Icon::Save, format!("Saved “{}”", self.project.name())),
 						Err(error) => {
-							log::error!("Save failed: {error}");
+							tracing::error!("Save failed: {error}");
 							self.show_toast(Icon::Close, "Save failed — see log");
 						}
 					}
@@ -1002,7 +1002,7 @@ impl NadeApp {
 				if let Some(tx) = self.render_shutdown_tx.take()
 					&& let Err(e) = tx.send(())
 				{
-					log::error!("App: Failed to send render shutdown: {:?}", e);
+					tracing::error!("App: Failed to send render shutdown: {:?}", e);
 				}
 				iced::exit()
 			}
@@ -1060,7 +1060,7 @@ impl NadeApp {
 				match self.project.save() {
 					Ok(()) => self.show_toast(Icon::Save, format!("Saved “{}”", self.project.name())),
 					Err(error) => {
-						log::error!("Save failed: {error}");
+						tracing::error!("Save failed: {error}");
 						self.show_toast(Icon::Close, "Save failed — see log");
 					}
 				}
@@ -1147,7 +1147,7 @@ impl NadeApp {
 				}
 				self.apply_core_msg(Msg::TogglePlay);
 				self.last_play_tick = self.current_model.preview.is_playing.then_some(self.now);
-				log::debug!("Toggling play/pause: {}", self.current_model.preview.is_playing);
+				tracing::debug!("Toggling play/pause: {}", self.current_model.preview.is_playing);
 			}
 			TransportMessage::GoToStart => self.seek_to(0.0),
 			TransportMessage::GoToEnd => {
@@ -1250,7 +1250,7 @@ impl NadeApp {
 		let project = match Project::open(&path) {
 			Ok(project) => project,
 			Err(error) => {
-				log::error!("Failed to open {}: {error}", path.display());
+				tracing::error!("Failed to open {}: {error}", path.display());
 				self.show_toast(Icon::Close, "Couldn’t open the project");
 				return;
 			}
@@ -1292,7 +1292,7 @@ impl NadeApp {
 		let track_rendered = (0..self.timeline.model.tracks.len())
 			.map(|track| self.timeline.model.is_track_rendered(track))
 			.collect();
-		log::info!("Exporting “{}” to {}", composition.name(), path.display());
+		tracing::info!("Exporting “{}” to {}", composition.name(), path.display());
 		// ネストしたコンポも描けるよう、全コンポのコピーを渡す
 		let library = self
 			.project
@@ -1319,12 +1319,12 @@ impl NadeApp {
 			.unwrap_or_default();
 		match result {
 			Ok(()) => {
-				log::info!("Exported {}", export.path().display());
+				tracing::info!("Exported {}", export.path().display());
 				self.show_toast(Icon::Check, format!("Exported “{name}”"));
 			}
 			Err(_) if export.is_cancelled() => self.show_toast(Icon::Close, "Export cancelled"),
 			Err(error) => {
-				log::error!("Export failed: {error}");
+				tracing::error!("Export failed: {error}");
 				self.show_toast(Icon::Close, "Export failed — see log");
 			}
 		}
@@ -2224,7 +2224,7 @@ impl NadeApp {
 	/// テキストレイヤーを追加する。`area` はエリアテキストのボックス寸法（コンポ px）。
 	fn add_text_layer(&mut self, position: Option<[f32; 2]>, area: Option<[f32; 2]>) {
 		let Some(composition_id) = self.active_composition else {
-			log::debug!("Add object ignored: no composition open");
+			tracing::debug!("Add object ignored: no composition open");
 			return;
 		};
 
@@ -3540,7 +3540,7 @@ impl NadeApp {
 		let info = match info {
 			Ok(info) => info,
 			Err(error) => {
-				log::warn!("Failed to read media {}: {error}", path.display());
+				tracing::warn!("Failed to read media {}: {error}", path.display());
 				self.show_toast(Icon::Close, format!("Couldn’t read “{name}”"));
 				return;
 			}
@@ -3554,11 +3554,11 @@ impl NadeApp {
 					self.asset_browser.expanded_ids.insert(parent_id);
 				}
 				self.asset_browser.selected_id = Some(id);
-				log::info!("Imported media: {} ({info:?})", path.display());
+				tracing::info!("Imported media: {} ({info:?})", path.display());
 				self.show_toast(Icon::Import, format!("Imported “{name}”"));
 			}
 			None => {
-				log::warn!("Unsupported media type: {}", path.display());
+				tracing::warn!("Unsupported media type: {}", path.display());
 				self.show_toast(Icon::Close, "Unsupported media type");
 			}
 		}
@@ -3650,7 +3650,7 @@ impl NadeApp {
 			return;
 		};
 		if !asset.kind().is_media() {
-			log::debug!("Add to timeline ignored for non-media asset");
+			tracing::debug!("Add to timeline ignored for non-media asset");
 			return;
 		}
 		let name = asset.name.clone();
@@ -3706,7 +3706,7 @@ impl NadeApp {
 			instance: instance_id,
 		});
 		self.request_preview_refresh();
-		log::info!("Added `{name}` to timeline at {start_time:.2}s");
+		tracing::info!("Added `{name}` to timeline at {start_time:.2}s");
 		self.show_toast(Icon::Insert, format!("Added “{name}” to the timeline"));
 	}
 
@@ -3745,7 +3745,7 @@ impl NadeApp {
 		let cues = match std::fs::read_to_string(&path) {
 			Ok(text) => nade_typography::parse_srt(&text),
 			Err(error) => {
-				log::error!("Subtitle import failed for {}: {error}", path.display());
+				tracing::error!("Subtitle import failed for {}: {error}", path.display());
 				self.show_toast(Icon::Close, "Could not read the subtitle file");
 				return;
 			}
@@ -3774,7 +3774,7 @@ impl NadeApp {
 			instance: imported.first,
 		});
 		self.request_preview_refresh();
-		log::info!(
+		tracing::info!(
 			"Imported {} subtitle cue(s) from {} as {}",
 			imported.count,
 			path.display(),

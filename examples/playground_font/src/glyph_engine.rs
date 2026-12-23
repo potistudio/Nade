@@ -125,7 +125,7 @@ pub fn print_localized_strings(font_path: &str) -> Option<()> {
 	let font = FontRef::from_index(&font_data, 0)?;
 
 	// Print the font attributes (stretch, weight and style)
-	log::debug!("{}", font.attributes());
+	tracing::debug!("{}", font.attributes());
 
 	// Iterate through the localized strings
 	for string in font.localized_strings() {
@@ -134,7 +134,7 @@ pub fn print_localized_strings(font_path: &str) -> Option<()> {
 	}
 
 	for feature in font.features() {
-		log::info!("Feature: {:?}", feature.action());
+		tracing::info!("Feature: {:?}", feature.action());
 	}
 
 	Some(())

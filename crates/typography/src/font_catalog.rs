@@ -84,7 +84,7 @@ impl FontBytes {
 				mapped: true,
 			}),
 			Err(error) => {
-				log::debug!("Cannot map font {}: {error}; reading it", path.display());
+				tracing::debug!("Cannot map font {}: {error}; reading it", path.display());
 				read_whole_file(&mut file, len).map(Self::from_vec)
 			}
 		}
@@ -438,7 +438,7 @@ impl FontCatalog {
 					continue;
 				}
 				if let Err(error) = db.load_font_file(&file) {
-					log::warn!("Failed to load bundled font {}: {error}", file.display());
+					tracing::warn!("Failed to load bundled font {}: {error}", file.display());
 				}
 			}
 		}
@@ -464,7 +464,7 @@ impl FontCatalog {
 		let default_id = default_id.expect("the embedded default font is a valid font file");
 		let default_font = face_to_resolved(&db, default_id, data_by_id[&default_id].clone(), false)
 			.expect("the embedded default font is in the database");
-		log::debug!(
+		tracing::debug!(
 			"Font catalog ready: {} faces, bundled dir {:?}",
 			db.len(),
 			bundled_dir.as_deref()
@@ -594,7 +594,7 @@ impl FontCatalog {
 		if let Some(font) = self.resolve_family(&spec.family, weight, spec.italic) {
 			return font;
 		}
-		log::debug!("Font family {:?} not found, falling back", spec.family);
+		tracing::debug!("Font family {:?} not found, falling back", spec.family);
 		let fallback = spec
 			.fallback_families
 			.iter()
@@ -822,7 +822,7 @@ impl FontCatalog {
 				});
 			}
 		}
-		log::debug!("Font file {} not found", path.display());
+		tracing::debug!("Font file {} not found", path.display());
 		None
 	}
 
@@ -916,7 +916,7 @@ impl FontCatalog {
 		let data = match FontBytes::from_file(path) {
 			Ok(bytes) => bytes,
 			Err(error) => {
-				log::warn!("Failed to read font {}: {error}", path.display());
+				tracing::warn!("Failed to read font {}: {error}", path.display());
 				return None;
 			}
 		};
@@ -1348,7 +1348,7 @@ mod tests {
 					assert!(glyph.is_some_and(|glyph| glyph != 0), "{ch} resolved to {data:?}");
 					assert_ne!(data.key, catalog.default_font().data.key);
 				}
-				None => log::warn!("No system font covers {ch}; skipping (headless environment?)"),
+				None => tracing::warn!("No system font covers {ch}; skipping (headless environment?)"),
 			}
 		}
 	}

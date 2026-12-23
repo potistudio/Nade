@@ -16,7 +16,6 @@ nade_core.workspace = true
 nade_domain.workspace = true
 nade_effects.workspace = true
 nade_encoder.workspace = true
-log.workspace = true
 nade_media.workspace = true
 nade_text_render.workspace = true
 nade_typography.workspace = true

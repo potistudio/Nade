@@ -64,12 +64,12 @@ impl Capture {
 		let Some(image) =
 			image::RgbaImage::from_raw(screenshot.size.width, screenshot.size.height, screenshot.rgba.to_vec())
 		else {
-			log::error!("devtools: screenshot buffer size mismatch");
+			tracing::error!("devtools: screenshot buffer size mismatch");
 			return;
 		};
 		match image.save(&self.path) {
-			Ok(()) => log::info!("devtools: saved screenshot to {}", self.path.display()),
-			Err(error) => log::error!("devtools: failed to save screenshot: {error}"),
+			Ok(()) => tracing::info!("devtools: saved screenshot to {}", self.path.display()),
+			Err(error) => tracing::error!("devtools: failed to save screenshot: {error}"),
 		}
 	}
 }

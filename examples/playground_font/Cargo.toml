@@ -13,5 +13,5 @@ workspace = true
 eframe = { version = "0.36.2", features = ["wgpu"] }
 egui = { version = "0.36.2", features = ["rayon"] }
 tracing-subscriber.workspace = true
-log.workspace = true
+tracing.workspace = true
 swash = "0.2.10"

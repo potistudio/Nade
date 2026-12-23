@@ -22,17 +22,17 @@ impl AudioEngine {
 	// --- UI向けの操作インターフェース ---
 
 	pub fn play(&self) {
-		log::info!("Engine: Play");
+		tracing::info!("Engine: Play");
 		self.state.set_playing(true);
 	}
 
 	pub fn pause(&self) {
-		log::info!("Engine: Pause");
+		tracing::info!("Engine: Pause");
 		self.state.set_playing(false);
 	}
 
 	pub fn stop(&self) {
-		log::info!("Engine: Stop");
+		tracing::info!("Engine: Stop");
 		self.state.set_playing(false);
 		self.state.set_current_ticks(0);
 	}

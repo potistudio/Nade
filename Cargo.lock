@@ -2975,7 +2975,6 @@ dependencies = [
  "iced",
  "iced_wgpu",
  "image",
- "log",
  "muda",
  "nade_asset_browser",
  "nade_audio",
@@ -3018,9 +3017,9 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "cpal",
- "log",
  "nade_encoder",
  "nade_media",
+ "tracing",
 ]
 
 [[package]]
@@ -3101,17 +3100,17 @@ name = "nade_encoder"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "log",
  "nade_core",
  "nade_media",
+ "tracing",
 ]
 
 [[package]]
 name = "nade_engine"
 version = "0.0.1"
 dependencies = [
- "log",
  "nade_constants",
+ "tracing",
 ]
 
 [[package]]
@@ -3140,8 +3139,8 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "image",
- "log",
  "nade_core",
+ "tracing",
 ]
 
 [[package]]
@@ -3165,8 +3164,8 @@ version = "0.0.1"
 dependencies = [
  "eframe",
  "egui",
- "log",
  "swash",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -3176,7 +3175,6 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "image",
- "log",
  "nade_core",
  "nade_domain",
  "nade_effects",
@@ -3202,9 +3200,9 @@ name = "nade_timeline_panel"
 version = "0.0.1"
 dependencies = [
  "iced",
- "log",
  "nade_constants",
  "nade_core",
+ "tracing",
 ]
 
 [[package]]
@@ -3213,13 +3211,13 @@ version = "0.0.1"
 dependencies = [
  "fontdb",
  "harfrust 0.12.0",
- "log",
  "memmap2",
  "nade_core",
  "nade_effect_model",
  "serde",
  "serde_json",
  "skrifa 0.44.0",
+ "tracing",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",

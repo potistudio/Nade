@@ -37,14 +37,14 @@ fn load_app_icon() -> Option<iced::window::Icon> {
 	let image = match image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png) {
 		Ok(image) => image.into_rgba8(),
 		Err(error) => {
-			log::warn!("failed to decode the app icon: {error}");
+			tracing::warn!("failed to decode the app icon: {error}");
 			return None;
 		}
 	};
 	let (width, height) = image.dimensions();
 
 	iced::window::icon::from_rgba(image.into_raw(), width, height)
-		.inspect_err(|error| log::warn!("invalid app icon: {error}"))
+		.inspect_err(|error| tracing::warn!("invalid app icon: {error}"))
 		.ok()
 }
 

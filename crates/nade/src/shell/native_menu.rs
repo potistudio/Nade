@@ -150,7 +150,7 @@ fn build(entries: &impl Fn(MenuKind) -> Vec<Entry>) -> NativeMenu {
 	window.set_as_windows_menu_for_nsapp();
 
 	menu.init_for_nsapp();
-	log::info!("NativeMenu: installed the macOS menu bar");
+	tracing::info!("NativeMenu: installed the macOS menu bar");
 	NativeMenu { _menu: menu, items }
 }
 
@@ -170,7 +170,7 @@ fn about_credits() -> String {
 /// version, icon, credits and copyright.
 fn show_about_panel() {
 	let Some(mtm) = MainThreadMarker::new() else {
-		log::error!("About: not on the main thread");
+		tracing::error!("About: not on the main thread");
 		return;
 	};
 	let mut keys: Vec<&NSAboutPanelOptionKey> = Vec::new();
@@ -223,13 +223,13 @@ fn about_icon() -> Option<Retained<NSImage>> {
 
 fn append(menu: &Menu, item: &dyn muda::IsMenuItem) {
 	if let Err(error) = menu.append(item) {
-		log::error!("NativeMenu: failed to add a menu: {error}");
+		tracing::error!("NativeMenu: failed to add a menu: {error}");
 	}
 }
 
 fn append_to(submenu: &Submenu, item: &dyn muda::IsMenuItem) {
 	if let Err(error) = submenu.append(item) {
-		log::error!("NativeMenu: failed to add a menu item: {error}");
+		tracing::error!("NativeMenu: failed to add a menu item: {error}");
 	}
 }
 

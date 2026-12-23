@@ -15,4 +15,4 @@ workspace = true
 anyhow.workspace = true
 nade_core.workspace = true
 image = "0.25.10"
-log.workspace = true
+tracing.workspace = true

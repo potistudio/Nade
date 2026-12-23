@@ -94,7 +94,7 @@ impl VideoDecoder {
 			match self.spawn(index) {
 				Ok(stream) => self.stream = Some(stream),
 				Err(error) => {
-					log::warn!("video: {error:#}");
+					tracing::warn!("video: {error:#}");
 					return self.last.as_ref().map(|(_, picture)| Arc::clone(picture));
 				}
 			}

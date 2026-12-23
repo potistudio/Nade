@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
 
 	let options = eframe::NativeOptions { ..Default::default() };
 
-	log::debug!("Print localized strings from the font:");
+	tracing::debug!("Print localized strings from the font:");
 	glyph_engine::print_localized_strings("./assets/fonts/Rubik/Rubik_regular.ttf");
 
 	eframe::run_native(

@@ -59,14 +59,14 @@ impl MasterClock {
 			thread::sleep(sleep_duration);
 		}
 
-		log::debug!("MasterClock thread exited cleanly.");
+		tracing::debug!("MasterClock thread exited cleanly.");
 	}
 }
 
 impl Drop for MasterClock {
 	/// Drops the master clock thread
 	fn drop(&mut self) {
-		log::info!("Dropping MasterClock...");
+		tracing::info!("Dropping MasterClock...");
 
 		// 1. Signal to stop the thread
 		self.is_available.store(false, Ordering::Relaxed);
@@ -76,8 +76,8 @@ impl Drop for MasterClock {
 		// To ensure a clean shutdown, it is recommended to wait for the thread to finish.
 		if let Some(handle) = self.handle.take() {
 			match handle.join() {
-				Ok(_) => log::info!("MasterClock thread joined successfully."),
-				Err(e) => log::error!("MasterClock thread panicked: {:?}", e),
+				Ok(_) => tracing::info!("MasterClock thread joined successfully."),
+				Err(e) => tracing::error!("MasterClock thread panicked: {:?}", e),
 			}
 		}
 	}

@@ -51,7 +51,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 iced = { version = "0.14.0", features = ["advanced", "canvas", "svg"] }
 iced-squircle = "1.0.0"
-log = "0.4.35"
 nade_audio = { path = "crates/audio" }
 nade_constants = { path = "crates/constants" }
 nade_core = { path = "crates/core" }

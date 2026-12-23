@@ -126,7 +126,7 @@ fn load_still(path: &Path) -> Option<Vec<Arc<Picture>>> {
 			Some(vec![Arc::new(picture)])
 		}
 		Err(error) => {
-			log::warn!("media: failed to load {}: {error}", path.display());
+			tracing::warn!("media: failed to load {}: {error}", path.display());
 			None
 		}
 	}
