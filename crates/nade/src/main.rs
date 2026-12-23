@@ -48,18 +48,10 @@ fn load_app_icon() -> Option<iced::window::Icon> {
 		.ok()
 }
 
-/// Entry point of the application (desktop)
-pub fn main() -> iced::Result {
+fn main() -> iced::Result {
+	// Enable logging with a default filter. (The filter will be switched by build profile.)
 	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 	tracing_subscriber::fmt().with_env_filter(filter).init();
-
-	// 入力遅延を避けるため immediate を既定にする。外部指定は優先する。
-	#[allow(unsafe_code)]
-	unsafe {
-		if std::env::var("ICED_PRESENT_MODE").is_err() {
-			std::env::set_var("ICED_PRESENT_MODE", "immediate");
-		}
-	}
 
 	#[cfg(target_os = "macos")]
 	#[allow(unsafe_code)]
@@ -86,6 +78,11 @@ pub fn main() -> iced::Result {
 	};
 
 	iced::application(NadeApp::new, NadeApp::update, NadeApp::view)
+		.settings(iced::Settings {
+			// Disable vsync to avoid input latency.
+			vsync: false,
+			..Default::default()
+		})
 		.subscription(NadeApp::subscription)
 		.theme(nade_constants::style::app_theme())
 		.font(INTER_FONT)
