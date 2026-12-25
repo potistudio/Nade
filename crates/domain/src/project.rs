@@ -438,7 +438,9 @@ impl Project {
 /// 8: assets list the passes of a multi-layer OpenEXR render (`exr_passes`) and layers may show
 ///    one of them (`exr_layer`); older versions refuse these files instead of showing the
 ///    default pass on every such layer.
-const PROJECT_FORMAT: u32 = 8;
+/// 9: compositions store a view transform, look and exposure (`color_view`); older files read
+///    with Standard, and older versions refuse these files instead of showing them untoned.
+const PROJECT_FORMAT: u32 = 9;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;

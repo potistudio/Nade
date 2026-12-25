@@ -1,4 +1,4 @@
-use nade_core::{Affine, CompositionId, NodeId, id::InstanceId};
+use nade_core::{Affine, CompositionId, NodeId, color::ColorView, id::InstanceId};
 
 use crate::instance::{Instance, TransformProperty};
 
@@ -26,8 +26,14 @@ pub struct Composition {
 	/// End time of the composition in seconds
 	end_time: f64,
 
-	/// Background color (linear RGBA, 0..1)
+	/// Background color (sRGB RGBA, 0..1)
 	background: [f32; 4],
+
+	/// How the composition's light is shown and exported (view transform,
+	/// look, exposure). Only the composition being viewed or exported
+	/// applies its own; nested compositions pass their light on as it is.
+	#[serde(default)]
+	color_view: ColorView,
 
 	/// Work area `[start, end]` in seconds (None = whole composition).
 	#[serde(default)]
@@ -56,6 +62,7 @@ impl Composition {
 			start_time: 0.0,
 			end_time: 10.0, // デフォルトの終了時間は10秒
 			background: [0.0, 0.0, 0.0, 1.0],
+			color_view: ColorView::default(),
 			work_area: None,
 			instances: Vec::new(),
 			next_instance_id: 0,
@@ -113,6 +120,15 @@ impl Composition {
 
 	pub fn set_background(&mut self, color: [f32; 4]) {
 		self.background = color.map(|channel| channel.clamp(0.0, 1.0));
+	}
+
+	/// View transform, look and exposure of the composition.
+	pub fn color_view(&self) -> ColorView {
+		self.color_view
+	}
+
+	pub fn set_color_view(&mut self, view: ColorView) {
+		self.color_view = view;
 	}
 
 	/// Range previews loop over and exports render (After Effects' work
