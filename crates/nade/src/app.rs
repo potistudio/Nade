@@ -3231,8 +3231,8 @@ impl App {
 					.add_filter(
 						"Media",
 						&[
-							"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "mov", "mp4", "mkv", "avi",
-							"webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
+							"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr", "mov", "mp4", "mkv",
+							"avi", "webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
 						],
 					)
 					.pick_files()

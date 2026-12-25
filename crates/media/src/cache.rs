@@ -119,27 +119,11 @@ impl MediaCache {
 }
 
 fn load_still(path: &Path) -> Option<Vec<Arc<Picture>>> {
-	match image::open(path) {
-		Ok(image) => {
-			let mut picture = image.into_rgba8();
-			premultiply(&mut picture);
-			Some(vec![Arc::new(picture)])
-		}
+	match crate::decode::decode_still(path) {
+		Ok(picture) => Some(vec![Arc::new(picture)]),
 		Err(error) => {
-			tracing::warn!("media: failed to load {}: {error}", path.display());
+			tracing::warn!("media: failed to load {}: {error:#}", path.display());
 			None
-		}
-	}
-}
-
-fn premultiply(picture: &mut Picture) {
-	for pixel in picture.pixels_mut() {
-		let alpha = u16::from(pixel[3]);
-		if alpha == 255 {
-			continue;
-		}
-		for channel in 0..3 {
-			pixel[channel] = ((u16::from(pixel[channel]) * alpha + 127) / 255) as u8;
 		}
 	}
 }

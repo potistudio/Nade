@@ -14,7 +14,7 @@ impl AssetType {
 	/// Infer a media asset type from a file path extension.
 	pub fn from_path(path: &Path) -> Option<Self> {
 		match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-			"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => Some(Self::Image),
+			"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "exr" => Some(Self::Image),
 			"mov" | "mp4" | "mkv" | "avi" | "webm" | "m4v" => Some(Self::Video),
 			"mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" => Some(Self::Audio),
 			_ => None,

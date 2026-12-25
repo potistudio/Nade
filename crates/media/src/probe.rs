@@ -15,7 +15,7 @@ pub fn is_still_image(path: &Path) -> bool {
 		.is_some_and(|extension| {
 			matches!(
 				extension.as_str(),
-				"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+				"png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "exr"
 			)
 		})
 }
