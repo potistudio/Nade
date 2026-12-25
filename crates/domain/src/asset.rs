@@ -1,3 +1,4 @@
+use nade_core::color::InputColor;
 use nade_core::{AssetId, ImageSequence, MediaInfo};
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,11 @@ pub struct Asset {
 	/// `Beauty.Depth`, …) a layer made from this asset can show.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub exr_passes: Vec<String>,
+	/// How the footage's pixel values are read into the working space
+	/// (After Effects' Interpret Footage). Every layer made from the asset
+	/// follows it.
+	#[serde(default, skip_serializing_if = "InputColor::is_default")]
+	pub color: InputColor,
 }
 
 impl Asset {
@@ -61,6 +67,7 @@ impl Asset {
 			media_info: None,
 			sequence: None,
 			exr_passes: Vec::new(),
+			color: InputColor::default(),
 		}
 	}
 

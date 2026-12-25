@@ -333,12 +333,21 @@ impl Project {
 	//==== History =============================================================
 	/// Copy of every composition, used for undo / redo.
 	pub fn snapshot(&self) -> ProjectSnapshot {
-		ProjectSnapshot(self.compositions.clone())
+		ProjectSnapshot {
+			compositions: self.compositions.clone(),
+			asset_colors: self.assets.iter().map(|asset| (asset.id(), asset.color)).collect(),
+		}
 	}
 
-	/// Restore compositions captured by [`Project::snapshot`].
+	/// Restore the compositions and asset input colors captured by
+	/// [`Project::snapshot`]. Assets added since keep their own settings.
 	pub fn restore(&mut self, snapshot: ProjectSnapshot) {
-		self.compositions = snapshot.0;
+		self.compositions = snapshot.compositions;
+		for (id, color) in snapshot.asset_colors {
+			if let Some(asset) = self.asset_mut(id) {
+				asset.color = color;
+			}
+		}
 	}
 
 	//==== Update Method =======================================================
@@ -440,7 +449,10 @@ impl Project {
 ///    default pass on every such layer.
 /// 9: compositions store a view transform, look and exposure (`color_view`); older files read
 ///    with Standard, and older versions refuse these files instead of showing them untoned.
-const PROJECT_FORMAT: u32 = 9;
+/// 10: assets may say how their footage is read (`color`: input color space and view); older
+///    files read every asset as Auto, and older versions refuse these files instead of showing
+///    such footage in the wrong colors.
+const PROJECT_FORMAT: u32 = 10;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
@@ -488,9 +500,13 @@ struct ProjectFile {
 	next_ids: Option<NextIds>,
 }
 
-/// Editable state of a project at one point in time.
+/// Editable state of a project at one point in time: its compositions and
+/// how each asset's footage is read.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProjectSnapshot(HashMap<CompositionId, Composition>);
+pub struct ProjectSnapshot {
+	compositions: HashMap<CompositionId, Composition>,
+	asset_colors: Vec<(AssetId, nade_core::color::InputColor)>,
+}
 
 impl Default for Project {
 	fn default() -> Self {
