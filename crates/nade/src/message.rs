@@ -162,4 +162,7 @@ pub enum Message {
 	/// デバッグ用: 選択中のアセットを開いて、そのパスの行を選ぶ
 	#[cfg(debug_assertions)]
 	DevSelectPass(usize),
+	/// デバッグ用: 名前のコンポかレイヤーを選ぶ
+	#[cfg(debug_assertions)]
+	DevSelect(String),
 }

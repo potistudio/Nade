@@ -77,7 +77,7 @@ impl Capture {
 }
 
 /// Messages that stage the UI described by `NADE_SCREENSHOT_SCENE`.
-pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) -> Vec<Message> {
+pub fn scene_messages() -> Vec<Message> {
 	use nade_panel_system::PanelSystemMessage;
 
 	let Ok(scene) = std::env::var("NADE_SCREENSHOT_SCENE") else {
@@ -90,10 +90,8 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 		.flat_map(|(key, value)| -> Vec<Message> {
 			let value = value.trim();
 			match key.trim() {
-				"select" => select_layer(value)
-					.map(|message| Message::PanelSystem(PanelSystemMessage::AppMessage(message)))
-					.into_iter()
-					.collect(),
+				// 名前は届いた時点のプロジェクトで引く（open= で開いたあとのレイヤーも選べる）
+				"select" => vec![Message::DevSelect(value.to_string())],
 				"workspace" => Workspace::ALL
 					.into_iter()
 					.find(|workspace| workspace.label().eq_ignore_ascii_case(value))

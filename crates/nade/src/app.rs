@@ -241,30 +241,33 @@ impl App {
 	/// `NADE_SCREENSHOT_SCENE` で指定された UI 状態を再現する
 	#[cfg(debug_assertions)]
 	fn dev_scene(&self) -> Task<Message> {
+		Task::batch(crate::devtools::scene_messages().into_iter().map(Task::done))
+	}
+
+	/// The selection of the composition or layer called `name`.
+	#[cfg(debug_assertions)]
+	fn dev_selection(&self, name: &str) -> Option<AppPanelMessage> {
 		let project = &self.project;
-		let scene = crate::devtools::scene_messages(|name| {
-			// コンポ名ならコンポを選択
-			if let Some(composition) = project
-				.compositions()
-				.into_iter()
-				.find(|id| project.composition(id).is_some_and(|comp| comp.name() == name))
-			{
-				return Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
-					ObjectId::Composition(composition),
-				)));
-			}
-			project.compositions().into_iter().find_map(|composition| {
-				let instance = project
-					.composition(&composition)?
-					.all_objects()
-					.find(|instance| instance.name() == name)?
-					.id();
-				Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
-					ObjectId::Instance { composition, instance },
-				)))
-			})
-		});
-		Task::batch(scene.into_iter().map(Task::done))
+		// コンポ名ならコンポを選択
+		if let Some(composition) = project
+			.compositions()
+			.into_iter()
+			.find(|id| project.composition(id).is_some_and(|comp| comp.name() == name))
+		{
+			return Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
+				ObjectId::Composition(composition),
+			)));
+		}
+		project.compositions().into_iter().find_map(|composition| {
+			let instance = project
+				.composition(&composition)?
+				.all_objects()
+				.find(|instance| instance.name() == name)?
+				.id();
+			Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
+				ObjectId::Instance { composition, instance },
+			)))
+		})
 	}
 
 	fn create_sample_project() -> (Project, CompositionId, AssetId) {
@@ -627,6 +630,17 @@ impl App {
 				}
 				Task::none()
 			}
+
+			#[cfg(debug_assertions)]
+			Message::DevSelect(name) => match self.dev_selection(&name) {
+				Some(selection) => self.update(Message::PanelSystem(
+					nade_panel_system::PanelSystemMessage::AppMessage(selection),
+				)),
+				None => {
+					tracing::warn!("devtools: nothing is called “{name}”");
+					Task::none()
+				}
+			},
 
 			#[cfg(debug_assertions)]
 			Message::DevScreenshot(screenshot) => {
