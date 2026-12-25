@@ -7,7 +7,8 @@
 //! pictures and sound go through the FFmpeg command line tools (`ffprobe` /
 //! `ffmpeg`), which are looked up on `PATH` and in the usual install
 //! locations. Footage enters the cache already read as its asset's input
-//! color says.
+//! color says, and is read again once its file changes on disk (see
+//! [`refresh`]).
 
 mod cache;
 mod decode;
@@ -16,6 +17,7 @@ mod frames;
 mod interpret;
 mod picture;
 mod probe;
+mod revision;
 mod sequence;
 mod tools;
 mod video;
@@ -25,6 +27,7 @@ pub use decode::decode_still;
 pub use exr::passes as exr_passes;
 pub use picture::{LinearImage, Picture};
 pub use probe::{is_still_image, probe};
+pub use revision::{refresh, refresh_all, reload_all};
 pub use sequence::{ImportSource, ProbedSource, group_imports, probe_source};
 pub use tools::{ffmpeg_path, ffprobe_path};
 pub use video::VideoDecoder;

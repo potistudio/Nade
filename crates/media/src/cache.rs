@@ -39,18 +39,24 @@ fn level_size(width: u32, height: u32, level: u32) -> (u32, u32) {
 struct VideoSlot {
 	decoder: VideoDecoder,
 	level: u32,
+	/// Revision of the file the decoder reads.
+	revision: u64,
 	last_used: u64,
 	/// Last decoded frame and that frame read as the input color says.
 	interpreted: Option<(Arc<Picture>, InputColorKey, Arc<Picture>)>,
 }
 
-/// Mip chain of a premultiplied still (`None` when the file failed to load).
-type StillChain = Option<Vec<Arc<Picture>>>;
+/// Mip chain of a premultiplied still (`None` when the file failed to load),
+/// and the revision of the file it was read from.
+struct StillChain {
+	revision: u64,
+	chain: Option<Vec<Arc<Picture>>>,
+}
 
 /// Decoded footage shared by consecutive renders on one thread.
 pub struct MediaCache {
 	/// Mip chains of premultiplied stills by file, OpenEXR layer and input
-	/// color. `None` when the file failed to load.
+	/// color.
 	stills: HashMap<(PathBuf, Option<String>, InputColorKey), StillChain>,
 	frames: FrameCache,
 	videos: HashMap<(PathBuf, u64), VideoSlot>,
@@ -83,11 +89,15 @@ impl MediaCache {
 		color: &InputColor,
 		scale: f32,
 	) -> Option<Arc<Picture>> {
-		let chain = self
+		let still = self
 			.stills
 			.entry((path.to_path_buf(), exr_layer.map(str::to_owned), color.key()))
-			.or_insert_with(|| load_still(path, exr_layer, color))
-			.as_mut()?;
+			.or_insert_with(|| load_still(path, exr_layer, color));
+		// ディスク上で変わっていたら読み直す
+		if still.revision != crate::revision::revision(path) {
+			*still = load_still(path, exr_layer, color);
+		}
+		let chain = still.chain.as_mut()?;
 		let level = mip_level(scale) as usize;
 		while chain.len() <= level {
 			let previous = chain.last().expect("chain starts with the full picture");
@@ -132,28 +142,31 @@ impl MediaCache {
 		}
 		let level = mip_level(scale);
 		let renders = self.renders;
-		let slot = self
-			.videos
-			.entry((path.to_path_buf(), key))
-			.or_insert_with(|| VideoSlot {
-				decoder: VideoDecoder::new(
-					path,
-					info.fps.unwrap_or(30.0),
-					info.duration,
-					level_size(info.width, info.height, level),
-				),
-				level,
-				last_used: renders,
-				interpreted: None,
-			});
-		if slot.level != level {
-			slot.decoder = VideoDecoder::new(
+		let decoder = || {
+			let revision = crate::revision::note_read(path);
+			let decoder = VideoDecoder::new(
 				path,
 				info.fps.unwrap_or(30.0),
 				info.duration,
 				level_size(info.width, info.height, level),
 			);
+			(decoder, revision)
+		};
+		let slot = self.videos.entry((path.to_path_buf(), key)).or_insert_with(|| {
+			let (decoder, revision) = decoder();
+			VideoSlot {
+				decoder,
+				level,
+				revision,
+				last_used: renders,
+				interpreted: None,
+			}
+		});
+		// 解像度が変わったか、ファイルが書き換わったら開き直す
+		if slot.level != level || slot.revision != crate::revision::revision(path) {
+			(slot.decoder, slot.revision) = decoder();
 			slot.level = level;
+			slot.interpreted = None;
 		}
 		slot.last_used = renders;
 		let frame = slot.decoder.frame_at(source_time)?;
@@ -182,14 +195,16 @@ impl MediaCache {
 	}
 }
 
-fn load_still(path: &Path, exr_layer: Option<&str>, color: &InputColor) -> Option<Vec<Arc<Picture>>> {
-	match crate::decode::decode_still(path, exr_layer) {
+fn load_still(path: &Path, exr_layer: Option<&str>, color: &InputColor) -> StillChain {
+	let revision = crate::revision::note_read(path);
+	let chain = match crate::decode::decode_still(path, exr_layer) {
 		Ok(picture) => Some(vec![Arc::new(crate::interpret::interpret(picture, color, exr_layer))]),
 		Err(error) => {
 			tracing::warn!("media: failed to load {}: {error:#}", path.display());
 			None
 		}
-	}
+	};
+	StillChain { revision, chain }
 }
 
 #[cfg(test)]
@@ -236,6 +251,35 @@ mod tests {
 				.still(&dir.join("missing.png"), None, &InputColor::default(), 1.0)
 				.is_none()
 		);
+	}
+
+	#[test]
+	fn stills_changed_on_disk_are_read_again() {
+		let dir = std::env::temp_dir().join(format!("nade-media-still-changed-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("frame.png");
+		let red = |cache: &mut MediaCache| {
+			let picture = cache
+				.still(&path, None, &InputColor::default(), 1.0)
+				.expect("png loads");
+			let Picture::Srgb8(image) = &*picture else {
+				panic!("8-bit footage stays sRGB");
+			};
+			image.get_pixel(0, 0).0[0]
+		};
+		image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 0, 0, 255]))
+			.save(&path)
+			.unwrap();
+		let mut cache = MediaCache::new();
+		assert_eq!(red(&mut cache), 10);
+
+		// 書き出し直し（大きさも変えて、更新時刻の粒度によらず変わったと分かるようにする）
+		image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 0, 0, 255]))
+			.save(&path)
+			.unwrap();
+		assert_eq!(red(&mut cache), 10, "kept until the change is noticed");
+		assert!(crate::refresh([path.as_path()]));
+		assert_eq!(red(&mut cache), 20);
 	}
 
 	#[test]

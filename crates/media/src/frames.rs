@@ -2,7 +2,8 @@
 //!
 //! Frames are kept by file within a memory budget (least recently used ones
 //! go first). While a layer plays forward, the next frames are decoded on the
-//! rayon pool so playback does not wait on PNG/EXR decoding.
+//! rayon pool so playback does not wait on PNG/EXR decoding. A frame whose
+//! file changed on disk is decoded again.
 
 use nade_core::ImageSequence;
 use nade_core::color::{InputColor, InputColorKey};
@@ -22,8 +23,9 @@ const PREFETCH_FRAMES: i64 = 6;
 /// Largest step between two requests still treated as forward playback.
 const MAX_PLAY_STEP: i64 = 2;
 
-/// Full-size frame, filled once by whichever thread decodes it first.
-type Slot = Arc<OnceLock<Option<Arc<Picture>>>>;
+/// Full-size frame (`None` when it failed to load) and the revision of the
+/// file it was read from, filled once by whichever thread decodes it first.
+type Slot = Arc<OnceLock<(u64, Option<Arc<Picture>>)>>;
 /// Frame file, the OpenEXR layer read from it and how it is interpreted.
 type FrameKey = (PathBuf, Option<String>, InputColorKey);
 
@@ -36,7 +38,7 @@ struct Entry {
 
 impl Entry {
 	fn bytes(&self) -> usize {
-		let full = self.slot.get().and_then(Option::as_ref);
+		let full = self.slot.get().and_then(|(_, picture)| picture.as_ref());
 		full.into_iter()
 			.chain(&self.mips)
 			.map(|picture| picture.byte_size())
@@ -86,13 +88,14 @@ impl FrameCache {
 			color.key(),
 		);
 		let slot = self.touch(&file);
-		let full = slot.get_or_init(|| decode(&file, color)).clone()?;
+		let full = slot.get_or_init(|| decode(&file, color)).1.clone()?;
 		let picture = self.level(&file, full, mip_level(scale) as usize);
 		self.evict();
 		Some(picture)
 	}
 
-	/// Slot of `file`, marked as just used.
+	/// Slot of `file`, marked as just used. A frame read before its file
+	/// changed on disk is dropped for an empty slot.
 	fn touch(&mut self, file: &FrameKey) -> Slot {
 		let clock = self.clock;
 		let entry = self.entries.entry(file.clone()).or_insert_with(|| Entry {
@@ -100,6 +103,14 @@ impl FrameCache {
 			mips: Vec::new(),
 			last_used: clock,
 		});
+		if entry
+			.slot
+			.get()
+			.is_some_and(|(revision, _)| *revision != crate::revision::revision(&file.0))
+		{
+			entry.slot = Slot::default();
+			entry.mips.clear();
+		}
 		entry.last_used = clock;
 		Arc::clone(&entry.slot)
 	}
@@ -172,15 +183,17 @@ impl FrameCache {
 	}
 }
 
-fn decode((path, exr_layer, _): &FrameKey, color: &InputColor) -> Option<Arc<Picture>> {
+fn decode((path, exr_layer, _): &FrameKey, color: &InputColor) -> (u64, Option<Arc<Picture>>) {
 	let exr_layer = exr_layer.as_deref();
-	match crate::decode::decode_still(path, exr_layer) {
+	let revision = crate::revision::note_read(path);
+	let picture = match crate::decode::decode_still(path, exr_layer) {
 		Ok(picture) => Some(Arc::new(crate::interpret::interpret(picture, color, exr_layer))),
 		Err(error) => {
 			tracing::warn!("media: failed to load sequence frame {}: {error:#}", path.display());
 			None
 		}
-	}
+	};
+	(revision, picture)
 }
 
 #[cfg(test)]
@@ -257,13 +270,30 @@ mod tests {
 		cache.frame(&sequence, None, &InputColor::default(), 7, 1, 1.0);
 		// 2 の次に見えるのは 4（3 は欠けている）
 		let ahead = Arc::clone(&cache.entries[&(sequence.path(4), None, InputColorKey::default())].slot);
-		let picture = ahead.wait().clone().expect("prefetched frame decodes");
+		let picture = ahead.wait().1.clone().expect("prefetched frame decodes");
 		assert_eq!(red(&picture), 4);
 		assert!(
 			!cache
 				.entries
 				.contains_key(&(sequence.path(3), None, InputColorKey::default()))
 		);
+	}
+
+	#[test]
+	fn frames_changed_on_disk_are_decoded_again() {
+		let sequence = sequence_on_disk("changed");
+		let mut cache = FrameCache::new();
+		let shown = |cache: &mut FrameCache| {
+			red(&cache
+				.frame(&sequence, None, &InputColor::default(), 1, 0, 1.0)
+				.expect("frame decodes"))
+		};
+		assert_eq!(shown(&mut cache), 1);
+		image::RgbaImage::from_pixel(8, 4, image::Rgba([9, 0, 0, 255]))
+			.save(sequence.path(1))
+			.unwrap();
+		assert!(crate::refresh([sequence.path(1).as_path()]));
+		assert_eq!(shown(&mut cache), 9);
 	}
 
 	#[test]
