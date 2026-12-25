@@ -5,7 +5,8 @@
 //! screenshots. `NADE_SCREENSHOT_SCENE` stages the UI first, e.g.
 //! `select=Title;workspace=graph;tool=t;time=1.5;loop=1;play=1;menu=2;tab=2:1;addtab=2`
 //! (`tab=AREA:INDEX` clicks a header tab, `addtab=AREA` opens the new-tab menu).
-//! Media can be staged too: `import=/path/clip.mp4;add=1;solid=1;export=/tmp/out.mp4`, and edits
+//! Media can be staged too: `import=/path/clip.mp4;add=1;solid=1;export=/tmp/out.mp4` (`import=a.png|b.png`
+//! imports files together, as when they are picked at once), and edits
 //! run with `edit=split` (`undo`, `redo`, `duplicate`, `copy`, `cut`, `paste`, `delete`, `precompose`, `work-start`, `work-end`, `move-in`,
 //! `move-out`, `trim-in`, `trim-out`, `ease`). Menus open with `menubar=edit` or
 //! `context=640,400` (window coordinates). Import feedback stages with
