@@ -8,6 +8,7 @@ pub use core::{
 };
 pub mod affine;
 pub mod bitdepth;
+pub mod color;
 pub mod media;
 pub mod sample_rate;
 

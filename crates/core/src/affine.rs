@@ -162,11 +162,14 @@ impl BlendMode {
 	}
 
 	/// Blend one straight (non-premultiplied) channel: `backdrop` below, `source` above.
+	///
+	/// Channels are scene-linear light and may exceed 1 (Add, for one, sums
+	/// render passes without clipping).
 	#[inline]
 	pub fn channel(self, backdrop: f32, source: f32) -> f32 {
 		match self {
 			Self::Normal => source,
-			Self::Add => (backdrop + source).min(1.0),
+			Self::Add => backdrop + source,
 			Self::Screen => backdrop + source - backdrop * source,
 			Self::Multiply => backdrop * source,
 			Self::Overlay => {
@@ -219,7 +222,7 @@ mod tests {
 	fn blend_modes() {
 		assert_eq!(BlendMode::Multiply.channel(0.5, 0.5), 0.25);
 		assert_eq!(BlendMode::Screen.channel(0.5, 0.5), 0.75);
-		assert_eq!(BlendMode::Add.channel(0.75, 0.5), 1.0);
+		assert_eq!(BlendMode::Add.channel(0.75, 0.5), 1.25);
 		assert_eq!(BlendMode::Difference.channel(0.25, 1.0), 0.75);
 	}
 }
