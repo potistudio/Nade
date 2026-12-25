@@ -42,10 +42,14 @@ struct VideoSlot {
 	last_used: u64,
 }
 
+/// Mip chain of a premultiplied still (`None` when the file failed to load).
+type StillChain = Option<Vec<Arc<Picture>>>;
+
 /// Decoded footage shared by consecutive renders on one thread.
 pub struct MediaCache {
-	/// Mip chains of premultiplied stills. `None` when the file failed to load.
-	stills: HashMap<PathBuf, Option<Vec<Arc<Picture>>>>,
+	/// Mip chains of premultiplied stills by file and OpenEXR layer. `None`
+	/// when the file failed to load.
+	stills: HashMap<(PathBuf, Option<String>), StillChain>,
 	frames: FrameCache,
 	videos: HashMap<(PathBuf, u64), VideoSlot>,
 	renders: u64,
@@ -68,11 +72,12 @@ impl MediaCache {
 	}
 
 	/// Premultiplied still picture suitable for drawing at `scale`.
-	pub fn still(&mut self, path: &Path, scale: f32) -> Option<Arc<Picture>> {
+	/// `exr_layer` picks the OpenEXR layer to read (`None` for the default one).
+	pub fn still(&mut self, path: &Path, exr_layer: Option<&str>, scale: f32) -> Option<Arc<Picture>> {
 		let chain = self
 			.stills
-			.entry(path.to_path_buf())
-			.or_insert_with(|| load_still(path))
+			.entry((path.to_path_buf(), exr_layer.map(str::to_owned)))
+			.or_insert_with(|| load_still(path, exr_layer))
 			.as_mut()?;
 		let level = mip_level(scale) as usize;
 		while chain.len() <= level {
@@ -92,11 +97,12 @@ impl MediaCache {
 	pub fn sequence_frame(
 		&mut self,
 		sequence: &ImageSequence,
+		exr_layer: Option<&str>,
 		key: u64,
 		index: i64,
 		scale: f32,
 	) -> Option<Arc<Picture>> {
-		self.frames.frame(sequence, key, index, scale)
+		self.frames.frame(sequence, exr_layer, key, index, scale)
 	}
 
 	/// Video frame at `source_time` for the layer identified by `key`, decoded
@@ -149,8 +155,8 @@ impl MediaCache {
 	}
 }
 
-fn load_still(path: &Path) -> Option<Vec<Arc<Picture>>> {
-	match crate::decode::decode_still(path) {
+fn load_still(path: &Path, exr_layer: Option<&str>) -> Option<Vec<Arc<Picture>>> {
+	match crate::decode::decode_still(path, exr_layer) {
 		Ok(picture) => Some(vec![Arc::new(picture)]),
 		Err(error) => {
 			tracing::warn!("media: failed to load {}: {error:#}", path.display());
@@ -183,11 +189,11 @@ mod tests {
 			.unwrap();
 
 		let mut cache = MediaCache::new();
-		let full = cache.still(&path, 1.0).expect("png loads");
+		let full = cache.still(&path, None, 1.0).expect("png loads");
 		assert_eq!(full.dimensions(), (8, 4));
 		assert_eq!(full.get_pixel(0, 0).0, [100, 50, 0, 128]);
-		assert_eq!(cache.still(&path, 0.25).expect("mip").dimensions(), (2, 1));
-		assert!(cache.still(&dir.join("missing.png"), 1.0).is_none());
+		assert_eq!(cache.still(&path, None, 0.25).expect("mip").dimensions(), (2, 1));
+		assert!(cache.still(&dir.join("missing.png"), None, 1.0).is_none());
 	}
 
 	#[test]

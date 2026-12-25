@@ -13,10 +13,12 @@ const SRGB_TABLE_SIZE: usize = 16384;
 /// Premultiplied 8-bit picture of the still at `path`.
 ///
 /// Float images (OpenEXR) hold premultiplied scene-linear light: they are
-/// converted to sRGB and values above 1 are clipped.
-pub fn decode_still(path: &Path) -> Result<Picture> {
+/// converted to sRGB and values above 1 are clipped. `exr_layer` names the
+/// OpenEXR layer to read (see [`crate::exr_view_layers`]); other formats
+/// ignore it.
+pub fn decode_still(path: &Path, exr_layer: Option<&str>) -> Result<Picture> {
 	if is_exr(path) {
-		return crate::exr::decode(path);
+		return crate::exr::decode(path, exr_layer);
 	}
 	let image = image::open(path).with_context(|| format!("decoding {}", path.display()))?;
 	Ok(match image {
@@ -53,7 +55,7 @@ pub(crate) fn still_dimensions(path: &Path) -> Result<(u32, u32)> {
 	image::image_dimensions(path).with_context(|| format!("reading image header of {}", path.display()))
 }
 
-fn is_exr(path: &Path) -> bool {
+pub(crate) fn is_exr(path: &Path) -> bool {
 	path.extension()
 		.is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
 }
@@ -144,7 +146,7 @@ mod tests {
 		image::Rgba32FImage::from_pixel(4, 2, image::Rgba([0.2158, 0.2158, 0.2158, 1.0]))
 			.save(&exr)
 			.unwrap();
-		let picture = decode_still(&exr).expect("exr decodes");
+		let picture = decode_still(&exr, None).expect("exr decodes");
 		assert_eq!(picture.dimensions(), (4, 2));
 		assert_eq!(picture.get_pixel(0, 0).0, [128, 128, 128, 255]);
 
@@ -152,7 +154,7 @@ mod tests {
 		image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 100, 0, 128]))
 			.save(&png)
 			.unwrap();
-		assert_eq!(decode_still(&png).unwrap().get_pixel(0, 0).0, [100, 50, 0, 128]);
-		assert!(decode_still(&dir.join("missing.png")).is_err());
+		assert_eq!(decode_still(&png, None).unwrap().get_pixel(0, 0).0, [100, 50, 0, 128]);
+		assert!(decode_still(&dir.join("missing.png"), None).is_err());
 	}
 }

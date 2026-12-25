@@ -45,12 +45,17 @@ pub enum LayerKind {
 	Text(Box<EvaluatedText>),
 	/// Solid rectangle of `size` composition pixels.
 	Solid { size: [f32; 2], color: [f32; 4] },
-	/// Still image file.
-	Still { path: PathBuf, size: [f32; 2] },
+	/// Still image file (`exr_layer`: the OpenEXR layer to show, if not the default one).
+	Still {
+		path: PathBuf,
+		exr_layer: Option<String>,
+		size: [f32; 2],
+	},
 	/// Frame at the 0-based `index` of an image sequence. `key` separates
 	/// layers so each follows its own playback for decoding ahead.
 	Sequence {
 		sequence: ImageSequence,
+		exr_layer: Option<String>,
 		key: u64,
 		index: i64,
 		size: [f32; 2],
@@ -222,6 +227,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 			MediaKind::Audio => return None,
 			MediaKind::Image => LayerKind::Still {
 				path: source.path.clone(),
+				exr_layer: source.exr_layer.clone(),
 				size: source.size(),
 			},
 			MediaKind::ImageSequence => {
@@ -230,6 +236,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 				let source_time = f64::from(instance.source_time_at(time));
 				LayerKind::Sequence {
 					sequence,
+					exr_layer: source.exr_layer.clone(),
 					key: layer_key(composition, instance),
 					// 動画と同じく、境界ちょうどの時刻は次のフレームとみなす
 					index: (source_time * f64::from(fps) + 1e-3).floor() as i64,
@@ -238,6 +245,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 			}
 			MediaKind::Video if !source.info.is_moving() => LayerKind::Still {
 				path: source.path.clone(),
+				exr_layer: None,
 				size: source.size(),
 			},
 			MediaKind::Video => LayerKind::Video {

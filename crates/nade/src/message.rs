@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use crate::panel_content::PanelContent;
 use crate::workspace::Workspace;
-use nade_core::{FrameData, MediaInfo};
-use nade_media::ImportSource;
+use nade_core::FrameData;
+use nade_media::{ImportSource, ProbedSource};
 
 pub use nade_asset_browser::AssetBrowserMessage;
 use nade_asset_browser::ImportTicket;
@@ -131,11 +131,11 @@ pub enum Message {
 	/// 書き出し先が選ばれた（キャンセル時は None）
 	ExportTo(Option<PathBuf>),
 	/// プローブ済みのメディアを選択中の取り込み先へ追加する（開発ツール用の同期経路）
-	MediaImported(Vec<(ImportSource, Result<MediaInfo, String>)>),
+	MediaImported(Vec<(ImportSource, Result<ProbedSource, String>)>),
 	/// ファイルダイアログでメディアが選ばれた（キャンセル時は空）
 	MediaPicked(Vec<PathBuf>),
 	/// 取り込み中のファイル（連番は先頭フレーム）のプローブが終わった
-	MediaProbed(ImportTicket, ImportSource, Result<MediaInfo, String>),
+	MediaProbed(ImportTicket, Box<(ImportSource, Result<ProbedSource, String>)>),
 	/// ウィンドウへファイルがドロップされた（.nade は開き、他は読み込む）
 	FileDropped(PathBuf),
 	/// 続けてドロップされたファイルが出揃った（まとめて読み込み、連番を 1 つにする）

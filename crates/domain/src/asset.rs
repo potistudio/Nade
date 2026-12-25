@@ -43,6 +43,10 @@ pub struct Asset {
 	/// Frames of an image sequence asset (`source_path` is its first frame).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub sequence: Option<ImageSequence>,
+	/// OpenEXR layer shown from a multi-layer render (`Beauty.Combined`);
+	/// `None` shows the file's default layer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exr_layer: Option<String>,
 }
 
 impl Asset {
@@ -56,6 +60,7 @@ impl Asset {
 			source_path: None,
 			media_info: None,
 			sequence: None,
+			exr_layer: None,
 		}
 	}
 

@@ -202,6 +202,9 @@ pub struct MediaSource {
 	/// Frames of an image sequence.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub sequence: Option<ImageSequence>,
+	/// OpenEXR layer shown from a multi-layer render (`None`: the default one).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exr_layer: Option<String>,
 }
 
 impl MediaSource {
@@ -221,6 +224,7 @@ impl MediaSource {
 				..info
 			},
 			sequence: Some(sequence),
+			exr_layer: None,
 		}
 	}
 

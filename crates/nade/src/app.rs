@@ -33,13 +33,11 @@ use nade_timeline_panel::{DropPreview, TimelineClip, TimelineMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nade_core::{
-	AssetId, CompositionId, CoreEffect, FrameData, ImageSequence, InstanceId, MediaInfo, Model, Msg, update,
-};
+use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, Model, Msg, update};
 use nade_domain::{
 	AssetType, Instance, InstanceContent, MediaKind, MediaSource, Project, TransformAnimation, TransformProperty,
 };
-use nade_media::ImportSource;
+use nade_media::{ImportSource, ProbedSource};
 use nade_renderer::Scene;
 use nade_typography::{BoxMode, Caret, OverflowMode};
 
@@ -668,7 +666,8 @@ impl App {
 
 			Message::MediaPicked(paths) => self.start_imports(paths),
 
-			Message::MediaProbed(ticket, source, info) => {
+			Message::MediaProbed(ticket, probed) => {
+				let (source, info) = *probed;
 				// 別のプロジェクトを開いた後に届いた結果は捨てる
 				if let Some(pending) = self.asset_browser.finish_import(ticket) {
 					self.import_source(source, info, pending.parent);
@@ -3320,13 +3319,13 @@ impl App {
 				let info = nade_media::probe_source(&source).map_err(|error| format!("{error:#}"));
 				(source, info)
 			},
-			move |(source, info)| Message::MediaProbed(ticket, source, info),
+			move |probed| Message::MediaProbed(ticket, Box::new(probed)),
 		)
 	}
 
-	fn import_source(&mut self, source: ImportSource, info: Result<MediaInfo, String>, parent: Option<AssetId>) {
-		let info = match info {
-			Ok(info) => info,
+	fn import_source(&mut self, source: ImportSource, probed: Result<ProbedSource, String>, parent: Option<AssetId>) {
+		let ProbedSource { info, view_layers } = match probed {
+			Ok(probed) => probed,
 			Err(error) => {
 				tracing::warn!("Failed to read media {}: {error}", source.probe_path().display());
 				// ログを見られない環境でも原因が分かるよう、根本の理由を添える
@@ -3338,28 +3337,61 @@ impl App {
 				return;
 			}
 		};
-		match source {
-			ImportSource::File(path) => self.import_media_path(path, info, parent),
-			ImportSource::Sequence(sequence) => self.import_sequence(sequence, info, parent),
-		}
-	}
-
-	fn import_sequence(&mut self, sequence: ImageSequence, info: MediaInfo, parent: Option<AssetId>) {
-		let name = sequence.base_name();
-		let (frames, missing) = (sequence.frame_count(), sequence.missing_count());
-		let pattern = ImportSource::Sequence(sequence.clone()).display_name();
-		let id = self.project.import_sequence(sequence, parent);
-		if let Some(asset) = self.project.asset_mut(id) {
-			asset.media_info = Some(info);
-		}
-		self.reveal_imported(id, parent);
-		tracing::info!("Imported image sequence: {pattern} ({frames} frames, {missing} missing, {info:?})");
-		if missing > 0 {
-			let noun = if missing == 1 { "frame" } else { "frames" };
-			self.show_toast(Icon::Import, format!("Imported “{name}” · {missing} {noun} missing"));
+		// マルチレイヤー EXR はビューレイヤーごとに別のアセットにする
+		let layers: Vec<Option<String>> = if view_layers.is_empty() {
+			vec![None]
 		} else {
-			self.show_toast(Icon::Import, format!("Imported “{name}” · {frames} frames"));
+			view_layers.into_iter().map(Some).collect()
+		};
+		let mut imported = Vec::new();
+		for layer in &layers {
+			let id = match &source {
+				ImportSource::File(path) => self.project.import_media(path, parent),
+				ImportSource::Sequence(sequence) => Some(self.project.import_sequence(sequence.clone(), parent)),
+			};
+			let Some(id) = id else {
+				tracing::warn!("Unsupported media type: {}", source.probe_path().display());
+				self.show_toast(Icon::Close, "Unsupported media type");
+				return;
+			};
+			if let Some(asset) = self.project.asset_mut(id) {
+				asset.media_info = Some(info);
+				if let Some(layer) = layer {
+					asset.name = format!("{} {}", asset.name, nade_media::view_layer_name(layer));
+					asset.exr_layer = Some(layer.clone());
+				}
+			}
+			imported.push(id);
 		}
+		if let Some(&first) = imported.first() {
+			self.reveal_imported(first, parent);
+		}
+
+		let mut details = Vec::new();
+		if layers.len() > 1 {
+			details.push(format!("{} view layers", layers.len()));
+		}
+		let name = match &source {
+			ImportSource::File(path) => path
+				.file_name()
+				.map(|name| name.to_string_lossy().into_owned())
+				.unwrap_or_default(),
+			ImportSource::Sequence(sequence) => {
+				let missing = sequence.missing_count();
+				details.push(match missing {
+					0 => format!("{} frames", sequence.frame_count()),
+					1 => "1 frame missing".to_string(),
+					missing => format!("{missing} frames missing"),
+				});
+				sequence.base_name()
+			}
+		};
+		tracing::info!(
+			"Imported media: {} ({info:?}, layers {layers:?})",
+			source.display_name()
+		);
+		let details: String = details.iter().map(|detail| format!(" · {detail}")).collect();
+		self.show_toast(Icon::Import, format!("Imported “{name}”{details}"));
 	}
 
 	/// Selects a newly imported asset and opens its folder.
@@ -3368,27 +3400,6 @@ impl App {
 			self.asset_browser.expanded_ids.insert(parent_id);
 		}
 		self.asset_browser.selected_id = Some(id);
-	}
-
-	fn import_media_path(&mut self, path: PathBuf, info: MediaInfo, parent: Option<AssetId>) {
-		let name = path
-			.file_name()
-			.map(|name| name.to_string_lossy().into_owned())
-			.unwrap_or_default();
-		match self.project.import_media(&path, parent) {
-			Some(id) => {
-				if let Some(asset) = self.project.asset_mut(id) {
-					asset.media_info = Some(info);
-				}
-				self.reveal_imported(id, parent);
-				tracing::info!("Imported media: {} ({info:?})", path.display());
-				self.show_toast(Icon::Import, format!("Imported “{name}”"));
-			}
-			None => {
-				tracing::warn!("Unsupported media type: {}", path.display());
-				self.show_toast(Icon::Close, "Unsupported media type");
-			}
-		}
 	}
 
 	fn create_asset_folder(&mut self) {
@@ -3486,6 +3497,7 @@ impl App {
 		}
 		let name = asset.name.clone();
 		let sequence = asset.sequence.clone();
+		let exr_layer = asset.exr_layer.clone();
 		let (Some(path), Some(info), Some((kind, duration))) =
 			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
 		else {
@@ -3511,7 +3523,7 @@ impl App {
 			}
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
-		let source = match sequence.filter(|_| kind == MediaKind::ImageSequence) {
+		let mut source = match sequence.filter(|_| kind == MediaKind::ImageSequence) {
 			Some(sequence) => MediaSource::image_sequence(id, path, info, sequence, comp_fps),
 			None => MediaSource {
 				asset: id,
@@ -3519,8 +3531,10 @@ impl App {
 				path,
 				info,
 				sequence: None,
+				exr_layer: None,
 			},
 		};
+		source.exr_layer = exr_layer;
 		// コンポより大きい素材はフレームに収まるよう縮小する
 		let [width, height] = source.size();
 		if width > 0.0 && height > 0.0 {

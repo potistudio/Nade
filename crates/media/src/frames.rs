@@ -6,7 +6,7 @@
 
 use nade_core::ImageSequence;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use crate::Picture;
@@ -23,6 +23,8 @@ const MAX_PLAY_STEP: i64 = 2;
 
 /// Full-size frame, filled once by whichever thread decodes it first.
 type Slot = Arc<OnceLock<Option<Arc<Picture>>>>;
+/// Frame file and the OpenEXR layer read from it.
+type FrameKey = (PathBuf, Option<String>);
 
 struct Entry {
 	slot: Slot,
@@ -43,7 +45,7 @@ impl Entry {
 
 #[derive(Default)]
 pub(crate) struct FrameCache {
-	entries: HashMap<PathBuf, Entry>,
+	entries: HashMap<FrameKey, Entry>,
 	/// Last frame index each layer asked for.
 	cursors: HashMap<u64, i64>,
 	clock: u64,
@@ -59,26 +61,37 @@ impl FrameCache {
 	}
 
 	/// Frame shown at the 0-based `index` for the layer identified by `key`,
-	/// at a resolution suitable for drawing at `scale`.
-	pub(crate) fn frame(&mut self, sequence: &ImageSequence, key: u64, index: i64, scale: f32) -> Option<Arc<Picture>> {
+	/// at a resolution suitable for drawing at `scale`. `exr_layer` picks the
+	/// OpenEXR layer to read (`None` for the default one).
+	pub(crate) fn frame(
+		&mut self,
+		sequence: &ImageSequence,
+		exr_layer: Option<&str>,
+		key: u64,
+		index: i64,
+		scale: f32,
+	) -> Option<Arc<Picture>> {
 		self.clock += 1;
 		let last = self.cursors.insert(key, index);
 		if last.is_some_and(|last| index > last && index - last <= MAX_PLAY_STEP) {
-			self.prefetch(sequence, index);
+			self.prefetch(sequence, exr_layer, index);
 		}
 
-		let path = sequence.path(sequence.shown_number(index));
-		let slot = self.touch(&path);
-		let full = slot.get_or_init(|| decode(&path)).clone()?;
-		let picture = self.level(&path, full, mip_level(scale) as usize);
+		let file = (
+			sequence.path(sequence.shown_number(index)),
+			exr_layer.map(str::to_owned),
+		);
+		let slot = self.touch(&file);
+		let full = slot.get_or_init(|| decode(&file)).clone()?;
+		let picture = self.level(&file, full, mip_level(scale) as usize);
 		self.evict();
 		Some(picture)
 	}
 
-	/// Slot of `path`, marked as just used.
-	fn touch(&mut self, path: &Path) -> Slot {
+	/// Slot of `file`, marked as just used.
+	fn touch(&mut self, file: &FrameKey) -> Slot {
 		let clock = self.clock;
-		let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry {
+		let entry = self.entries.entry(file.clone()).or_insert_with(|| Entry {
 			slot: Slot::default(),
 			mips: Vec::new(),
 			last_used: clock,
@@ -88,7 +101,7 @@ impl FrameCache {
 	}
 
 	/// Starts decoding the frames after `index` that are not decoded yet.
-	fn prefetch(&mut self, sequence: &ImageSequence, index: i64) {
+	fn prefetch(&mut self, sequence: &ImageSequence, exr_layer: Option<&str>, index: i64) {
 		let end = (index + PREFETCH_FRAMES).min(sequence.frame_count() - 1);
 		let mut previous = sequence.shown_number(index);
 		for ahead in index + 1..=end {
@@ -98,19 +111,19 @@ impl FrameCache {
 				continue;
 			}
 			previous = number;
-			let path = sequence.path(number);
-			let slot = self.touch(&path);
+			let file = (sequence.path(number), exr_layer.map(str::to_owned));
+			let slot = self.touch(&file);
 			if slot.get().is_none() {
 				rayon::spawn(move || {
-					slot.get_or_init(|| decode(&path));
+					slot.get_or_init(|| decode(&file));
 				});
 			}
 		}
 	}
 
-	/// Mip `level` of the frame at `path`, built from `full` when missing.
-	fn level(&mut self, path: &Path, full: Arc<Picture>, level: usize) -> Arc<Picture> {
-		let Some(entry) = self.entries.get_mut(path) else {
+	/// Mip `level` of the frame `file`, built from `full` when missing.
+	fn level(&mut self, file: &FrameKey, full: Arc<Picture>, level: usize) -> Arc<Picture> {
+		let Some(entry) = self.entries.get_mut(file) else {
 			return full;
 		};
 		while entry.mips.len() < level {
@@ -133,13 +146,13 @@ impl FrameCache {
 		if total <= self.budget && self.entries.len() <= MAX_ENTRIES {
 			return;
 		}
-		let mut order: Vec<(u64, PathBuf)> = self
+		let mut order: Vec<(u64, FrameKey)> = self
 			.entries
 			.iter()
-			.map(|(path, entry)| (entry.last_used, path.clone()))
+			.map(|(file, entry)| (entry.last_used, file.clone()))
 			.collect();
 		order.sort_unstable_by_key(|(last_used, _)| *last_used);
-		for (last_used, path) in order {
+		for (last_used, file) in order {
 			if total <= self.budget && self.entries.len() <= MAX_ENTRIES {
 				break;
 			}
@@ -147,15 +160,15 @@ impl FrameCache {
 			if last_used == self.clock {
 				continue;
 			}
-			if let Some(entry) = self.entries.remove(&path) {
+			if let Some(entry) = self.entries.remove(&file) {
 				total -= entry.bytes();
 			}
 		}
 	}
 }
 
-fn decode(path: &Path) -> Option<Arc<Picture>> {
-	match crate::decode::decode_still(path) {
+fn decode((path, exr_layer): &FrameKey) -> Option<Arc<Picture>> {
+	match crate::decode::decode_still(path, exr_layer.as_deref()) {
 		Ok(picture) => Some(Arc::new(picture)),
 		Err(error) => {
 			tracing::warn!("media: failed to load sequence frame {}: {error:#}", path.display());
@@ -191,7 +204,7 @@ mod tests {
 		let sequence = sequence_on_disk("hold");
 		let mut cache = FrameCache::new();
 		let shown: Vec<u8> = (0..5)
-			.map(|index| red(&cache.frame(&sequence, 1, index, 1.0).expect("frame decodes")))
+			.map(|index| red(&cache.frame(&sequence, None, 1, index, 1.0).expect("frame decodes")))
 			.collect();
 		assert_eq!(shown, vec![1, 2, 2, 4, 4]);
 	}
@@ -200,22 +213,22 @@ mod tests {
 	fn frames_are_mipmapped() {
 		let sequence = sequence_on_disk("mip");
 		let mut cache = FrameCache::new();
-		assert_eq!(cache.frame(&sequence, 1, 0, 1.0).unwrap().dimensions(), (4, 2));
-		assert_eq!(cache.frame(&sequence, 1, 0, 0.3).unwrap().dimensions(), (2, 1));
-		assert_eq!(cache.frame(&sequence, 1, 0, 0.01).unwrap().dimensions(), (1, 1));
+		assert_eq!(cache.frame(&sequence, None, 1, 0, 1.0).unwrap().dimensions(), (4, 2));
+		assert_eq!(cache.frame(&sequence, None, 1, 0, 0.3).unwrap().dimensions(), (2, 1));
+		assert_eq!(cache.frame(&sequence, None, 1, 0, 0.01).unwrap().dimensions(), (1, 1));
 	}
 
 	#[test]
 	fn forward_playback_decodes_ahead() {
 		let sequence = sequence_on_disk("ahead");
 		let mut cache = FrameCache::new();
-		cache.frame(&sequence, 7, 0, 1.0);
-		cache.frame(&sequence, 7, 1, 1.0);
+		cache.frame(&sequence, None, 7, 0, 1.0);
+		cache.frame(&sequence, None, 7, 1, 1.0);
 		// 2 の次に見えるのは 4（3 は欠けている）
-		let ahead = Arc::clone(&cache.entries[&sequence.path(4)].slot);
+		let ahead = Arc::clone(&cache.entries[&(sequence.path(4), None)].slot);
 		let picture = ahead.wait().clone().expect("prefetched frame decodes");
 		assert_eq!(red(&picture), 4);
-		assert!(!cache.entries.contains_key(&sequence.path(3)));
+		assert!(!cache.entries.contains_key(&(sequence.path(3), None)));
 	}
 
 	#[test]
@@ -224,10 +237,10 @@ mod tests {
 		let mut cache = FrameCache::new();
 		// 1 フレーム (4×2×4 = 32 バイト) だけ残せる予算
 		cache.budget = 32;
-		cache.frame(&sequence, 1, 0, 1.0);
-		cache.frame(&sequence, 2, 1, 1.0);
-		assert!(!cache.entries.contains_key(&sequence.path(1)));
-		assert!(cache.entries.contains_key(&sequence.path(2)));
+		cache.frame(&sequence, None, 1, 0, 1.0);
+		cache.frame(&sequence, None, 2, 1, 1.0);
+		assert!(!cache.entries.contains_key(&(sequence.path(1), None)));
+		assert!(cache.entries.contains_key(&(sequence.path(2), None)));
 	}
 
 	#[test]
@@ -235,7 +248,7 @@ mod tests {
 		let sequence = sequence_on_disk("unreadable");
 		std::fs::remove_file(sequence.path(2)).unwrap();
 		let mut cache = FrameCache::new();
-		assert!(cache.frame(&sequence, 1, 1, 1.0).is_none());
-		assert_eq!(red(&cache.frame(&sequence, 1, 0, 1.0).unwrap()), 1);
+		assert!(cache.frame(&sequence, None, 1, 1, 1.0).is_none());
+		assert_eq!(red(&cache.frame(&sequence, None, 1, 0, 1.0).unwrap()), 1);
 	}
 }

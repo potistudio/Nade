@@ -176,6 +176,7 @@ mod tests {
 				..MediaInfo::default()
 			},
 			sequence: None,
+			exr_layer: None,
 		}));
 	}
 

@@ -105,19 +105,23 @@ impl Compositor {
 				layer.time,
 			),
 			LayerKind::Solid { size, color } => draw_solid(image, &paint, *size, *color),
-			LayerKind::Still { path, size } => {
-				if let Some(picture) = self.media.still(path, layer.matrix.max_scale()) {
+			LayerKind::Still { path, exr_layer, size } => {
+				if let Some(picture) = self.media.still(path, exr_layer.as_deref(), layer.matrix.max_scale()) {
 					draw_picture(image, &picture, *size, &paint);
 				}
 			}
 			LayerKind::Sequence {
 				sequence,
+				exr_layer,
 				key,
 				index,
 				size,
 			} => {
 				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self.media.sequence_frame(sequence, *key, *index, scale) {
+				if let Some(picture) = self
+					.media
+					.sequence_frame(sequence, exr_layer.as_deref(), *key, *index, scale)
+				{
 					draw_picture(image, &picture, *size, &paint);
 				}
 			}

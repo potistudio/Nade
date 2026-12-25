@@ -48,6 +48,11 @@ pub(crate) fn footage_rows<'a>(
 			.into()
 	)]
 	.spacing(SPACE_1);
+	if let Some(layer) = &source.exr_layer {
+		// マルチレイヤー EXR のどのビューレイヤーを映しているか
+		let name = layer.strip_suffix(".Combined").unwrap_or(layer).replace('.', " · ");
+		rows = rows.push(fact("Layer", name));
+	}
 	if source.kind != MediaKind::Audio {
 		rows = rows.push(fact("Size", format!("{} × {}", source.info.width, source.info.height)));
 	}

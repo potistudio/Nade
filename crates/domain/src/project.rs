@@ -435,7 +435,9 @@ impl Project {
 ///    at a stale fixed size.
 /// 7: image sequence assets and layers (`ImageSequence`, `sequence`); older versions refuse
 ///    these files instead of failing on the unknown asset and layer kinds.
-const PROJECT_FORMAT: u32 = 7;
+/// 8: assets and layers may show one OpenEXR layer of a multi-layer render (`exr_layer`);
+///    older versions refuse these files instead of showing the default layer for every one.
+const PROJECT_FORMAT: u32 = 8;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
@@ -911,13 +913,15 @@ mod tests {
 		let asset = project.import_sequence(sequence.clone(), None);
 		project.asset_mut(asset).unwrap().media_info = Some(nade_core::MediaInfo::still(8, 4));
 		let comp = project.create_composition("Main", 64, 36, 24.0);
-		let source = MediaSource::image_sequence(
+		let mut source = MediaSource::image_sequence(
 			asset,
 			sequence.path(1),
 			nade_core::MediaInfo::still(8, 4),
 			sequence.clone(),
 			24.0,
 		);
+		source.exr_layer = Some("Sky.Combined".into());
+		project.asset_mut(asset).unwrap().exr_layer = Some("Sky.Combined".into());
 		assert_eq!(source.info.duration, Some(7.0 / 24.0));
 		let layer = project
 			.composition_mut(&comp)
@@ -932,6 +936,10 @@ mod tests {
 		project.save_as(&path).unwrap();
 		let reopened = Project::open(&path).unwrap();
 		assert_eq!(reopened.asset(asset).unwrap().sequence.as_ref(), Some(&sequence));
+		assert_eq!(
+			reopened.asset(asset).unwrap().exr_layer.as_deref(),
+			Some("Sky.Combined")
+		);
 		let content = reopened.composition(&comp).unwrap().get(layer).unwrap().content();
 		assert_eq!(content.as_media(), Some(&source));
 		assert!(content.is_timed_media());
