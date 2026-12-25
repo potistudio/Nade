@@ -253,7 +253,8 @@ impl std::fmt::Display for Look {
 }
 
 /// How a footage item's pixel values become the working space's
-/// scene-linear Rec.709 light (After Effects' Interpret Footage).
+/// premultiplied scene-linear Rec.709 light (After Effects' Interpret
+/// Footage): its color space, input view and alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct InputColor {
@@ -262,6 +263,49 @@ pub struct InputColor {
 	/// as that view shows it (display light, `0..=1`), ready to composite
 	/// as a finished picture. Non-Color footage and data passes ignore it.
 	pub view: Option<ColorView>,
+	/// How the color channels relate to the alpha channel.
+	pub alpha: AlphaMode,
+}
+
+/// How footage stores its alpha channel (After Effects' Interpret Footage
+/// › Alpha).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum AlphaMode {
+	/// Premultiplied for OpenEXR and other float images, straight for
+	/// everything else (PNG, video), as those formats are usually written.
+	#[default]
+	Auto,
+	/// Color channels are not multiplied by alpha (PNG).
+	Straight,
+	/// Color channels are already multiplied by alpha (OpenEXR, renders
+	/// over black).
+	Premultiplied,
+	/// The picture is opaque: alpha is dropped and the color kept.
+	Ignore,
+}
+
+impl AlphaMode {
+	pub const ALL: [Self; 4] = [Self::Auto, Self::Straight, Self::Premultiplied, Self::Ignore];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Auto => "Auto",
+			Self::Straight => "Straight",
+			Self::Premultiplied => "Premultiplied",
+			Self::Ignore => "Ignore",
+		}
+	}
+
+	/// What Auto means for a picture decoded from floats (`float`) or not.
+	pub fn auto_for(float: bool) -> Self {
+		if float { Self::Premultiplied } else { Self::Straight }
+	}
+}
+
+impl std::fmt::Display for AlphaMode {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.label())
+	}
 }
 
 impl InputColor {
@@ -279,7 +323,18 @@ impl InputColor {
 		(space, view)
 	}
 
-	/// Leaves every picture as it is decoded (the default).
+	/// How the alpha of a picture is stored: `float` when it was decoded
+	/// from floats (OpenEXR). A data pass (`data`) is kept as it is stored,
+	/// its channels being values, not color over alpha.
+	pub fn resolve_alpha(&self, float: bool, data: bool) -> AlphaMode {
+		match self.alpha {
+			_ if data => AlphaMode::Premultiplied,
+			AlphaMode::Auto => AlphaMode::auto_for(float),
+			alpha => alpha,
+		}
+	}
+
+	/// Every setting is Auto (or none): footage is read as its format says.
 	pub fn is_default(&self) -> bool {
 		*self == Self::default()
 	}
@@ -291,6 +346,7 @@ impl InputColor {
 			view: self
 				.view
 				.map(|view| (view.transform, view.look, view.exposure.to_bits())),
+			alpha: self.alpha,
 		}
 	}
 }
@@ -300,6 +356,7 @@ impl InputColor {
 pub struct InputColorKey {
 	space: InputColorSpace,
 	view: Option<(ViewTransform, Look, u32)>,
+	alpha: AlphaMode,
 }
 
 /// Color space footage pixel values are in.
@@ -479,6 +536,7 @@ mod tests {
 				transform: ViewTransform::AgX,
 				..ColorView::default()
 			}),
+			..InputColor::default()
 		};
 		assert_eq!(toned.resolve(true, false), (InputColorSpace::AcesCg, toned.view));
 		assert_eq!(
@@ -487,6 +545,24 @@ mod tests {
 			"data passes stay data"
 		);
 		assert_ne!(toned.key(), auto.key());
+	}
+
+	#[test]
+	fn alpha_resolves_by_picture_and_pass() {
+		let auto = InputColor::default();
+		assert_eq!(auto.resolve_alpha(false, false), AlphaMode::Straight);
+		assert_eq!(auto.resolve_alpha(true, false), AlphaMode::Premultiplied);
+		let ignore = InputColor {
+			alpha: AlphaMode::Ignore,
+			..InputColor::default()
+		};
+		assert_eq!(ignore.resolve_alpha(false, false), AlphaMode::Ignore);
+		assert_eq!(
+			ignore.resolve_alpha(true, true),
+			AlphaMode::Premultiplied,
+			"data passes stay as stored"
+		);
+		assert_ne!(ignore.key(), auto.key());
 	}
 
 	#[test]
