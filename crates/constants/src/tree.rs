@@ -9,7 +9,7 @@ use iced::{Alignment, Border, Color, Element, Length};
 use crate::icons::{Icon, icon, icon_transformed};
 use crate::style::{
 	BORDER_RADIUS, FONT_LABEL, FONT_TINY, ROW_HEIGHT, SPACE_2, SPACE_3, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR,
-	TEXT_PRIMARY_COLOR_INVERTED, TREE_INDENT,
+	TEXT_PRIMARY_COLOR_INVERTED, TREE_INDENT, WARNING_COLOR,
 };
 use crate::widgets::{list_row, mono_label, ui_label};
 
@@ -31,6 +31,8 @@ pub struct TreeRow<'a, Message> {
 	pub editor: Option<Element<'a, Message>>,
 	/// Trailing mono label; borrowed when the caller already owns the text.
 	pub meta: Option<Cow<'a, str>>,
+	/// The trailing label reports a problem (drawn in the warning color).
+	pub meta_warning: bool,
 	pub selected: bool,
 	pub on_select: Message,
 	pub on_open: Message,
@@ -83,10 +85,11 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 				Cow::Borrowed(meta) => mono_label(meta, FONT_TINY),
 				Cow::Owned(meta) => mono_label(meta, FONT_TINY),
 			};
-			content = content.push(meta.color(if selected {
-				Color::from_rgba(1.0, 1.0, 1.0, 0.75)
-			} else {
-				TEXT_MUTED_COLOR
+			content = content.push(meta.color(match (selected, self.meta_warning) {
+				(true, false) => Color::from_rgba(1.0, 1.0, 1.0, 0.75),
+				(true, true) => TEXT_PRIMARY_COLOR_INVERTED,
+				(false, false) => TEXT_MUTED_COLOR,
+				(false, true) => WARNING_COLOR,
 			}));
 		}
 

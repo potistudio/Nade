@@ -64,6 +64,8 @@ pub struct AssetRow<'a> {
 	pub selected: bool,
 	/// Draft text while this row's name is being edited in place.
 	pub rename: Option<&'a str>,
+	/// Frames absent from an image sequence.
+	pub missing_frames: i64,
 }
 
 /// Everything the asset browser needs to render one frame.
@@ -174,6 +176,7 @@ impl AssetBrowserState {
 				.as_ref()
 				.filter(|draft| draft.id == id)
 				.map(|draft| draft.text.as_str()),
+			missing_frames: asset.sequence.as_ref().map_or(0, |sequence| sequence.missing_count()),
 		}));
 
 		if !expanded {
@@ -243,6 +246,26 @@ mod tests {
 
 	fn asset_row<'v, 'a>(view: &'v AssetBrowserView<'a>, index: usize) -> &'v AssetRow<'a> {
 		view.rows[index].asset().expect("asset row")
+	}
+
+	#[test]
+	fn sequence_rows_count_missing_frames() {
+		let mut project = project();
+		let sequence =
+			nade_core::ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 5, 7])
+				.unwrap();
+		project.import_sequence(sequence, None);
+		project.create_asset("clip.mov", AssetType::Video);
+		let state = AssetBrowserState::default();
+
+		let view = state.view_model(&project);
+		let missing: Vec<i64> = view
+			.rows
+			.iter()
+			.filter_map(OutlineRow::asset)
+			.map(|row| row.missing_frames)
+			.collect();
+		assert_eq!(missing, [0, 3]);
 	}
 
 	/// A collapsed folder lists only itself, even though it has children.

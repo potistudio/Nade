@@ -222,7 +222,12 @@ fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		icon_color: color,
 		label: row.label,
 		editor: row.rename.map(|draft| rename_field(row.label, draft)),
-		meta: kind_meta(row.kind).map(Cow::Borrowed),
+		// 連番の欠けは種類の代わりに件数を警告色で出す
+		meta: match row.missing_frames {
+			0 => kind_meta(row.kind).map(Cow::Borrowed),
+			missing => Some(Cow::Owned(format!("{missing} MISSING"))),
+		},
+		meta_warning: row.missing_frames > 0,
 		selected: row.selected,
 		on_select: AssetBrowserMessage::Select(row.id),
 		on_open: AssetBrowserMessage::OpenItem(row.id),
