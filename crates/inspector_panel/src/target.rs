@@ -1,7 +1,7 @@
 //! What the panel shows: nothing, a composition or a layer.
 
 use iced::Color;
-use nade_core::color::ColorView;
+use nade_core::color::{ColorView, InputColor};
 use nade_core::{CompositionId, CompositionSummary, InstanceId};
 use nade_domain::Instance;
 
@@ -19,6 +19,11 @@ pub struct LayerTarget<'a> {
 	/// Passes of the multi-layer OpenEXR asset a media layer shows (empty
 	/// for any other source).
 	pub exr_passes: &'a [String],
+	/// How the asset of a media layer is read (Auto for any other layer).
+	pub input_color: InputColor,
+	/// Why the input view of a media layer's asset cannot be shown (the
+	/// footage comes in without it), if it cannot.
+	pub input_view_unavailable: Option<String>,
 	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
 	/// non-empty the Text section shows and edits the selection's style.
 	pub text_selection: Option<std::ops::Range<usize>>,

@@ -1,7 +1,7 @@
 //! Typed messages and property groups of the panel.
 
 use iced::widget::text_editor;
-use nade_core::color::{Look, ViewTransform};
+use nade_core::color::{InputColorSpace, Look, ViewTransform};
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
@@ -701,6 +701,15 @@ pub enum InspectorMessage {
 	SetBlendMode(BlendMode),
 	/// Pass of a multi-layer OpenEXR source the layer shows.
 	SetExrLayer(String),
+	/// Color space the footage of a media layer's asset is in.
+	SetFootageColorSpace(InputColorSpace),
+	/// View transform applied as the footage of a media layer's asset comes
+	/// in (`None`: kept as scene-linear light).
+	SetFootageView(Option<ViewTransform>),
+	/// Look of the footage's input view.
+	SetFootageLook(Look),
+	/// Exposure of the footage's input view, in stops.
+	SetFootageExposure(f32),
 	/// Open the composition a comp layer plays.
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.

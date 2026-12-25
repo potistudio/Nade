@@ -1064,13 +1064,8 @@ impl App {
 			.map(|track| self.timeline.model.is_track_rendered(track))
 			.collect();
 		tracing::info!("Exporting “{}” to {}", composition.name(), path.display());
-		// ネストしたコンポも描けるよう、全コンポのコピーを渡す
-		let library = self
-			.project
-			.compositions()
-			.iter()
-			.filter_map(|id| self.project.composition(id).cloned())
-			.collect();
+		// ネストしたコンポと素材の色の読み方も使えるよう、プロジェクトのコピーを渡す
+		let library = nade_renderer::SceneLibrary::of(&self.project);
 		self.export = Some(ExportTask::start(composition, library, track_rendered, path));
 		self.show_toast(Icon::Export, "Export started  ·  Esc to cancel");
 	}
@@ -2663,6 +2658,10 @@ impl App {
 			| InspectorMessage::SetCompositionView(_)
 			| InspectorMessage::SetCompositionLook(_)
 			| InspectorMessage::SetCompositionExposure(_) => self.apply_composition_setting(msg),
+			InspectorMessage::SetFootageColorSpace(_)
+			| InspectorMessage::SetFootageView(_)
+			| InspectorMessage::SetFootageLook(_)
+			| InspectorMessage::SetFootageExposure(_) => self.apply_footage_color(msg),
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
@@ -3138,6 +3137,47 @@ impl App {
 		}
 	}
 
+	/// Changes how the selected media layer's asset is read; every layer made
+	/// from the asset follows.
+	fn apply_footage_color(&mut self, msg: InspectorMessage) {
+		let Some(ObjectId::Instance { composition, instance }) = self.project_pane.selected_id else {
+			return;
+		};
+		let Some(asset) = self
+			.project
+			.composition(&composition)
+			.and_then(|comp| comp.get(instance))
+			.and_then(|layer| layer.content().as_media())
+			.map(|source| source.asset)
+		else {
+			return;
+		};
+		let Some(asset) = self.project.asset_mut(asset) else {
+			return;
+		};
+		let color = &mut asset.color;
+		match msg {
+			InspectorMessage::SetFootageColorSpace(space) => color.space = space,
+			InspectorMessage::SetFootageView(transform) => {
+				// 別のビューに替えても Look と露出は残す（Look はそのビューに無ければ None 扱い）
+				let kept = color.view.unwrap_or_default();
+				color.view = transform.map(|transform| nade_core::color::ColorView { transform, ..kept });
+			}
+			InspectorMessage::SetFootageLook(look) => {
+				if let Some(view) = &mut color.view {
+					view.look = look;
+				}
+			}
+			InspectorMessage::SetFootageExposure(stops) if stops.is_finite() => {
+				if let Some(view) = &mut color.view {
+					view.exposure = stops.clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS);
+				}
+			}
+			_ => return,
+		}
+		self.request_preview_refresh();
+	}
+
 	fn apply_composition_setting(&mut self, msg: InspectorMessage) {
 		let Some(composition) = self.active_composition else {
 			return;
@@ -3216,6 +3256,12 @@ impl App {
 					.as_composition()
 					.and_then(|id| self.project.composition(&id))
 					.map(|nested| nested.name());
+				let input_color = obj
+					.content()
+					.as_media()
+					.and_then(|source| self.project.asset(source.asset))
+					.map(|asset| asset.color)
+					.unwrap_or_default();
 				InspectorTarget::Layer(LayerTarget {
 					instance: obj,
 					time: self.current_model.preview.time,
@@ -3229,6 +3275,10 @@ impl App {
 						.as_media()
 						.and_then(|source| self.project.asset(source.asset))
 						.map_or(&[], |asset| asset.exr_passes.as_slice()),
+					input_color,
+					input_view_unavailable: input_color
+						.view
+						.and_then(|view| nade_color::unavailable_reason(view.transform)),
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
