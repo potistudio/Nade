@@ -131,6 +131,21 @@ impl AssetBrowserState {
 	/// Returns `None` when the file is not a supported media type.
 	pub fn begin_import(&mut self, project: &Project, path: &Path, now: Instant) -> Option<ImportTicket> {
 		let kind = AssetType::from_path(path)?;
+		let name = path
+			.file_stem()
+			.map(|stem| stem.to_string_lossy().into_owned())
+			.unwrap_or_default();
+		Some(self.begin_import_named(project, name, kind, now))
+	}
+
+	/// Shows a placeholder row named `name` until [`Self::finish_import`].
+	pub fn begin_import_named(
+		&mut self,
+		project: &Project,
+		name: String,
+		kind: AssetType,
+		now: Instant,
+	) -> ImportTicket {
 		let parent = self.import_parent(project);
 		// 取り込み先が閉じていると進行中の行が見えないので開いておく
 		if let Some(parent) = parent {
@@ -140,15 +155,12 @@ impl AssetBrowserState {
 		self.next_ticket += 1;
 		self.importing.push(PendingImport {
 			ticket,
-			name: path
-				.file_stem()
-				.map(|stem| stem.to_string_lossy().into_owned())
-				.unwrap_or_default(),
+			name,
 			kind,
 			parent,
 			started: now,
 		});
-		Some(ticket)
+		ticket
 	}
 
 	/// Removes the placeholder of a finished probe. `None` means the import

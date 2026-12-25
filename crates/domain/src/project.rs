@@ -179,7 +179,7 @@ impl Project {
 	/// The asset is named after the text before the frame number (without
 	/// trailing separators), or after its folder when that text is empty.
 	pub fn import_sequence(&mut self, sequence: ImageSequence, parent: Option<AssetId>) -> AssetId {
-		let name = sequence_name(&sequence);
+		let name = sequence.base_name();
 		let id = self.create_asset_in(parent, name, AssetType::ImageSequence);
 		if let Some(asset) = self.asset_mut(id) {
 			asset.source_path = Some(sequence.path(sequence.first));
@@ -439,21 +439,6 @@ const PROJECT_FORMAT: u32 = 7;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
-
-/// Asset name of an image sequence: `shot` for `shot_0001.png`.
-fn sequence_name(sequence: &ImageSequence) -> String {
-	let name = sequence
-		.prefix
-		.trim_end_matches(|c: char| matches!(c, '_' | '.' | '-') || c.is_whitespace());
-	if !name.is_empty() {
-		return name.to_string();
-	}
-	sequence
-		.directory
-		.file_name()
-		.map(|folder| folder.to_string_lossy().into_owned())
-		.unwrap_or_else(|| "Image Sequence".to_string())
-}
 
 /// Upgrades assets read from an older file layout.
 fn migrate_assets(format: u32, mut assets: Vec<Asset>) -> Vec<Asset> {

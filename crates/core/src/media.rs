@@ -68,6 +68,22 @@ impl ImageSequence {
 		self.missing.iter().map(|[from, to]| to - from + 1).sum()
 	}
 
+	/// Name for the whole sequence: the text before the frame number without
+	/// trailing separators (`shot` for `shot_0001.png`), or the folder name
+	/// when that text is empty.
+	pub fn base_name(&self) -> String {
+		let name = self
+			.prefix
+			.trim_end_matches(|c: char| matches!(c, '_' | '.' | '-') || c.is_whitespace());
+		if !name.is_empty() {
+			return name.to_string();
+		}
+		self.directory
+			.file_name()
+			.map(|folder| folder.to_string_lossy().into_owned())
+			.unwrap_or_else(|| "Image Sequence".to_string())
+	}
+
 	/// Playing time when each frame lasts one frame at `fps`.
 	pub fn duration(&self, fps: f32) -> f32 {
 		self.frame_count() as f32 / fps.max(1.0)

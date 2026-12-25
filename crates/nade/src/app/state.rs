@@ -25,6 +25,10 @@ impl Default for TimelinePanelState {
 /// Pointer travel before a pressed asset row turns into a drag.
 pub(super) const ASSET_DRAG_THRESHOLD: f32 = 4.0;
 
+/// Wait after a dropped file for the rest of the same drop (each file arrives
+/// as its own event), so a dropped image sequence imports as one asset.
+pub(super) const DROP_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// A media asset row being pressed, and dragged once it moved far enough.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AssetDrag {

@@ -14,7 +14,8 @@ use self::helpers::{
 };
 use self::inspector::{InspectorTextFocus, editor_action_breaks_typing, editor_text, inspector_text_focus};
 use self::state::{
-	ASSET_DRAG_THRESHOLD, AssetDrag, AssetDrop, KeyDragSession, TimelinePanelState, TrackPlacement, move_pinned_keys,
+	ASSET_DRAG_THRESHOLD, AssetDrag, AssetDrop, DROP_SETTLE, KeyDragSession, TimelinePanelState, TrackPlacement,
+	move_pinned_keys,
 };
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -32,10 +33,13 @@ use nade_timeline_panel::{DropPreview, TimelineClip, TimelineMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, update};
+use nade_core::{
+	AssetId, CompositionId, CoreEffect, FrameData, ImageSequence, InstanceId, MediaInfo, Model, Msg, update,
+};
 use nade_domain::{
 	AssetType, Instance, InstanceContent, MediaKind, MediaSource, Project, TransformAnimation, TransformProperty,
 };
+use nade_media::ImportSource;
 use nade_renderer::Scene;
 use nade_typography::{BoxMode, Caret, OverflowMode};
 
@@ -139,6 +143,8 @@ pub(super) struct App {
 	pointer_down: bool,
 	/// アセットブラウザからタイムラインへのドラッグ
 	asset_drag: Option<AssetDrag>,
+	/// 出揃うのを待っているドロップ済みファイル（1 回のドロップでも 1 件ずつ届く）
+	dropped_files: Vec<PathBuf>,
 	/// 実行中の書き出し
 	export: Option<ExportTask>,
 	/// 再生中の音声
@@ -206,6 +212,7 @@ impl App {
 			pending_coalesce: None,
 			pointer_down: false,
 			asset_drag: None,
+			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
 			audio_started: None,
@@ -652,22 +659,19 @@ impl App {
 			}
 
 			Message::MediaImported(files) => {
-				for (path, info) in files {
+				for (source, info) in files {
 					let parent = self.asset_browser.import_parent(&self.project);
-					self.import_media_path(path, info, parent);
+					self.import_source(source, info, parent);
 				}
 				Task::none()
 			}
 
-			Message::MediaPicked(paths) => {
-				let tasks: Vec<_> = paths.into_iter().map(|path| self.start_import(path)).collect();
-				Task::batch(tasks)
-			}
+			Message::MediaPicked(paths) => self.start_imports(paths),
 
-			Message::MediaProbed(ticket, path, info) => {
+			Message::MediaProbed(ticket, source, info) => {
 				// 別のプロジェクトを開いた後に届いた結果は捨てる
 				if let Some(pending) = self.asset_browser.finish_import(ticket) {
-					self.import_media_path(path, info, pending.parent);
+					self.import_source(source, info, pending.parent);
 				}
 				Task::none()
 			}
@@ -725,7 +729,18 @@ impl App {
 					self.open_project(path);
 					return Task::none();
 				}
-				self.start_import(path)
+				let first = self.dropped_files.is_empty();
+				self.dropped_files.push(path);
+				if !first {
+					return Task::none();
+				}
+				// 複数ファイルのドロップは 1 件ずつ届くので、少し待ってからまとめて取り込む
+				Task::perform(tokio::time::sleep(DROP_SETTLE), |()| Message::DroppedFilesSettled)
+			}
+
+			Message::DroppedFilesSettled => {
+				let paths = std::mem::take(&mut self.dropped_files);
+				self.start_imports(paths)
 			}
 
 			Message::CloseRequested(_id) => {
@@ -3246,45 +3261,94 @@ impl App {
 		)
 	}
 
-	/// Shows the file as an importing row right away and probes it in the
+	/// Imports files picked or dropped together: numbered PNG/EXR files that
+	/// differ only in their frame number become one image sequence.
+	fn start_imports(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+		let tasks: Vec<_> = nade_media::group_imports(paths)
+			.into_iter()
+			.map(|source| self.start_import(source))
+			.collect();
+		Task::batch(tasks)
+	}
+
+	/// Shows the source as an importing row right away and probes it in the
 	/// background; [`Message::MediaProbed`] finishes the import.
-	fn start_import(&mut self, path: PathBuf) -> Task<Message> {
-		let Some(ticket) = self.asset_browser.begin_import(&self.project, &path, self.now) else {
+	fn start_import(&mut self, source: ImportSource) -> Task<Message> {
+		let ticket = match &source {
+			ImportSource::File(path) => self.asset_browser.begin_import(&self.project, path, self.now),
+			ImportSource::Sequence(sequence) => Some(self.asset_browser.begin_import_named(
+				&self.project,
+				sequence.base_name(),
+				AssetType::ImageSequence,
+				self.now,
+			)),
+		};
+		let Some(ticket) = ticket else {
 			self.show_toast(Icon::Close, "Unsupported file type");
 			return Task::none();
 		};
 		// ffprobe はブロッキングなので UI スレッドの外で回す
 		Task::perform(
 			async move {
-				let info = nade_media::probe(&path).map_err(|error| format!("{error:#}"));
-				(path, info)
+				let info = nade_media::probe_source(&source).map_err(|error| format!("{error:#}"));
+				(source, info)
 			},
-			move |(path, info)| Message::MediaProbed(ticket, path, info),
+			move |(source, info)| Message::MediaProbed(ticket, source, info),
 		)
 	}
 
-	fn import_media_path(&mut self, path: PathBuf, info: Result<MediaInfo, String>, parent: Option<AssetId>) {
+	fn import_source(&mut self, source: ImportSource, info: Result<MediaInfo, String>, parent: Option<AssetId>) {
+		let info = match info {
+			Ok(info) => info,
+			Err(error) => {
+				tracing::warn!("Failed to read media {}: {error}", source.probe_path().display());
+				self.show_toast(Icon::Close, format!("Couldn’t read “{}”", source.display_name()));
+				return;
+			}
+		};
+		match source {
+			ImportSource::File(path) => self.import_media_path(path, info, parent),
+			ImportSource::Sequence(sequence) => self.import_sequence(sequence, info, parent),
+		}
+	}
+
+	fn import_sequence(&mut self, sequence: ImageSequence, info: MediaInfo, parent: Option<AssetId>) {
+		let name = sequence.base_name();
+		let (frames, missing) = (sequence.frame_count(), sequence.missing_count());
+		let pattern = ImportSource::Sequence(sequence.clone()).display_name();
+		let id = self.project.import_sequence(sequence, parent);
+		if let Some(asset) = self.project.asset_mut(id) {
+			asset.media_info = Some(info);
+		}
+		self.reveal_imported(id, parent);
+		tracing::info!("Imported image sequence: {pattern} ({frames} frames, {missing} missing, {info:?})");
+		if missing > 0 {
+			let noun = if missing == 1 { "frame" } else { "frames" };
+			self.show_toast(Icon::Import, format!("Imported “{name}” · {missing} {noun} missing"));
+		} else {
+			self.show_toast(Icon::Import, format!("Imported “{name}” · {frames} frames"));
+		}
+	}
+
+	/// Selects a newly imported asset and opens its folder.
+	fn reveal_imported(&mut self, id: AssetId, parent: Option<AssetId>) {
+		if let Some(parent_id) = parent {
+			self.asset_browser.expanded_ids.insert(parent_id);
+		}
+		self.asset_browser.selected_id = Some(id);
+	}
+
+	fn import_media_path(&mut self, path: PathBuf, info: MediaInfo, parent: Option<AssetId>) {
 		let name = path
 			.file_name()
 			.map(|name| name.to_string_lossy().into_owned())
 			.unwrap_or_default();
-		let info = match info {
-			Ok(info) => info,
-			Err(error) => {
-				tracing::warn!("Failed to read media {}: {error}", path.display());
-				self.show_toast(Icon::Close, format!("Couldn’t read “{name}”"));
-				return;
-			}
-		};
 		match self.project.import_media(&path, parent) {
 			Some(id) => {
 				if let Some(asset) = self.project.asset_mut(id) {
 					asset.media_info = Some(info);
 				}
-				if let Some(parent_id) = parent {
-					self.asset_browser.expanded_ids.insert(parent_id);
-				}
-				self.asset_browser.selected_id = Some(id);
+				self.reveal_imported(id, parent);
 				tracing::info!("Imported media: {} ({info:?})", path.display());
 				self.show_toast(Icon::Import, format!("Imported “{name}”"));
 			}

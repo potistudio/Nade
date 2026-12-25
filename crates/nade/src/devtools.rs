@@ -147,10 +147,17 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 					})
 					.unwrap_or_default(),
 				"play" => vec![Message::Transport(crate::message::TransportMessage::TogglePlay)],
+				// `|` で区切った複数ファイルは、ファイルダイアログでの複数選択と同じくまとめて取り込む
 				"import" => {
-					let path = PathBuf::from(value);
-					let info = nade_media::probe(&path).map_err(|error| format!("{error:#}"));
-					vec![Message::MediaImported(vec![(path, info)])]
+					let sources = nade_media::group_imports(value.split('|').map(PathBuf::from));
+					let files = sources
+						.into_iter()
+						.map(|source| {
+							let info = nade_media::probe_source(&source).map_err(|error| format!("{error:#}"));
+							(source, info)
+						})
+						.collect();
+					vec![Message::MediaImported(files)]
 				}
 				"add" => vec![Message::PanelSystem(PanelSystemMessage::AppMessage(
 					AppPanelMessage::Assets(nade_asset_browser::AssetBrowserMessage::AddToTimeline),
