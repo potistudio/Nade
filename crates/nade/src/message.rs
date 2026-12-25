@@ -179,4 +179,7 @@ pub enum Message {
 	/// デバッグ用: 名前のコンポかレイヤー、無ければ素材を選ぶ
 	#[cfg(debug_assertions)]
 	DevSelect(String),
+	/// デバッグ用: インスペクターの素材を、ダイアログを開かずにこのファイルへ差し替える
+	#[cfg(debug_assertions)]
+	DevReplace(PathBuf),
 }

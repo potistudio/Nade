@@ -172,6 +172,8 @@ pub fn scene_messages() -> Vec<Message> {
 				"export" => vec![Message::ExportTo(Some(PathBuf::from(value)))],
 				"save" => vec![Message::SaveProjectTo(Some(PathBuf::from(value)))],
 				"open" => vec![Message::ProjectChosen(Some(PathBuf::from(value)))],
+				// ファイルダイアログを開かずに、インスペクターの素材をこのファイルへ差し替える
+				"replace" => vec![Message::DevReplace(PathBuf::from(value))],
 				"edit" => {
 					use crate::message::EditCommand;
 					let command = match value {

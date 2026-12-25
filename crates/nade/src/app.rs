@@ -704,6 +704,15 @@ impl App {
 			},
 
 			#[cfg(debug_assertions)]
+			Message::DevReplace(path) => match self.footage_asset() {
+				Some(asset) => self.start_replacement(asset, vec![path]),
+				None => {
+					tracing::warn!("devtools: no footage to replace");
+					Task::none()
+				}
+			},
+
+			#[cfg(debug_assertions)]
 			Message::DevScreenshot(screenshot) => {
 				if let Some(capture) = &self.capture {
 					capture.save(&screenshot);
