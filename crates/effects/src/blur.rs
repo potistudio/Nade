@@ -158,7 +158,7 @@ pub fn sharpen(surface: &mut Surface, amount: f32) {
 		let mut out = center;
 		for channel in 0..3 {
 			let average = neighbours.iter().map(|pixel| pixel[channel]).sum::<f32>() / 4.0;
-			out[channel] = (center[channel] + (center[channel] - average) * k).clamp(0.0, center[3]);
+			out[channel] = (center[channel] + (center[channel] - average) * k).max(0.0);
 		}
 		out
 	});

@@ -2,10 +2,11 @@
 
 use rayon::prelude::*;
 
-/// Premultiplied RGBA pixel, channels in 0..1.
+/// Premultiplied RGBA pixel in scene-linear light: alpha in 0..1, color
+/// from 0 up (light past 1 is kept).
 pub type Pixel = [f32; 4];
 
-/// A premultiplied RGBA image in floating point.
+/// A premultiplied scene-linear RGBA image in floating point.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Surface {
 	pub width: usize,
@@ -185,7 +186,8 @@ pub fn scale4(a: Pixel, k: f32) -> Pixel {
 	[a[0] * k, a[1] * k, a[2] * k, a[3] * k]
 }
 
-/// Straight color and alpha of a premultiplied pixel.
+/// Straight color and alpha of a premultiplied pixel (negative light is
+/// dropped, light past 1 kept).
 #[inline]
 pub fn unpremultiply(pixel: Pixel) -> ([f32; 3], f32) {
 	let alpha = pixel[3];
@@ -195,20 +197,22 @@ pub fn unpremultiply(pixel: Pixel) -> ([f32; 3], f32) {
 	let inv = 1.0 / alpha;
 	(
 		[
-			(pixel[0] * inv).clamp(0.0, 1.0),
-			(pixel[1] * inv).clamp(0.0, 1.0),
-			(pixel[2] * inv).clamp(0.0, 1.0),
+			(pixel[0] * inv).max(0.0),
+			(pixel[1] * inv).max(0.0),
+			(pixel[2] * inv).max(0.0),
 		],
 		alpha,
 	)
 }
 
+/// Premultiplied pixel of a straight color (negative light is dropped,
+/// light past 1 kept).
 #[inline]
 pub fn premultiply(color: [f32; 3], alpha: f32) -> Pixel {
 	[
-		color[0].clamp(0.0, 1.0) * alpha,
-		color[1].clamp(0.0, 1.0) * alpha,
-		color[2].clamp(0.0, 1.0) * alpha,
+		color[0].max(0.0) * alpha,
+		color[1].max(0.0) * alpha,
+		color[2].max(0.0) * alpha,
 		alpha,
 	]
 }

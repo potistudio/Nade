@@ -66,9 +66,6 @@ pub fn glow(surface: &mut Surface, ctx: &EffectContext, threshold: f32, radius: 
 			// 加算で色がαを超えたらαを持ち上げる（乗算済みの整合性）
 			let peak = out[0].max(out[1]).max(out[2]);
 			out[3] = out[3].max(peak.min(1.0));
-			for channel in out.iter_mut().take(3) {
-				*channel = channel.min(1.0);
-			}
 			*pixel = out;
 		});
 }
