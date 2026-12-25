@@ -170,10 +170,7 @@ impl MediaCache {
 		}
 		slot.last_used = renders;
 		let frame = slot.decoder.frame_at(source_time)?;
-		if color.is_default() {
-			return Some(frame);
-		}
-		// 止まっている間は同じフレームが返るので、変換し直さない
+		// 止まっている間は同じフレームが返るので、解釈し直さない
 		let key = color.key();
 		if let Some((source, known, interpreted)) = &slot.interpreted
 			&& Arc::ptr_eq(source, &frame)
@@ -181,7 +178,12 @@ impl MediaCache {
 		{
 			return Some(Arc::clone(interpreted));
 		}
-		let interpreted = Arc::new(crate::interpret::interpret((*frame).clone(), color, None));
+		// 動画は乗算されていない α で届く。不透明ならそのまま使う
+		let interpreted = if crate::interpret::leaves_alone(&frame, color, None) {
+			Arc::clone(&frame)
+		} else {
+			Arc::new(crate::interpret::interpret((*frame).clone(), color, None))
+		};
 		slot.interpreted = Some((frame, key, Arc::clone(&interpreted)));
 		Some(interpreted)
 	}

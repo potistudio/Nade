@@ -3,8 +3,10 @@
 use half::f16;
 use image::RgbaImage;
 
-/// A decoded still or frame, premultiplied.
+/// A decoded still or frame.
 ///
+/// Premultiplied once read (see [`crate::MediaCache`]); straight when the
+/// file stores it so and it was only decoded ([`crate::decode_still`]).
 /// 8-bit footage (PNG, JPEG, video) stays as sRGB encoded bytes, the size it
 /// was decoded at. Float images (OpenEXR) keep their scene-linear light,
 /// values past 1 included, as half floats.
@@ -107,6 +109,15 @@ impl LinearImage {
 
 	pub fn height(&self) -> u32 {
 		self.height
+	}
+
+	/// Row-major pixels.
+	pub(crate) fn pixels(&self) -> &[[f16; 4]] {
+		&self.pixels
+	}
+
+	pub(crate) fn pixels_mut(&mut self) -> &mut [[f16; 4]] {
+		&mut self.pixels
 	}
 
 	/// Sets one pixel. Light beyond half float range is held at its limit

@@ -1,4 +1,4 @@
-//! Decoding stills into premultiplied pictures.
+//! Decoding stills into pictures, their values as the file stores them.
 
 use anyhow::{Context, Result};
 use image::DynamicImage;
@@ -6,10 +6,12 @@ use std::path::Path;
 
 use crate::{LinearImage, Picture};
 
-/// Premultiplied picture of the still at `path`.
+/// Picture of the still at `path`, its values as the file stores them:
+/// alpha is not multiplied in (or out) here, see
+/// [`nade_core::color::AlphaMode`].
 ///
-/// Float images (OpenEXR) keep their premultiplied scene-linear light,
-/// values past 1 included. `exr_layer` names the OpenEXR pass to read (see
+/// Float images (OpenEXR) keep their scene-linear light, values past 1
+/// included. `exr_layer` names the OpenEXR pass to read (see
 /// [`crate::exr_passes`]); other formats ignore it. Everything else is 8-bit
 /// sRGB.
 pub fn decode_still(path: &Path, exr_layer: Option<&str>) -> Result<Picture> {
@@ -33,11 +35,7 @@ pub fn decode_still(path: &Path, exr_layer: Option<&str>) -> Result<Picture> {
 			}
 			Picture::Linear(picture)
 		}
-		image => {
-			let mut picture = image.into_rgba8();
-			premultiply(&mut picture);
-			Picture::Srgb8(picture)
-		}
+		image => Picture::Srgb8(image.into_rgba8()),
 	})
 }
 
@@ -93,7 +91,8 @@ mod tests {
 		let Picture::Srgb8(image) = decode_still(&png, None).unwrap() else {
 			panic!("PNG stays 8-bit sRGB");
 		};
-		assert_eq!(image.get_pixel(0, 0).0, [100, 50, 0, 128]);
+		// 保存されたまま（乗算は読み込みの解釈で）
+		assert_eq!(image.get_pixel(0, 0).0, [200, 100, 0, 128]);
 		assert!(decode_still(&dir.join("missing.png"), None).is_err());
 	}
 }

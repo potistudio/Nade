@@ -1,26 +1,22 @@
-//! Footage interpretation: decoded pixel values → the working space's
-//! premultiplied scene-linear Rec.709 light (see
+//! Footage interpretation: decoded pixel values, as the file stores them →
+//! the working space's premultiplied scene-linear Rec.709 light (see
 //! [`nade_core::color::InputColor`]).
 
+use half::f16;
 use nade_color::DisplayTransform;
-use nade_core::color::{InputColor, InputColorSpace, srgb_to_linear};
+use nade_core::color::{AlphaMode, ColorView, InputColor, InputColorSpace, srgb_to_linear};
 use rayon::prelude::*;
 
 use crate::{LinearImage, Picture};
 
-/// `picture` read as `color` says. `exr_layer` is the OpenEXR pass it was
-/// decoded from (data passes stay as they are). Pictures already in the
-/// working space come back untouched; 8-bit sRGB footage stays 8-bit.
-pub(crate) fn interpret(picture: Picture, color: &InputColor, exr_layer: Option<&str>) -> Picture {
-	let float = matches!(picture, Picture::Linear(_));
-	let data = exr_layer.is_some_and(nade_core::is_data_pass);
-	let (space, view) = color.resolve(float, data);
-	let unchanged = view.is_none()
-		&& match &picture {
-			Picture::Srgb8(_) => space == InputColorSpace::Srgb,
-			Picture::Linear(_) => space.is_identity(),
-		};
-	if unchanged {
+/// `picture`, decoded as stored, read as `color` says. `exr_layer` is the
+/// OpenEXR pass it was decoded from (data passes stay as they are).
+/// Pictures already in the working space keep their storage; 8-bit sRGB
+/// footage stays 8-bit.
+pub(crate) fn interpret(mut picture: Picture, color: &InputColor, exr_layer: Option<&str>) -> Picture {
+	let (alpha, space, view) = resolve(&picture, color, exr_layer);
+	if keeps_color(&picture, space, view) {
+		apply_alpha(&mut picture, alpha);
 		return picture;
 	}
 	let display = view.map(|view| DisplayTransform::new(&view));
@@ -33,31 +29,101 @@ pub(crate) fn interpret(picture: Picture, color: &InputColor, exr_layer: Option<
 				Picture::Srgb8(image) => image.get_pixel(x, y).0.map(|byte| f32::from(byte) / 255.0),
 				Picture::Linear(image) => image.texel(x, y),
 			};
-			convert(value, space, display.as_ref())
+			convert(value, alpha, space, display.as_ref())
 		})
 		.collect();
 	Picture::Linear(LinearImage::from_pixels(width, height, pixels))
 }
 
-/// One premultiplied pixel value in `space` → premultiplied working light,
-/// through the input view when there is one.
+/// Whether [`interpret`] would give `picture` back as it is: it is in the
+/// working space already, its alpha premultiplied or every pixel opaque.
+pub(crate) fn leaves_alone(picture: &Picture, color: &InputColor, exr_layer: Option<&str>) -> bool {
+	let (alpha, space, view) = resolve(picture, color, exr_layer);
+	keeps_color(picture, space, view) && (alpha == AlphaMode::Premultiplied || is_opaque(picture))
+}
+
+fn resolve(
+	picture: &Picture,
+	color: &InputColor,
+	exr_layer: Option<&str>,
+) -> (AlphaMode, InputColorSpace, Option<ColorView>) {
+	let float = matches!(picture, Picture::Linear(_));
+	let data = exr_layer.is_some_and(nade_core::is_data_pass);
+	let (space, view) = color.resolve(float, data);
+	(color.resolve_alpha(float, data), space, view)
+}
+
+/// Whether the picture's values are the working space's already.
+fn keeps_color(picture: &Picture, space: InputColorSpace, view: Option<ColorView>) -> bool {
+	view.is_none()
+		&& match picture {
+			Picture::Srgb8(_) => space == InputColorSpace::Srgb,
+			Picture::Linear(_) => space.is_identity(),
+		}
+}
+
+fn is_opaque(picture: &Picture) -> bool {
+	match picture {
+		Picture::Srgb8(image) => image.pixels().all(|pixel| pixel[3] == u8::MAX),
+		Picture::Linear(image) => image.pixels().iter().all(|pixel| pixel[3] == f16::ONE),
+	}
+}
+
+/// Alpha stored as `alpha` → premultiplied, in place.
+fn apply_alpha(picture: &mut Picture, alpha: AlphaMode) {
+	match (picture, alpha) {
+		(_, AlphaMode::Premultiplied | AlphaMode::Auto) => {}
+		(Picture::Srgb8(image), AlphaMode::Straight) => crate::decode::premultiply(image),
+		(Picture::Srgb8(image), AlphaMode::Ignore) => {
+			for pixel in image.pixels_mut() {
+				pixel[3] = u8::MAX;
+			}
+		}
+		(Picture::Linear(image), AlphaMode::Straight) => image.pixels_mut().par_iter_mut().for_each(|pixel| {
+			if pixel[3] != f16::ONE {
+				let alpha = pixel[3].to_f32();
+				for channel in &mut pixel[..3] {
+					*channel = f16::from_f32(channel.to_f32() * alpha);
+				}
+			}
+		}),
+		(Picture::Linear(image), AlphaMode::Ignore) => {
+			for pixel in image.pixels_mut() {
+				pixel[3] = f16::ONE;
+			}
+		}
+	}
+}
+
+/// One pixel value in `space`, its alpha stored as `alpha` → premultiplied
+/// working light, through the input view when there is one.
 #[inline]
-fn convert([r, g, b, a]: [f32; 4], space: InputColorSpace, display: Option<&DisplayTransform>) -> [f32; 4] {
+fn convert(
+	[r, g, b, a]: [f32; 4],
+	alpha: AlphaMode,
+	space: InputColorSpace,
+	display: Option<&DisplayTransform>,
+) -> [f32; 4] {
 	// 非線形な変換は乗算を外した色に掛ける（Blender と同じく、α が 0 か 1 のときは外さない）
-	let divide = a > 0.0 && a < 1.0;
-	let straight = if divide { [r / a, g / a, b / a] } else { [r, g, b] };
+	let (straight, a) = match alpha {
+		AlphaMode::Ignore => ([r, g, b], 1.0),
+		AlphaMode::Straight => ([r, g, b], a),
+		AlphaMode::Premultiplied | AlphaMode::Auto if a > 0.0 && a < 1.0 => ([r / a, g / a, b / a], a),
+		AlphaMode::Premultiplied | AlphaMode::Auto => ([r, g, b], a),
+	};
 	let mut linear = space.to_linear_rec709(straight);
 	if let Some(display) = display {
 		linear = display.display(linear).map(srgb_to_linear);
 	}
-	let [r, g, b] = if divide { linear.map(|value| value * a) } else { linear };
+	let keep = a >= 1.0 || (a <= 0.0 && alpha != AlphaMode::Straight);
+	let [r, g, b] = if keep { linear } else { linear.map(|value| value * a) };
 	[r, g, b, a]
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use nade_core::color::{ColorView, ViewTransform};
+	use nade_core::color::ViewTransform;
 
 	fn linear(pixel: [f32; 4]) -> Picture {
 		Picture::Linear(LinearImage::from_pixel(1, 1, pixel))
@@ -74,11 +140,92 @@ mod tests {
 		);
 	}
 
+	/// Straight alpha is multiplied in, premultiplied kept, ignored alpha
+	/// dropped; data passes are values, never color over alpha.
+	#[test]
+	fn alpha_is_read_as_the_footage_stores_it() {
+		let alpha = |alpha| InputColor {
+			alpha,
+			..InputColor::default()
+		};
+		let srgb = || Picture::Srgb8(image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 0, 128])));
+		let bytes = |picture: Picture| {
+			let Picture::Srgb8(image) = picture else {
+				panic!("8-bit sRGB footage stays 8-bit");
+			};
+			image.get_pixel(0, 0).0
+		};
+		// 8 ビットは自動でストレート
+		assert_eq!(
+			bytes(interpret(srgb(), &InputColor::default(), None)),
+			[100, 50, 0, 128]
+		);
+		assert_eq!(
+			bytes(interpret(srgb(), &alpha(AlphaMode::Straight), None)),
+			[100, 50, 0, 128]
+		);
+		assert_eq!(
+			bytes(interpret(srgb(), &alpha(AlphaMode::Premultiplied), None)),
+			[200, 100, 0, 128]
+		);
+		assert_eq!(
+			bytes(interpret(srgb(), &alpha(AlphaMode::Ignore), None)),
+			[200, 100, 0, 255]
+		);
+
+		// float は自動で乗算済み
+		let half = || linear([0.5, 0.25, 0.0, 0.5]);
+		assert_eq!(interpret(half(), &InputColor::default(), None), half());
+		assert_eq!(
+			interpret(half(), &alpha(AlphaMode::Straight), None),
+			linear([0.25, 0.125, 0.0, 0.5])
+		);
+		assert_eq!(
+			interpret(half(), &alpha(AlphaMode::Ignore), None),
+			linear([0.5, 0.25, 0.0, 1.0])
+		);
+		assert_eq!(
+			interpret(half(), &alpha(AlphaMode::Straight), Some("Beauty.Depth")),
+			half()
+		);
+
+		// 色を変換するときも同じ: ストレートの色を変換してから掛ける
+		let as_linear = InputColor {
+			space: InputColorSpace::LinearRec709,
+			alpha: AlphaMode::Straight,
+			..InputColor::default()
+		};
+		let read = interpret(srgb(), &as_linear, None).linear_pixel(0, 0);
+		assert!((read[0] - 200.0 / 255.0 * 128.0 / 255.0).abs() < 1e-3, "{read:?}");
+		let clear = interpret(linear([1.0, 1.0, 1.0, 0.0]), &as_linear, None).linear_pixel(0, 0);
+		assert_eq!(clear, [0.0, 0.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn opaque_or_premultiplied_pictures_are_left_alone() {
+		let straight = InputColor::default();
+		let opaque = Picture::Srgb8(image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 255])));
+		assert!(leaves_alone(&opaque, &straight, None));
+		let half = Picture::Srgb8(image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 128])));
+		assert!(!leaves_alone(&half, &straight, None));
+		let premultiplied = InputColor {
+			alpha: AlphaMode::Premultiplied,
+			..InputColor::default()
+		};
+		assert!(leaves_alone(&half, &premultiplied, None));
+		let as_linear = InputColor {
+			space: InputColorSpace::LinearRec709,
+			..premultiplied
+		};
+		assert!(!leaves_alone(&opaque, &as_linear, None));
+	}
+
 	#[test]
 	fn spaces_convert_into_rec709() {
 		let as_linear = InputColor {
 			space: InputColorSpace::LinearRec709,
 			view: None,
+			..InputColor::default()
 		};
 		let srgb = Picture::Srgb8(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 128, 0, 255])));
 		let read = interpret(srgb, &as_linear, None);
@@ -90,6 +237,7 @@ mod tests {
 		let acescg = InputColor {
 			space: InputColorSpace::AcesCg,
 			view: None,
+			..InputColor::default()
 		};
 		let red = interpret(linear([1.0, 0.0, 0.0, 1.0]), &acescg, None).linear_pixel(0, 0);
 		assert!((red[0] - 1.705).abs() < 1e-2 && red[1] < 0.0, "{red:?}");
@@ -110,6 +258,7 @@ mod tests {
 				transform: ViewTransform::PbrNeutral,
 				..ColorView::default()
 			}),
+			..InputColor::default()
 		};
 		let bright = interpret(linear([8.0, 8.0, 8.0, 1.0]), &toned, None).linear_pixel(0, 0);
 		assert!(bright[0] > 0.9 && bright[0] <= 1.0, "{bright:?}");
