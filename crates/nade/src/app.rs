@@ -261,7 +261,7 @@ impl App {
 				ObjectId::Composition(composition),
 			)));
 		}
-		project.compositions().into_iter().find_map(|composition| {
+		let layer = project.compositions().into_iter().find_map(|composition| {
 			let instance = project
 				.composition(&composition)?
 				.all_objects()
@@ -270,6 +270,14 @@ impl App {
 			Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
 				ObjectId::Instance { composition, instance },
 			)))
+		});
+		// どちらでもなければアセットブラウザの素材
+		layer.or_else(|| {
+			project
+				.assets()
+				.into_iter()
+				.find(|id| project.asset(*id).is_some_and(|asset| asset.name == name))
+				.map(|id| AppPanelMessage::Assets(AssetBrowserMessage::Select(id)))
 		})
 	}
 
@@ -651,9 +659,19 @@ impl App {
 
 			#[cfg(debug_assertions)]
 			Message::DevSelect(name) => match self.dev_selection(&name) {
-				Some(selection) => self.update(Message::PanelSystem(
-					nade_panel_system::PanelSystemMessage::AppMessage(selection),
-				)),
+				Some(selection) => {
+					let asset = matches!(selection, AppPanelMessage::Assets(_));
+					let task = self.update(Message::PanelSystem(nade_panel_system::PanelSystemMessage::AppMessage(
+						selection,
+					)));
+					if asset {
+						// アセットブラウザを押したときと同じくインスペクターに出す。押していないので、
+						// 押下で構えるドラッグは要らない（離す操作が来ず、カーソルが動くと始まってしまう）
+						self.inspecting_asset = true;
+						self.cancel_asset_drag();
+					}
+					task
+				}
 				None => {
 					tracing::warn!("devtools: nothing is called “{name}”");
 					Task::none()
