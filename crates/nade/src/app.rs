@@ -2415,6 +2415,33 @@ impl App {
 			.collect()
 	}
 
+	/// タイムラインのクリップごとの、連番の欠けたフレームが映る区間（コンポ時間）
+	fn clip_missing_frames(&self) -> std::collections::HashMap<usize, Vec<[f32; 2]>> {
+		self.timeline
+			.model
+			.tracks
+			.iter()
+			.flat_map(|track| track.clips.iter())
+			.filter_map(|clip| {
+				let instance = self
+					.project
+					.composition(&clip.composition_id?)?
+					.get(clip.instance_id?)?;
+				let source = instance.content().as_media()?;
+				let sequence = source.sequence.as_ref()?;
+				let fps = source.info.fps?.max(1.0);
+				// 素材の先頭フレームが置かれる時刻
+				let origin = instance.start_time() - instance.source_offset;
+				let spans: Vec<[f32; 2]> = sequence
+					.missing_indices()
+					.map(|[from, to]| [origin + from as f32 / fps, origin + (to + 1) as f32 / fps])
+					.filter(|[start, end]| *end > instance.start_time() && *start < instance.end_time())
+					.collect();
+				(!spans.is_empty()).then_some((clip.id, spans))
+			})
+			.collect()
+	}
+
 	/// Timeline keyframe drag: keys that sat at `origin` move to `time`. The
 	/// key ids are pinned when the drag starts, so keys that get clamped by
 	/// their neighbours keep following the pointer.
@@ -3638,6 +3665,7 @@ impl App {
 				fps: self.composition_fps(),
 				duration: self.composition_duration(),
 				keyframes: self.clip_keyframes(),
+				missing_frames: self.clip_missing_frames(),
 				work_area: self.work_area(),
 				drop_preview: self
 					.asset_drag

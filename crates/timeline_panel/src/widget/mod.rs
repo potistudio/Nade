@@ -51,6 +51,9 @@ pub struct TimelineWidget<'a> {
 	duration: Option<f32>,
 	/// Keyframe times per clip id (absolute composition time).
 	keyframes: HashMap<usize, Vec<f32>>,
+	/// `[start, end]` spans per clip id (absolute composition time) where the
+	/// clip's image sequence has no frames of its own.
+	missing_frames: HashMap<usize, Vec<[f32; 2]>>,
 	/// Work area `[start, end]` (seconds).
 	work_area: Option<[f32; 2]>,
 	drop_preview: Option<DropPreview>,
@@ -69,6 +72,7 @@ impl<'a> TimelineWidget<'a> {
 			fps: 30.0,
 			duration: None,
 			keyframes: HashMap::new(),
+			missing_frames: HashMap::new(),
 			work_area: None,
 			drop_preview: None,
 		}
@@ -101,6 +105,12 @@ impl<'a> TimelineWidget<'a> {
 	/// Keyframe times to mark on clips, keyed by clip id.
 	pub fn keyframes(mut self, keyframes: HashMap<usize, Vec<f32>>) -> Self {
 		self.keyframes = keyframes;
+		self
+	}
+
+	/// Spans to mark as missing image sequence frames, keyed by clip id.
+	pub fn missing_frames(mut self, spans: HashMap<usize, Vec<[f32; 2]>>) -> Self {
+		self.missing_frames = spans;
 		self
 	}
 

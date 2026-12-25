@@ -84,6 +84,8 @@ pub mod colors {
 	/// Playhead — system blue.
 	pub const PLAYHEAD: Color = style::ACCENT_COLOR;
 	pub const KEYFRAME: Color = style::KEYFRAME_COLOR;
+	/// Hatching over the span of an image sequence layer whose frames are missing.
+	pub const MISSING_FRAMES_HATCH: Color = Color::BLACK;
 
 	pub const CLIP_OUTLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.10);
 	pub const CLIP_SELECTED_OUTLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.90);

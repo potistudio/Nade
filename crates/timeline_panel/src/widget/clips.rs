@@ -179,10 +179,70 @@ impl TimelineWidget<'_> {
 			);
 		}
 
+		self.draw_missing_frames(frame, state, timeline_rect, clip, clip_rect, dim);
 		self.draw_keyframes(frame, state, timeline_rect, clip, clip_rect, dim);
 
 		if is_hovered && !is_duplicate {
 			self.draw_resize_handles(frame, clip_rect);
+		}
+	}
+
+	/// 連番の欠けたフレームの区間: 本体を暗くして斜線を引く（トラック色に依らず読める）
+	fn draw_missing_frames(
+		&self,
+		frame: &mut canvas::Frame,
+		state: &TimelineInteraction,
+		timeline_rect: Rectangle,
+		clip: &TimelineClip,
+		clip_rect: Rectangle,
+		dim: f32,
+	) {
+		const HATCH_SPACING: f32 = 4.0;
+		let Some(spans) = self.missing_frames.get(&clip.id) else {
+			return;
+		};
+		// 角丸の外へはみ出さないよう、両端を角の分だけ内側に収める
+		let left = clip_rect.x + CLIP_CORNER_RADIUS * 0.5;
+		let right = clip_rect.x + clip_rect.width - CLIP_CORNER_RADIUS * 0.5;
+		for &[start, end] in spans {
+			let x_start = state.time_to_x(start, timeline_rect.x).max(left);
+			let x_end = state.time_to_x(end, timeline_rect.x).min(right);
+			if x_end <= x_start {
+				continue;
+			}
+			// 1 フレームでも見えるよう最低 2px は取る
+			let span = Rectangle::new(
+				Point::new(x_start, clip_rect.y),
+				Size::new((x_end - x_start).max(2.0), clip_rect.height),
+			);
+			frame.fill_rectangle(
+				span.position(),
+				span.size(),
+				Color::from_rgba(0.0, 0.0, 0.0, 0.35 * dim),
+			);
+			// 右上がりの斜線を区間の矩形で切り取って引く
+			let hatch = Path::new(|builder| {
+				let (left, right, bottom) = (span.x, span.x + span.width, span.y + span.height);
+				let mut x = left - span.height;
+				while x < right {
+					let from = (left - x).max(0.0);
+					let to = (right - x).min(span.height);
+					if from < to {
+						builder.move_to(Point::new(x + from, bottom - from));
+						builder.line_to(Point::new(x + to, bottom - to));
+					}
+					x += HATCH_SPACING;
+				}
+			});
+			frame.stroke(
+				&hatch,
+				Stroke::default()
+					.with_color(Color {
+						a: 0.55 * dim,
+						..colors::MISSING_FRAMES_HATCH
+					})
+					.with_width(1.0),
+			);
 		}
 	}
 
