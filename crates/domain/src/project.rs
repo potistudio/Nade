@@ -522,7 +522,11 @@ impl Project {
 /// 10: assets may say how their footage is read (`color`: input color space and view); older
 ///    files read every asset as Auto, and older versions refuse these files instead of showing
 ///    such footage in the wrong colors.
-const PROJECT_FORMAT: u32 = 10;
+/// 11: assets may set the rate their image sequence plays at (`frame_rate`) and how their
+///    alpha is read (`color.alpha`); older files play sequences at the composition rate and
+///    read alpha as Auto, and older versions refuse these files instead of retiming such
+///    layers or showing their edges wrong.
+const PROJECT_FORMAT: u32 = 11;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
