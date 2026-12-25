@@ -49,6 +49,7 @@ use crate::message::{
 use crate::panel_content::PanelContent;
 use crate::panels;
 use crate::services::export::ExportTask;
+use crate::services::footage::Rescan;
 use crate::services::render_service::{RenderConnection, build_render_stream};
 use crate::services::render_worker::{RenderJob, RenderWorker};
 use crate::shell::menu::{self, Entry, MenuKind, OpenMenu};
@@ -565,6 +566,13 @@ impl App {
 				}
 			}
 
+			Message::WindowFocused => self.rescan_footage(Rescan::Everything),
+			Message::FootageChanged(paths) => self.rescan_footage(Rescan::Paths(paths)),
+			Message::FootageRescanned(found) => {
+				self.apply_rescanned_footage(found);
+				Task::none()
+			}
+
 			Message::WindowResized(size) => {
 				self.window_size = size;
 				self.panel_system
@@ -852,6 +860,10 @@ impl App {
 				Task::none()
 			}
 			ShellMessage::ImportMedia => Self::pick_media_file(),
+			ShellMessage::ReloadFootage => {
+				self.show_toast(Icon::Import, "Reloading footage".to_string());
+				self.rescan_footage(Rescan::Reload)
+			}
 			ShellMessage::OpenProject => Task::perform(
 				async {
 					rfd::AsyncFileDialog::new()
@@ -1387,6 +1399,12 @@ impl App {
 					Entry::Separator,
 				];
 				entries.extend(menu::import_entries(shell));
+				entries.push(Entry::when(
+					self.has_footage(),
+					"Reload Footage",
+					"",
+					shell(ShellMessage::ReloadFootage),
+				));
 				entries.push(Entry::when(has_comp, "Export…", "⌘M", shell(ShellMessage::Export)));
 				entries
 			}
@@ -3442,6 +3460,72 @@ impl App {
 		Task::batch(tasks)
 	}
 
+	/// Folders holding the project's footage, for the watcher.
+	fn footage_folders(&self) -> crate::services::footage::FootageFolders {
+		let mut folders: Vec<PathBuf> = self
+			.project
+			.assets()
+			.into_iter()
+			.filter_map(|id| self.project.asset(id))
+			.filter(|asset| asset.kind().is_media())
+			.filter_map(|asset| match &asset.sequence {
+				Some(sequence) => Some(sequence.directory.clone()),
+				None => asset.source_path.as_deref()?.parent().map(std::path::Path::to_path_buf),
+			})
+			.collect();
+		folders.sort();
+		folders.dedup();
+		crate::services::footage::FootageFolders(folders)
+	}
+
+	/// Looks at footage on disk again in the background:
+	/// [`Message::FootageRescanned`] brings what changed.
+	fn rescan_footage(&self, scope: Rescan) -> Task<Message> {
+		let sequences: Vec<(AssetId, nade_core::ImageSequence)> = self
+			.project
+			.assets()
+			.into_iter()
+			.filter_map(|id| Some((id, self.project.asset(id)?.sequence.clone()?)))
+			.collect();
+		if !self.has_footage() {
+			return Task::none();
+		}
+		Task::perform(
+			async move {
+				tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, sequences))
+					.await
+					.unwrap_or_default()
+			},
+			Message::FootageRescanned,
+		)
+	}
+
+	/// Whether the project holds any media asset.
+	fn has_footage(&self) -> bool {
+		self.project
+			.assets()
+			.into_iter()
+			.any(|id| self.project.asset(id).is_some_and(|asset| asset.kind().is_media()))
+	}
+
+	/// Takes what looking at the footage again found: frames rendered or
+	/// deleted since reach the sequences' layers (and every undo step, as
+	/// they are the disk's state, not an edit), and the preview is drawn
+	/// again when anything it shows may have changed.
+	fn apply_rescanned_footage(&mut self, found: crate::services::footage::Rescanned) {
+		let mut changed = found.files_changed;
+		for (asset, missing) in found.sequences {
+			if self.project.set_sequence_missing(asset, &missing) {
+				self.history
+					.apply_to_steps(|step| step.set_sequence_missing(asset, &missing));
+				changed = true;
+			}
+		}
+		if changed {
+			self.request_preview_refresh();
+		}
+	}
+
 	fn pick_media_file() -> Task<Message> {
 		Task::perform(
 			async {
@@ -3914,11 +3998,12 @@ impl App {
 			Subscription::none()
 		};
 		let close = iced::window::close_requests().map(Message::CloseRequested);
+		let footage = Subscription::run_with(self.footage_folders(), crate::services::footage::watch);
 		#[cfg(target_os = "macos")]
 		let native_menu = Subscription::run(shell::native_menu::events);
 		#[cfg(not(target_os = "macos"))]
 		let native_menu = Subscription::none();
 
-		Subscription::batch([render_subscription, events, tick, close, native_menu])
+		Subscription::batch([render_subscription, events, tick, close, native_menu, footage])
 	}
 }

@@ -88,6 +88,8 @@ pub enum ShellMessage {
 	/// プロジェクトを保存（未保存なら保存先を尋ねる）
 	SaveProject,
 	SaveProjectAs,
+	/// すべての素材をディスクから読み直す（AE の Reload Footage）
+	ReloadFootage,
 	/// 現在のコンポジションを動画ファイルへ書き出す
 	Export,
 	CancelExport,
@@ -114,6 +116,12 @@ pub enum Message {
 	EscapePressed(bool),
 	/// ウィンドウサイズ変更
 	WindowResized(iced::Size),
+	/// ウィンドウが前面に戻ってきた（別のアプリでレンダーし直したかもしれない）
+	WindowFocused,
+	/// 素材のフォルダでファイルが書き込まれた
+	FootageChanged(Vec<PathBuf>),
+	/// 素材の見直しが終わった
+	FootageRescanned(crate::services::footage::Rescanned),
 	/// 定期更新（再生中のアニメーション用）
 	Tick,
 	/// パネルシステムメッセージ

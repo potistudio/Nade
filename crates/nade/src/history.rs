@@ -112,6 +112,14 @@ impl History {
 		self.redo.clear();
 	}
 
+	/// Gives the current state and every undo and redo step the same
+	/// change: one that is not an edit (frames that appeared on disk), so
+	/// stepping back or forth neither undoes it nor records it as a step.
+	pub fn apply_to_steps(&mut self, mut change: impl FnMut(&mut ProjectSnapshot)) {
+		change(&mut self.current);
+		self.undo.iter_mut().chain(self.redo.iter_mut()).for_each(change);
+	}
+
 	/// Step back. Returns `false` when there is nothing to undo.
 	pub fn undo(&mut self, project: &mut Project) -> bool {
 		self.checkpoint(project);
@@ -149,6 +157,45 @@ impl History {
 mod tests {
 	use super::*;
 	use nade_core::NodeId;
+
+	#[test]
+	fn changes_applied_to_every_step_survive_undo_and_redo() {
+		let mut project = Project::default();
+		let sequence =
+			nade_core::ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 3, [1, 4]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "f", 0.0, 1.0);
+		layer.set_content(nade_domain::InstanceContent::Media(
+			nade_domain::MediaSource::image_sequence(
+				asset,
+				sequence.path(1),
+				nade_core::MediaInfo::still(4, 4),
+				sequence,
+				24.0,
+			),
+		));
+		let layer = layer.id();
+		let mut history = History::new(&project);
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(1));
+		assert!(history.checkpoint(&project));
+
+		// レンダーし直して 2・3 が描き上がった（編集ではない）
+		assert!(project.set_sequence_missing(asset, &[]));
+		history.apply_to_steps(|step| step.set_sequence_missing(asset, &[]));
+		assert!(!history.checkpoint(&project), "not an undo step");
+		let missing = |project: &Project| {
+			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
+			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
+		};
+		assert!(history.undo(&mut project));
+		assert!(missing(&project).is_empty());
+		assert!(history.redo(&mut project));
+		assert!(missing(&project).is_empty());
+	}
 
 	#[test]
 	fn undo_and_redo_walk_the_steps() {
