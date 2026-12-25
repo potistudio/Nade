@@ -26,6 +26,9 @@ pub struct LayerTarget<'a> {
 	pub input_view_unavailable: Option<String>,
 	/// The footage of a media layer's asset was not found on disk.
 	pub footage_offline: bool,
+	/// Rate set on a media layer's asset for its image sequence (`None`:
+	/// the composition's).
+	pub frame_rate: Option<f32>,
 	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
 	/// non-empty the Text section shows and edits the selection's style.
 	pub text_selection: Option<std::ops::Range<usize>>,

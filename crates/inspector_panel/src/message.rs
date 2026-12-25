@@ -712,6 +712,9 @@ pub enum InspectorMessage {
 	SetFootageExposure(f32),
 	/// Pick other footage for the asset (Replace Footage).
 	ReplaceFootage,
+	/// Frames per second the asset's image sequence plays at (`None`: the
+	/// composition's rate).
+	SetFootageRate(Option<f32>),
 	/// Open the composition a comp layer plays.
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.

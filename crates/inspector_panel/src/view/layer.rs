@@ -93,15 +93,7 @@ pub(crate) fn layer_view<'a>(
 			fit,
 			ui,
 			now,
-			footage_rows(
-				source,
-				instance,
-				layer.fps,
-				layer.exr_passes,
-				layer.input_color,
-				layer.input_view_unavailable.clone(),
-				layer.footage_offline,
-			),
+			footage_rows(source, &layer),
 		));
 	}
 

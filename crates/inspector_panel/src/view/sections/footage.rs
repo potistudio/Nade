@@ -9,11 +9,11 @@ use nade_constants::style::{
 };
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_core::color::{InputColor, InputColorSpace, ViewTransform};
-use nade_domain::{Asset, AssetType, Instance, MediaKind, MediaSource};
+use nade_domain::{Asset, AssetType, MediaKind, MediaSource};
 
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
-use crate::target::PassChoice;
+use crate::target::{LayerTarget, PassChoice};
 use crate::view::{ROW_HEIGHT, labelled};
 
 pub(crate) fn fit_button<'a>() -> Element<'a, InspectorMessage> {
@@ -42,15 +42,11 @@ impl std::fmt::Display for InputViewChoice {
 	}
 }
 
-pub(crate) fn footage_rows<'a>(
-	source: &'a MediaSource,
-	instance: &Instance,
-	fps: f32,
-	passes: &'a [String],
-	color: InputColor,
-	view_unavailable: Option<String>,
-	offline: bool,
-) -> Element<'a, InspectorMessage> {
+/// Facts of a media layer's footage, then how its asset is read.
+pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>) -> Element<'a, InspectorMessage> {
+	let (instance, fps, passes) = (layer.instance, layer.fps, layer.exr_passes);
+	let (color, view_unavailable) = (layer.input_color, layer.input_view_unavailable.clone());
+	let (offline, frame_rate) = (layer.footage_offline, layer.frame_rate);
 	let fact = |label: &'a str, value: String| -> Element<'a, InspectorMessage> {
 		labelled(label, mono_label(value, FONT_UI).color(TEXT_PRIMARY_COLOR).into())
 	};
@@ -94,11 +90,10 @@ pub(crate) fn footage_rows<'a>(
 			view_unavailable,
 		));
 	}
-	if let Some(rate) = source
-		.info
-		.fps
-		.filter(|_| matches!(source.kind, MediaKind::Video | MediaKind::ImageSequence))
-	{
+	if source.kind == MediaKind::ImageSequence {
+		// 連番の再生レートは素材の設定（コンポのまま なら置いたコンポのレート）
+		rows = rows.push(rate_row(frame_rate, source.info.fps));
+	} else if let Some(rate) = source.info.fps.filter(|_| source.kind == MediaKind::Video) {
 		rows = rows.push(fact("Rate", format!("{rate:.2} fps")));
 	}
 	if let Some(sequence) = &source.sequence {
@@ -122,6 +117,61 @@ pub(crate) fn footage_rows<'a>(
 		rows = rows.push(fact("Audio", "Yes".to_string()));
 	}
 	rows.into()
+}
+
+/// Rates offered for an image sequence, besides the composition's.
+const SEQUENCE_RATES: [f32; 11] = [12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0];
+
+/// An entry of the image sequence "Rate" picker: a rate, or the
+/// composition's (`shown`: the rate that is, when known).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RateChoice {
+	rate: Option<f32>,
+	shown: Option<f32>,
+}
+
+impl std::fmt::Display for RateChoice {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let fps = |rate: f32| {
+			// 23.976 や 29.97 は桁を残し、整数のレートは小数を付けない
+			let text = format!("{rate:.3}");
+			text.trim_end_matches('0').trim_end_matches('.').to_string()
+		};
+		match (self.rate, self.shown) {
+			(Some(rate), _) => write!(f, "{} fps", fps(rate)),
+			(None, Some(shown)) => write!(f, "Composition ({} fps)", fps(shown)),
+			(None, None) => f.write_str("Composition"),
+		}
+	}
+}
+
+/// Rate an image sequence plays at: the asset's (After Effects' Assume
+/// This Frame Rate), or the composition's. `shown` is the rate the layer
+/// plays at, for the composition entry.
+fn rate_row<'a>(rate: Option<f32>, shown: Option<f32>) -> Element<'a, InspectorMessage> {
+	let choice = |rate| RateChoice { rate, shown };
+	let mut choices: Vec<RateChoice> = std::iter::once(None)
+		.chain(SEQUENCE_RATES.into_iter().map(Some))
+		.map(choice)
+		.collect();
+	// プロジェクトに書かれた一覧に無いレートも選ばれたまま見せる
+	if let Some(rate) = rate
+		&& !SEQUENCE_RATES.iter().any(|known| (known - rate).abs() < 1e-3)
+	{
+		choices.push(choice(Some(rate)));
+	}
+	let selected = choices.iter().copied().find(|entry| match (entry.rate, rate) {
+		(Some(entry), Some(rate)) => (entry - rate).abs() < 1e-3,
+		(None, None) => true,
+		_ => false,
+	});
+	labelled(
+		"Rate",
+		picker(pick_list(choices, selected, |choice: RateChoice| {
+			InspectorMessage::SetFootageRate(choice.rate)
+		}))
+		.into(),
+	)
 }
 
 /// The footage's file name with the Replace Footage button; a file missing
@@ -203,9 +253,11 @@ pub(crate) fn asset_rows<'a>(
 		};
 		rows = rows.push(input_color_rows(asset.color, note, view_unavailable));
 	}
-	if let Some(rate) = info
+	if asset.kind() == AssetType::ImageSequence {
+		rows = rows.push(rate_row(asset.frame_rate, None));
+	} else if let Some(rate) = info
 		.and_then(|info| info.fps)
-		.filter(|_| matches!(asset.kind(), AssetType::Video | AssetType::ImageSequence))
+		.filter(|_| asset.kind() == AssetType::Video)
 	{
 		rows = rows.push(fact("Rate", format!("{rate:.2} fps")));
 	}

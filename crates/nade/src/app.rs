@@ -2762,6 +2762,7 @@ impl App {
 			| InspectorMessage::SetFootageLook(_)
 			| InspectorMessage::SetFootageExposure(_) => self.apply_footage_color(msg),
 			InspectorMessage::ReplaceFootage => self.replace_footage_requested = true,
+			InspectorMessage::SetFootageRate(rate) => self.set_footage_rate(rate),
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
@@ -3266,6 +3267,25 @@ impl App {
 			.map(|source| source.asset)
 	}
 
+	/// Has the shown footage's image sequence play at `rate` (`None`: the
+	/// composition's), its layers following.
+	fn set_footage_rate(&mut self, rate: Option<f32>) {
+		let Some(asset) = self.footage_asset() else {
+			return;
+		};
+		let rate = rate.filter(|rate| rate.is_finite()).map(|rate| rate.clamp(1.0, 240.0));
+		self.project.set_frame_rate(asset, rate);
+		// レイヤーの長さが変わったのでタイムラインを作り直し、選択は戻す
+		if let Some(composition) = self.active_composition {
+			let selected = self.project_pane.selected_id;
+			self.open_composition(composition);
+			if let Some(ObjectId::Instance { composition, instance }) = selected {
+				self.sync_timeline_selection_from_object(ObjectId::Instance { composition, instance });
+			}
+		}
+		self.request_preview_refresh();
+	}
+
 	fn apply_footage_color(&mut self, msg: InspectorMessage) {
 		let Some(asset) = self.footage_asset().and_then(|id| self.project.asset_mut(id)) else {
 			return;
@@ -3409,6 +3429,7 @@ impl App {
 						.view
 						.and_then(|view| nade_color::unavailable_reason(view.transform)),
 					footage_offline: media_asset.is_some_and(|asset| asset.offline),
+					frame_rate: media_asset.and_then(|asset| asset.frame_rate),
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
@@ -3915,8 +3936,11 @@ impl App {
 		let duration = match kind {
 			MediaKind::Image => 5.0,
 			MediaKind::Video | MediaKind::Audio => info.duration.unwrap_or(5.0),
-			// 連番は置き先のコンポの 1 フレームに 1 枚ずつ割り当てる
-			MediaKind::ImageSequence => asset.sequence.as_ref()?.duration(fps),
+			// 連番は素材のレートで、未設定なら置き先のコンポの 1 フレームに 1 枚ずつ
+			MediaKind::ImageSequence => asset
+				.sequence
+				.as_ref()?
+				.duration(asset.frame_rate.unwrap_or(fps).max(1.0)),
 		}
 		.max(1.0 / fps);
 		Some((kind, duration))
@@ -3952,6 +3976,7 @@ impl App {
 			None => asset.name.clone(),
 		};
 		let sequence = asset.sequence.clone();
+		let frame_rate = asset.frame_rate;
 		let (Some(path), Some(info), Some((kind, duration))) =
 			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
 		else {
@@ -3978,7 +4003,7 @@ impl App {
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
 		let mut source = match sequence.filter(|_| kind == MediaKind::ImageSequence) {
-			Some(sequence) => MediaSource::image_sequence(id, path, info, sequence, comp_fps),
+			Some(sequence) => MediaSource::image_sequence(id, path, info, sequence, frame_rate.unwrap_or(comp_fps)),
 			None => MediaSource {
 				asset: id,
 				kind,
