@@ -330,6 +330,24 @@ impl Project {
 		self.nodes.iter_mut().find(|node| node.id() == *id)
 	}
 
+	/// Takes the frames of `asset`'s image sequence now absent on disk into
+	/// the asset and every layer playing it. Returns whether anything
+	/// changed. This is what the disk holds, not an edit: the app gives
+	/// the undo history the same change (see [`ProjectSnapshot::set_sequence_missing`]).
+	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) -> bool {
+		let mut changed = false;
+		if let Some(sequence) = self.asset_mut(asset).and_then(|asset| asset.sequence.as_mut())
+			&& sequence.missing != missing
+		{
+			sequence.missing = missing.to_vec();
+			changed = true;
+		}
+		for composition in self.compositions.values_mut() {
+			changed |= composition.set_sequence_missing(asset, missing);
+		}
+		changed
+	}
+
 	//==== History =============================================================
 	/// Copy of every composition, used for undo / redo.
 	pub fn snapshot(&self) -> ProjectSnapshot {
@@ -506,6 +524,16 @@ struct ProjectFile {
 pub struct ProjectSnapshot {
 	compositions: HashMap<CompositionId, Composition>,
 	asset_colors: Vec<(AssetId, nade_core::color::InputColor)>,
+}
+
+impl ProjectSnapshot {
+	/// [`Project::set_sequence_missing`] for the layers of this step, so
+	/// that undoing to it does not bring back frames that left the disk.
+	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) {
+		for composition in self.compositions.values_mut() {
+			composition.set_sequence_missing(asset, missing);
+		}
+	}
 }
 
 impl Default for Project {
@@ -962,6 +990,46 @@ mod tests {
 		let content = reopened.composition(&comp).unwrap().get(layer).unwrap().content();
 		assert_eq!(content.as_media(), Some(&source));
 		assert!(content.is_timed_media());
+	}
+
+	#[test]
+	fn sequence_frames_found_on_disk_reach_every_layer() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 7]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence,
+			24.0,
+		);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 0.0, 1.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let mut before = project.snapshot();
+
+		assert!(project.set_sequence_missing(asset, &[[5, 6]]));
+		assert!(!project.set_sequence_missing(asset, &[[5, 6]]), "nothing new");
+		let missing = |project: &Project| {
+			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
+			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
+		};
+		assert_eq!(missing(&project), vec![[5, 6]]);
+		assert_eq!(
+			project.asset(asset).unwrap().sequence.as_ref().unwrap().missing,
+			vec![[5, 6]]
+		);
+
+		// 取り消し先にも同じ変更を入れておけば、戻しても欠けは戻らない
+		before.set_sequence_missing(asset, &[[5, 6]]);
+		project.restore(before);
+		assert_eq!(missing(&project), vec![[5, 6]]);
 	}
 
 	#[test]

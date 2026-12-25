@@ -1,6 +1,6 @@
-use nade_core::{Affine, CompositionId, NodeId, color::ColorView, id::InstanceId};
+use nade_core::{Affine, AssetId, CompositionId, NodeId, color::ColorView, id::InstanceId};
 
-use crate::instance::{Instance, TransformProperty};
+use crate::instance::{Instance, InstanceContent, TransformProperty};
 
 /// Composition is a container that manages multiple instances and controls them over time.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -326,6 +326,24 @@ impl Composition {
 	/// タイムライン同期用: 全インスタンスを走査
 	pub fn all_objects(&self) -> impl Iterator<Item = &Instance> {
 		self.instances.iter()
+	}
+
+	/// Gives every layer playing `asset`'s image sequence the frames now
+	/// absent on disk (see [`nade_core::ImageSequence::missing`]). Returns
+	/// whether a layer changed.
+	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) -> bool {
+		let mut changed = false;
+		for instance in &mut self.instances {
+			if let InstanceContent::Media(source) = instance.content_mut()
+				&& source.asset == asset
+				&& let Some(sequence) = &mut source.sequence
+				&& sequence.missing != missing
+			{
+				sequence.missing = missing.to_vec();
+				changed = true;
+			}
+		}
+		changed
 	}
 
 	/// IDでオブジェクトを取得
