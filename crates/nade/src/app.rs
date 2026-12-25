@@ -88,6 +88,8 @@ pub(super) struct App {
 	inspecting_asset: bool,
 	/// この update のあとで素材をディスクに探し直す（プロジェクトを開いた・取り消しで素材の場所が戻った）
 	footage_rescan_pending: bool,
+	/// この update のあとで差し替えるファイルを尋ねる（インスペクターのボタン）
+	replace_footage_requested: bool,
 
 	/// パネルシステム（レイアウト・リサイズ管理）
 	panel_system: PanelSystem<PanelContent>,
@@ -220,6 +222,7 @@ impl App {
 			asset_drag: None,
 			inspecting_asset: false,
 			footage_rescan_pending: false,
+			replace_footage_requested: false,
 			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
@@ -449,6 +452,9 @@ impl App {
 		if std::mem::take(&mut self.footage_rescan_pending) {
 			task = Task::batch([task, self.rescan_footage(Rescan::Everything)]);
 		}
+		if std::mem::take(&mut self.replace_footage_requested) {
+			task = Task::batch([task, self.pick_replacement()]);
+		}
 		// インスペクターは最後に押した選択パネル（アセットブラウザか、それ以外）の選択を出す。
 		// インスペクター自身を押しても切り替えない
 		if pressed {
@@ -576,6 +582,11 @@ impl App {
 			Message::FootageChanged(paths) => self.rescan_footage(Rescan::Paths(paths)),
 			Message::FootageRescanned(found) => {
 				self.apply_rescanned_footage(found);
+				Task::none()
+			}
+			Message::ReplacementPicked(asset, picked) => self.start_replacement(asset, picked),
+			Message::FootageReplaced(replaced) => {
+				self.apply_replaced_footage(replaced);
 				Task::none()
 			}
 
@@ -866,6 +877,7 @@ impl App {
 				Task::none()
 			}
 			ShellMessage::ImportMedia => Self::pick_media_file(),
+			ShellMessage::ReplaceFootage => self.pick_replacement(),
 			ShellMessage::ReloadFootage => {
 				self.show_toast(Icon::Import, "Reloading footage".to_string());
 				self.rescan_footage(Rescan::Reload)
@@ -1407,6 +1419,12 @@ impl App {
 				];
 				entries.extend(menu::import_entries(shell));
 				entries.push(Entry::when(
+					self.footage_asset().is_some(),
+					"Replace Footage…",
+					"",
+					shell(ShellMessage::ReplaceFootage),
+				));
+				entries.push(Entry::when(
 					self.has_footage(),
 					"Reload Footage",
 					"",
@@ -1508,6 +1526,13 @@ impl App {
 				Entry::Separator,
 				Entry::item("Previous Keyframe", "J", transport(TransportMessage::PreviousEditPoint)),
 				Entry::item("Next Keyframe", "K", transport(TransportMessage::NextEditPoint)),
+			],
+			// 素材の行: その素材の差し替えと読み直し
+			MenuKind::Context if self.inspected_asset().is_some() => vec![
+				Entry::item("Replace Footage…", "", shell(ShellMessage::ReplaceFootage)),
+				Entry::item("Reload Footage", "", shell(ShellMessage::ReloadFootage)),
+				Entry::Separator,
+				Entry::item("Import Media…", "⌘I", shell(ShellMessage::ImportMedia)),
 			],
 			MenuKind::Context if selected => {
 				let mut entries = vec![
@@ -2727,6 +2752,7 @@ impl App {
 			| InspectorMessage::SetFootageView(_)
 			| InspectorMessage::SetFootageLook(_)
 			| InspectorMessage::SetFootageExposure(_) => self.apply_footage_color(msg),
+			InspectorMessage::ReplaceFootage => self.replace_footage_requested = true,
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
@@ -3351,12 +3377,11 @@ impl App {
 					.as_composition()
 					.and_then(|id| self.project.composition(&id))
 					.map(|nested| nested.name());
-				let input_color = obj
+				let media_asset = obj
 					.content()
 					.as_media()
-					.and_then(|source| self.project.asset(source.asset))
-					.map(|asset| asset.color)
-					.unwrap_or_default();
+					.and_then(|source| self.project.asset(source.asset));
+				let input_color = media_asset.map(|asset| asset.color).unwrap_or_default();
 				InspectorTarget::Layer(LayerTarget {
 					instance: obj,
 					time: self.current_model.preview.time,
@@ -3374,6 +3399,7 @@ impl App {
 					input_view_unavailable: input_color
 						.view
 						.and_then(|view| nade_color::unavailable_reason(view.transform)),
+					footage_offline: media_asset.is_some_and(|asset| asset.offline),
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
@@ -3559,6 +3585,125 @@ impl App {
 		if changed {
 			self.request_preview_refresh();
 		}
+	}
+
+	/// Asks for the file(s) the footage the inspector shows should read
+	/// from now on (Replace Footage).
+	fn pick_replacement(&self) -> Task<Message> {
+		let Some(asset) = self.footage_asset().and_then(|id| self.project.asset(id)) else {
+			return Task::none();
+		};
+		let id = asset.id();
+		let (filter, extensions): (&str, &[&str]) = match asset.kind() {
+			AssetType::ImageSequence => ("Image Sequence", &["png", "exr"]),
+			AssetType::Video => ("Video", &["mov", "mp4", "mkv", "avi", "webm", "m4v"]),
+			AssetType::Audio => ("Audio", &["mp3", "wav", "flac", "aac", "ogg", "m4a"]),
+			_ => (
+				"Image",
+				&["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"],
+			),
+		};
+		// 今の場所から探し始める（消えていれば、まだあるところまで遡る）
+		let start = asset
+			.sequence
+			.as_ref()
+			.map(|sequence| sequence.directory.clone())
+			.or_else(|| asset.source_path.as_deref()?.parent().map(std::path::Path::to_path_buf))
+			.and_then(|folder| {
+				folder
+					.ancestors()
+					.find(|folder| folder.is_dir())
+					.map(std::path::Path::to_path_buf)
+			});
+		let sequence = asset.kind() == AssetType::ImageSequence;
+		let title = format!("Replace Footage “{}”", asset.name);
+		Task::perform(
+			async move {
+				let mut dialog = rfd::AsyncFileDialog::new()
+					.set_title(title)
+					.add_filter(filter, extensions);
+				if let Some(start) = start {
+					dialog = dialog.set_directory(start);
+				}
+				// 連番は 1 枚選べば同じフレーム範囲、何枚も選べばそのフレームで読む
+				let handles = if sequence {
+					dialog.pick_files().await.unwrap_or_default()
+				} else {
+					dialog.pick_file().await.into_iter().collect()
+				};
+				handles.into_iter().map(|handle| handle.path().to_path_buf()).collect()
+			},
+			move |picked| Message::ReplacementPicked(id, picked),
+		)
+	}
+
+	/// Reads the picked replacement in the background, looking for other
+	/// missing footage at the same move; [`Message::FootageReplaced`] brings
+	/// the result.
+	fn start_replacement(&self, id: AssetId, picked: Vec<PathBuf>) -> Task<Message> {
+		use crate::services::footage::{Location, Replacement};
+		let location = |asset: &nade_domain::Asset| match &asset.sequence {
+			Some(sequence) => Some(Location::Sequence(sequence.clone())),
+			None => asset.source_path.clone().map(Location::File),
+		};
+		let Some(asset) = self.project.asset(id) else {
+			return Task::none();
+		};
+		let (Some(old), false) = (location(asset), picked.is_empty()) else {
+			return Task::none();
+		};
+		let others = self
+			.project
+			.iter_assets()
+			.filter(|other| other.id() != id && other.kind().is_media())
+			.filter_map(|other| Some((other.id(), location(other)?)))
+			.collect();
+		let request = Replacement {
+			asset: id,
+			kind: asset.kind(),
+			old,
+			picked,
+			others,
+		};
+		Task::perform(
+			async move {
+				tokio::task::spawn_blocking(move || crate::services::footage::replace(&request))
+					.await
+					.unwrap_or_else(|error| Err(error.to_string()))
+			},
+			Message::FootageReplaced,
+		)
+	}
+
+	/// Points the assets at their new footage, as one undo step.
+	fn apply_replaced_footage(&mut self, replaced: Result<Vec<(AssetId, nade_domain::Footage)>, String>) {
+		let replaced = match replaced {
+			Ok(replaced) => replaced,
+			Err(reason) => {
+				self.show_toast(Icon::Close, reason);
+				return;
+			}
+		};
+		let count = replaced.len();
+		let mut name = None;
+		for (id, footage) in replaced {
+			self.project.replace_footage(id, footage);
+			name.get_or_insert_with(|| {
+				self.project
+					.asset(id)
+					.map(|asset| asset.name.clone())
+					.unwrap_or_default()
+			});
+		}
+		let name = name.unwrap_or_default();
+		let message = match count {
+			0 | 1 => format!("Replaced “{name}”"),
+			2 => format!("Replaced “{name}” and found 1 more missing item"),
+			count => format!("Replaced “{name}” and found {} more missing items", count - 1),
+		};
+		self.show_toast(Icon::Open, message);
+		self.footage_rescan_pending = true;
+		self.request_preview_refresh();
 	}
 
 	fn pick_media_file() -> Task<Message> {

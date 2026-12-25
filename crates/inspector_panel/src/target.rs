@@ -24,6 +24,8 @@ pub struct LayerTarget<'a> {
 	/// Why the input view of a media layer's asset cannot be shown (the
 	/// footage comes in without it), if it cannot.
 	pub input_view_unavailable: Option<String>,
+	/// The footage of a media layer's asset was not found on disk.
+	pub footage_offline: bool,
 	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
 	/// non-empty the Text section shows and edits the selection's style.
 	pub text_selection: Option<std::ops::Range<usize>>,

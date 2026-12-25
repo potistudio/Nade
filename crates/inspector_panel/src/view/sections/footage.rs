@@ -1,8 +1,8 @@
 //! Footage section: source file facts and how the asset's footage is read
 //! (its input color).
 
-use iced::widget::{button, column, pick_list, tooltip};
-use iced::{Element, Length};
+use iced::widget::{button, column, pick_list, row, tooltip};
+use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	FONT_TINY, FONT_UI, SPACE_1, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
@@ -49,6 +49,7 @@ pub(crate) fn footage_rows<'a>(
 	passes: &'a [String],
 	color: InputColor,
 	view_unavailable: Option<String>,
+	offline: bool,
 ) -> Element<'a, InspectorMessage> {
 	let fact = |label: &'a str, value: String| -> Element<'a, InspectorMessage> {
 		labelled(label, mono_label(value, FONT_UI).color(TEXT_PRIMARY_COLOR).into())
@@ -62,14 +63,7 @@ pub(crate) fn footage_rows<'a>(
 			.unwrap_or_default(),
 	};
 
-	let mut rows = column![labelled(
-		"File",
-		ui_label(file, FONT_UI)
-			.color(TEXT_PRIMARY_COLOR)
-			.wrapping(iced::widget::text::Wrapping::None)
-			.into()
-	)]
-	.spacing(SPACE_1);
+	let mut rows = column![file_row(file, offline)].spacing(SPACE_1);
 	if !passes.is_empty() {
 		// マルチレイヤー EXR のどのパスを映すか、置いたあとでも選び直せる
 		let shown = source
@@ -130,6 +124,44 @@ pub(crate) fn footage_rows<'a>(
 	rows.into()
 }
 
+/// The footage's file name with the Replace Footage button; a file missing
+/// on disk is named in the warning color, with a note under it.
+fn file_row<'a>(file: String, offline: bool) -> Element<'a, InspectorMessage> {
+	let replace = widgets::tip(
+		button(button_body_center(icon(Icon::Open, 12.0, TEXT_SECONDARY_COLOR)))
+			.padding(0)
+			.width(24)
+			.height(ROW_HEIGHT)
+			.style(widgets::button_ghost)
+			.on_press(InspectorMessage::ReplaceFootage),
+		"Replace Footage…",
+		tooltip::Position::Left,
+	);
+	let name = ui_label(file, FONT_UI)
+		.color(if offline { WARNING_COLOR } else { TEXT_PRIMARY_COLOR })
+		.wrapping(iced::widget::text::Wrapping::None)
+		.width(Length::Fill);
+	let file = labelled(
+		"File",
+		row![name, replace].spacing(SPACE_1).align_y(Alignment::Center).into(),
+	);
+	if !offline {
+		return file;
+	}
+	column![
+		file,
+		labelled(
+			"",
+			ui_label("Not found on disk", FONT_TINY + 1.0)
+				.color(WARNING_COLOR)
+				.width(Length::Fill)
+				.into(),
+		),
+	]
+	.spacing(SPACE_1)
+	.into()
+}
+
 /// Facts of a media asset picked in the asset browser, then how it is read.
 pub(crate) fn asset_rows<'a>(
 	asset: &'a Asset,
@@ -148,14 +180,7 @@ pub(crate) fn asset_rows<'a>(
 			.unwrap_or_default(),
 		(None, None) => String::new(),
 	};
-	let mut rows = column![labelled(
-		"File",
-		ui_label(file, FONT_UI)
-			.color(TEXT_PRIMARY_COLOR)
-			.wrapping(iced::widget::text::Wrapping::None)
-			.into()
-	)]
-	.spacing(SPACE_1);
+	let mut rows = column![file_row(file, asset.offline)].spacing(SPACE_1);
 	if let Some(pass) = pass {
 		rows = rows.push(fact("Layer", nade_core::exr_pass_label(pass)));
 	} else if !asset.exr_passes.is_empty() {

@@ -100,6 +100,7 @@ pub(crate) fn layer_view<'a>(
 				layer.exr_passes,
 				layer.input_color,
 				layer.input_view_unavailable.clone(),
+				layer.footage_offline,
 			),
 		));
 	}

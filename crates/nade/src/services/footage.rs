@@ -5,12 +5,15 @@
 //! ネットワークドライブや別の OS が書いたファイルは通知が来ないことがあるため、
 //! ウィンドウに戻ったときの見直しと Reload Footage が受け皿になる。
 //! 見直し（[`rescan`]）は読んだファイルの変化と、連番のフォルダにあるフレームを調べる。
+//! 素材を選び直す（[`replace`]）ときは、同じ移動で見つかる他の素材もつなぎ直す。
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nade_core::{AssetId, ImageSequence};
+use nade_domain::{AssetType, Footage};
+use nade_media::ImportSource;
 
 use iced::futures::stream::BoxStream;
 use iced::futures::{SinkExt, StreamExt};
@@ -173,4 +176,287 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 		}
 	}
 	found
+}
+
+/// 差し替えの依頼（Replace Footage）
+#[derive(Debug, Clone)]
+pub struct Replacement {
+	pub asset: AssetId,
+	pub kind: AssetType,
+	/// 今の置き場所
+	pub old: Location,
+	/// ファイルダイアログで選ばれたファイル
+	pub picked: Vec<PathBuf>,
+	/// 他の素材。今ディスクに無いものは、同じ移動先に見つかれば一緒につなぎ直す
+	pub others: Vec<(AssetId, Location)>,
+}
+
+/// `request` の素材を選ばれたファイルへ向け直したもの（先頭が依頼の素材、続いて
+/// 一緒につなぎ直せた見つからない素材）。ディスクを読むので UI スレッドの外で呼ぶ
+pub fn replace(request: &Replacement) -> Result<Vec<(AssetId, Footage)>, String> {
+	let source = picked_source(request)?;
+	let footage = probe(&source).map_err(|error| format!("Couldn’t read “{}”: {error}", source.display_name()))?;
+	let mut replaced = vec![(request.asset, footage)];
+
+	// 名前が同じなら（フォルダごと動かした・ドライブが変わった）、同じ移動で他の素材も探す
+	let new = location_of(&source);
+	if same_names(&request.old, &new)
+		&& let Some((old_root, new_root)) = moved_root(folder(&request.old), folder(&new))
+	{
+		for (asset, location) in &request.others {
+			// 見つかっている素材はそのまま（見つからないかどうかは、記録ではなく今のディスクで見る）
+			if is_on_disk(location) {
+				continue;
+			}
+			let Some(mut moved) = moved_location(location, &old_root, &new_root) else {
+				continue;
+			};
+			let found = match &mut moved {
+				Location::File(path) => path.is_file(),
+				// 欠けは移動先のフォルダで数え直す
+				Location::Sequence(sequence) => match nade_media::frames_on_disk(sequence) {
+					Ok(frames) if frames.found => {
+						sequence.missing = frames.missing;
+						true
+					}
+					_ => false,
+				},
+			};
+			if !found {
+				continue;
+			}
+			match probe(&import_source(moved)) {
+				Ok(footage) => replaced.push((*asset, footage)),
+				Err(error) => tracing::warn!("footage: found a missing item but couldn’t read it: {error:#}"),
+			}
+		}
+	}
+	Ok(replaced)
+}
+
+fn is_on_disk(location: &Location) -> bool {
+	match location {
+		Location::File(path) => path.exists(),
+		Location::Sequence(sequence) => nade_media::frames_on_disk(sequence).is_ok_and(|frames| frames.found),
+	}
+}
+
+/// 選ばれたファイルから作る、依頼の素材と同じ種類の取り込み元
+fn picked_source(request: &Replacement) -> Result<ImportSource, String> {
+	match (&request.old, request.picked.as_slice()) {
+		(_, []) => Err("No file was picked".to_string()),
+		// 連番から 1 枚だけ選んだら、その名前の連番を今と同じフレーム範囲で読む
+		(Location::Sequence(old), [frame]) => {
+			let mut sequence = nade_media::sequence_of_frame(frame, old.first, old.last)
+				.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
+			let frames = nade_media::frames_on_disk(&sequence).map_err(|error| error.to_string())?;
+			if !frames.found {
+				return Err(format!(
+					"No frames {}–{} of “{}”",
+					old.first,
+					old.last,
+					sequence.pattern_name()
+				));
+			}
+			sequence.missing = frames.missing;
+			Ok(ImportSource::Sequence(sequence))
+		}
+		// 何枚も選んだら、取り込みと同じく選んだフレームが連番になる
+		(Location::Sequence(_), picked) => match nade_media::group_imports(picked.iter().cloned()).as_slice() {
+			[ImportSource::Sequence(sequence)] => Ok(ImportSource::Sequence(sequence.clone())),
+			_ => Err("Pick frames of one image sequence".to_string()),
+		},
+		(Location::File(_), [path]) if AssetType::from_path(path) == Some(request.kind) => {
+			Ok(ImportSource::File(path.clone()))
+		}
+		(Location::File(_), _) => Err(format!("Pick one {} file", kind_name(request.kind))),
+	}
+}
+
+fn kind_name(kind: AssetType) -> &'static str {
+	match kind {
+		AssetType::Video => "video",
+		AssetType::Audio => "audio",
+		_ => "image",
+	}
+}
+
+fn probe(source: &ImportSource) -> anyhow::Result<Footage> {
+	let probed = nade_media::probe_source(source)?;
+	let sequence = match source {
+		ImportSource::Sequence(sequence) => Some(sequence.clone()),
+		ImportSource::File(_) => None,
+	};
+	Ok(Footage {
+		path: source.probe_path(),
+		info: probed.info,
+		sequence,
+		exr_passes: probed.exr_passes,
+	})
+}
+
+fn location_of(source: &ImportSource) -> Location {
+	match source {
+		ImportSource::File(path) => Location::File(path.clone()),
+		ImportSource::Sequence(sequence) => Location::Sequence(sequence.clone()),
+	}
+}
+
+fn import_source(location: Location) -> ImportSource {
+	match location {
+		Location::File(path) => ImportSource::File(path),
+		Location::Sequence(sequence) => ImportSource::Sequence(sequence),
+	}
+}
+
+/// 置き場所のフォルダ
+fn folder(location: &Location) -> &Path {
+	match location {
+		Location::File(path) => path.parent().unwrap_or(Path::new("")),
+		Location::Sequence(sequence) => &sequence.directory,
+	}
+}
+
+/// フォルダの中での名前が同じか（場所だけが変わった）
+fn same_names(old: &Location, new: &Location) -> bool {
+	match (old, new) {
+		(Location::File(old), Location::File(new)) => old.file_name() == new.file_name(),
+		(Location::Sequence(old), Location::Sequence(new)) => {
+			old.prefix == new.prefix && old.suffix == new.suffix && old.padding == new.padding
+		}
+		_ => false,
+	}
+}
+
+/// `old` から `new` への移動を、末尾の共通部分を除いた根元同士の置き換えとして返す
+/// （`/mnt/a/shots/010` → `/media/b/shots/010` なら `/mnt/a` → `/media/b`）
+fn moved_root(old: &Path, new: &Path) -> Option<(PathBuf, PathBuf)> {
+	let old: Vec<_> = old.components().collect();
+	let new: Vec<_> = new.components().collect();
+	let shared = old
+		.iter()
+		.rev()
+		.zip(new.iter().rev())
+		.take_while(|(old, new)| old == new)
+		.count();
+	let old_root: PathBuf = old[..old.len() - shared].iter().collect();
+	let new_root: PathBuf = new[..new.len() - shared].iter().collect();
+	(old_root != new_root).then_some((old_root, new_root))
+}
+
+/// `location` を `old_root` の下から `new_root` の下へ動かした場所
+fn moved_location(location: &Location, old_root: &Path, new_root: &Path) -> Option<Location> {
+	Some(match location {
+		Location::File(path) => Location::File(new_root.join(path.strip_prefix(old_root).ok()?)),
+		Location::Sequence(sequence) => Location::Sequence(ImageSequence {
+			directory: new_root.join(sequence.directory.strip_prefix(old_root).ok()?),
+			..sequence.clone()
+		}),
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn png(path: &Path, size: u32) {
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		image::RgbaImage::new(size, size).save(path).unwrap();
+	}
+
+	fn sequence(directory: PathBuf) -> ImageSequence {
+		ImageSequence::from_numbers(directory, "f_".into(), ".png".into(), 3, [1, 3]).unwrap()
+	}
+
+	/// Everything moved from `old` to `new`: picking one file there finds
+	/// the other missing footage too.
+	#[test]
+	fn a_moved_file_brings_the_other_missing_footage_back() {
+		let root = std::env::temp_dir().join(format!("nade-relink-{}", std::process::id()));
+		let (old, new) = (root.join("old"), root.join("new"));
+		png(&new.join("shots/a.png"), 4);
+		png(&new.join("shots/b.png"), 4);
+		for number in [1, 2, 3] {
+			png(&sequence(new.join("shots/seq")).path(number), 2);
+		}
+		let request = Replacement {
+			asset: AssetId::new(1),
+			kind: AssetType::Image,
+			old: Location::File(old.join("shots/a.png")),
+			picked: vec![new.join("shots/a.png")],
+			others: vec![
+				(AssetId::new(2), Location::Sequence(sequence(old.join("shots/seq")))),
+				(AssetId::new(3), Location::File(old.join("gone.png"))),
+				// 見つかっている素材は動かさない
+				(AssetId::new(4), Location::File(new.join("shots/b.png"))),
+			],
+		};
+		let replaced = replace(&request).unwrap();
+		assert_eq!(replaced.len(), 2, "gone.png is nowhere, b.png was never lost");
+		assert_eq!(replaced[0].1.path, new.join("shots/a.png"));
+		assert_eq!(replaced[0].1.info.width, 4);
+		let moved = replaced[1].1.sequence.as_ref().unwrap();
+		assert_eq!(moved.directory, new.join("shots/seq"));
+		assert!(moved.missing.is_empty(), "frame 2 is there");
+
+		// 別の名前を選んだら差し替えで、他の素材は探さない
+		let replace_with_b = Replacement {
+			picked: vec![new.join("shots/b.png")],
+			..request.clone()
+		};
+		assert_eq!(replace(&replace_with_b).unwrap().len(), 1);
+
+		// 種類の違うファイルは選べない
+		let wrong_kind = Replacement {
+			picked: vec![new.join("clip.mov")],
+			..request
+		};
+		assert!(replace(&wrong_kind).is_err());
+	}
+
+	/// One frame picked for a sequence reads that name over the frame range
+	/// the asset had.
+	#[test]
+	fn one_picked_frame_keeps_the_frame_range() {
+		let root = std::env::temp_dir().join(format!("nade-replace-sequence-{}", std::process::id()));
+		let v2 = ImageSequence::from_numbers(root.join("v2"), "g_".into(), ".png".into(), 4, [1, 3]).unwrap();
+		for number in [1, 3, 4] {
+			png(&v2.path(number), 2);
+		}
+		let request = Replacement {
+			asset: AssetId::new(1),
+			kind: AssetType::ImageSequence,
+			old: Location::Sequence(sequence(root.join("v1"))),
+			picked: vec![v2.path(3)],
+			others: Vec::new(),
+		};
+		let replaced = replace(&request).unwrap();
+		let sequence = replaced[0].1.sequence.as_ref().unwrap();
+		assert_eq!((sequence.first, sequence.last), (1, 3), "frame 4 is past the range");
+		assert_eq!(sequence.prefix, "g_");
+		assert_eq!(sequence.missing, vec![[2, 2]]);
+	}
+
+	#[test]
+	fn moves_are_told_by_the_changed_root() {
+		assert_eq!(
+			moved_root(Path::new("/mnt/a/shots/010"), Path::new("/media/b/shots/010")),
+			Some((PathBuf::from("/mnt/a"), PathBuf::from("/media/b")))
+		);
+		assert_eq!(moved_root(Path::new("/a/b"), Path::new("/a/b")), None);
+		let moved = moved_location(
+			&Location::File("/mnt/a/shots/020/plate.png".into()),
+			Path::new("/mnt/a"),
+			Path::new("/media/b"),
+		);
+		assert!(matches!(moved, Some(Location::File(path)) if path == Path::new("/media/b/shots/020/plate.png")));
+		assert!(
+			moved_location(
+				&Location::File("/elsewhere/x.png".into()),
+				Path::new("/mnt/a"),
+				Path::new("/b")
+			)
+			.is_none()
+		);
+	}
 }

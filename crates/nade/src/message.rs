@@ -90,6 +90,8 @@ pub enum ShellMessage {
 	SaveProjectAs,
 	/// すべての素材をディスクから読み直す（AE の Reload Footage）
 	ReloadFootage,
+	/// インスペクターが扱っている素材のファイルを選び直す（AE の Replace Footage）
+	ReplaceFootage,
 	/// 現在のコンポジションを動画ファイルへ書き出す
 	Export,
 	CancelExport,
@@ -122,6 +124,10 @@ pub enum Message {
 	FootageChanged(Vec<PathBuf>),
 	/// 素材の見直しが終わった
 	FootageRescanned(crate::services::footage::Rescanned),
+	/// 差し替えるファイルが選ばれた（キャンセル時は空）
+	ReplacementPicked(nade_core::AssetId, Vec<PathBuf>),
+	/// 差し替え先を読み終えた（依頼の素材と、一緒につなぎ直せた素材）
+	FootageReplaced(Result<Vec<(nade_core::AssetId, nade_domain::Footage)>, String>),
 	/// 定期更新（再生中のアニメーション用）
 	Tick,
 	/// パネルシステムメッセージ

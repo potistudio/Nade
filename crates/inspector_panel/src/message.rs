@@ -710,6 +710,8 @@ pub enum InspectorMessage {
 	SetFootageLook(Look),
 	/// Exposure of the footage's input view, in stops.
 	SetFootageExposure(f32),
+	/// Pick other footage for the asset (Replace Footage).
+	ReplaceFootage,
 	/// Open the composition a comp layer plays.
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.
