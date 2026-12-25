@@ -220,7 +220,7 @@ fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		}),
 		icon: glyph,
 		icon_color: color,
-		label: row.label,
+		label: row.label.into(),
 		editor: row.rename.map(|draft| rename_field(row.label, draft)),
 		// 連番の欠けは種類の代わりに件数を警告色で出す
 		meta: match row.missing_frames {

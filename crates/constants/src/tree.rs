@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use iced::widget::text::Wrapping;
 use iced::widget::{Space, container, hover, mouse_area, row};
 use iced::{Alignment, Border, Color, Element, Length};
 
@@ -26,7 +27,8 @@ pub struct TreeRow<'a, Message> {
 	pub disclosure: Option<Disclosure<Message>>,
 	pub icon: Icon,
 	pub icon_color: Color,
-	pub label: &'a str,
+	/// Borrowed when the caller already owns the text.
+	pub label: Cow<'a, str>,
 	/// Replaces the label while the name is edited in place (fills the row).
 	pub editor: Option<Element<'a, Message>>,
 	/// Trailing mono label; borrowed when the caller already owns the text.
@@ -63,10 +65,17 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 
 		let name: Element<'a, Message> = match self.editor {
 			Some(editor) => editor,
-			None => row![
-				ui_label(self.label, FONT_LABEL).color(fg(TEXT_PRIMARY_COLOR)),
-				Space::new().width(Length::Fill),
-			]
+			// 行の高さは固定なので、長い名前は折り返さずに末尾を切る
+			None => container(
+				match self.label {
+					Cow::Borrowed(label) => ui_label(label, FONT_LABEL),
+					Cow::Owned(label) => ui_label(label, FONT_LABEL),
+				}
+				.color(fg(TEXT_PRIMARY_COLOR))
+				.wrapping(Wrapping::None),
+			)
+			.width(Length::Fill)
+			.clip(true)
 			.into(),
 		};
 		let mut content = row![
