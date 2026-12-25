@@ -136,8 +136,8 @@ pub fn rescan(scope: &Rescan, sequences: Vec<(AssetId, ImageSequence)>) -> Resca
 				.any(|path| path.parent() == Some(sequence.directory.as_path())),
 			Rescan::Everything | Rescan::Reload => true,
 		})
-		.filter_map(|(asset, sequence)| match nade_media::missing_frames(&sequence) {
-			Ok(missing) => Some((asset, missing)),
+		.filter_map(|(asset, sequence)| match nade_media::frames_on_disk(&sequence) {
+			Ok(frames) => Some((asset, frames.missing)),
 			Err(error) => {
 				tracing::warn!("footage: cannot list {}: {error}", sequence.directory.display());
 				None

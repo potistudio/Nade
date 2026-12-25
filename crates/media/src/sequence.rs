@@ -3,7 +3,7 @@
 //! Only the files the user picked are looked at: the directory is never
 //! scanned, so picking one frame imports one still. Once imported, a
 //! sequence's folder is looked at again to tell which of its frames are
-//! there (see [`missing_frames`]).
+//! there (see [`frames_on_disk`]).
 
 use anyhow::Result;
 use nade_core::{ImageSequence, MediaInfo};
@@ -226,11 +226,22 @@ fn sequence_of(group: &Group, frames: &[(PathBuf, String)]) -> Option<ImportSour
 	.map(ImportSource::Sequence)
 }
 
-/// Frames between the first and the last of `sequence` that are not in
-/// its folder now, as [`ImageSequence::missing`] ranges: frames rendered
-/// since the import fill their gap, and deleted ones open one. The first
-/// and last frames bound the sequence and are taken as there.
-pub fn missing_frames(sequence: &ImageSequence) -> std::io::Result<Vec<[i64; 2]>> {
+/// Which frames of an imported sequence its folder holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramesOnDisk {
+	/// Frames between the first and the last that are absent, as
+	/// [`ImageSequence::missing`] ranges: frames rendered since the import
+	/// fill their gap, and deleted ones open one. The first and last frames
+	/// bound the sequence and are taken as there.
+	pub missing: Vec<[i64; 2]>,
+	/// Any frame from the first to the last is there (none: the footage is
+	/// missing).
+	pub found: bool,
+}
+
+/// Lists the folder of `sequence` again to tell which of its frames are
+/// there (see [`FramesOnDisk`]).
+pub fn frames_on_disk(sequence: &ImageSequence) -> std::io::Result<FramesOnDisk> {
 	let mut present = Vec::new();
 	for entry in std::fs::read_dir(&sequence.directory)? {
 		let entry = entry?;
@@ -251,19 +262,37 @@ pub fn missing_frames(sequence: &ImageSequence) -> std::io::Result<Vec<[i64; 2]>
 			continue;
 		};
 		// 桁数が違う同じ番号（shot_1.png と shot_0001.png）は別の連番
-		if number > sequence.first && number < sequence.last && sequence.file_name(number) == name {
+		if (sequence.first..=sequence.last).contains(&number) && sequence.file_name(number) == name {
 			present.push(number);
 		}
 	}
+	let found = !present.is_empty();
 	present.push(sequence.first);
 	present.push(sequence.last);
 	present.sort_unstable();
 	present.dedup();
-	Ok(present
+	let missing = present
 		.windows(2)
 		.filter(|pair| pair[1] - pair[0] > 1)
 		.map(|pair| [pair[0] + 1, pair[1] - 1])
-		.collect())
+		.collect();
+	Ok(FramesOnDisk { missing, found })
+}
+
+/// The sequence `frame` belongs to, over the frames from `first` to
+/// `last`: its folder, the name around its frame number and that number's
+/// zero-padding. `None` when `frame` has no frame number.
+pub fn sequence_of_frame(frame: &Path, first: i64, last: i64) -> Option<ImageSequence> {
+	let numbered = split_number(frame.file_name()?.to_str()?)?;
+	Some(ImageSequence {
+		directory: frame.parent().map(Path::to_path_buf).unwrap_or_default(),
+		prefix: numbered.prefix.to_string(),
+		suffix: numbered.suffix.to_string(),
+		padding: numbered.digits.len(),
+		first,
+		last,
+		missing: Vec::new(),
+	})
 }
 
 #[cfg(test)]
@@ -379,7 +408,7 @@ mod tests {
 	}
 
 	#[test]
-	fn missing_frames_follow_the_folder() {
+	fn frames_on_disk_follow_the_folder() {
 		let dir = std::env::temp_dir().join(format!("nade-media-rescan-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
 		let sequence = ImageSequence::from_numbers(dir.clone(), "f_".into(), ".png".into(), 3, [1, 2, 6]).unwrap();
@@ -390,12 +419,34 @@ mod tests {
 		for name in ["f_007.png", "f_4.png", "g_004.png", "f_004.exr"] {
 			std::fs::write(dir.join(name), b"").unwrap();
 		}
-		assert_eq!(missing_frames(&sequence).unwrap(), vec![[3, 5]]);
+		let missing = |sequence: &ImageSequence| frames_on_disk(sequence).unwrap().missing;
+		assert_eq!(missing(&sequence), vec![[3, 5]]);
 
 		// 描き上がったフレームは埋まり、消したフレームは欠ける
 		std::fs::write(sequence.path(4), b"").unwrap();
 		std::fs::remove_file(sequence.path(2)).unwrap();
-		assert_eq!(missing_frames(&sequence).unwrap(), vec![[2, 3], [5, 5]]);
+		assert_eq!(missing(&sequence), vec![[2, 3], [5, 5]]);
+		assert!(frames_on_disk(&sequence).unwrap().found);
+
+		// 1 枚も無ければ素材が見つからない
+		for number in [1, 4, 6] {
+			std::fs::remove_file(sequence.path(number)).unwrap();
+		}
+		assert!(!frames_on_disk(&sequence).unwrap().found);
+		let elsewhere = ImageSequence {
+			directory: dir.join("moved"),
+			..sequence
+		};
+		assert!(frames_on_disk(&elsewhere).is_err());
+	}
+
+	#[test]
+	fn a_picked_frame_gives_its_sequence() {
+		let sequence = sequence_of_frame(Path::new("/renders/v002/shot_v002_0007.exr"), 1, 240).unwrap();
+		assert_eq!(sequence.directory, Path::new("/renders/v002"));
+		assert_eq!(sequence.path(1), Path::new("/renders/v002/shot_v002_0001.exr"));
+		assert_eq!(sequence.frame_count(), 240);
+		assert!(sequence_of_frame(Path::new("/renders/plate.png"), 1, 2).is_none());
 	}
 
 	#[test]
