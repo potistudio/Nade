@@ -14,5 +14,5 @@ pub use message::{
 	OpenTypeFeatureKind, PropertyGroup, Section, TextAnimatorEdit, TextEdit, TextPropertyKeyGroup,
 };
 pub use state::InspectorUi;
-pub use target::{CompositionChoice, InspectorTarget, LayerTarget, ParentChoice, PassChoice};
+pub use target::{AssetTarget, CompositionChoice, InspectorTarget, LayerTarget, ParentChoice, PassChoice};
 pub use view::{font_picker_id, view};

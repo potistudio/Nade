@@ -1,9 +1,9 @@
-//! What the panel shows: nothing, a composition or a layer.
+//! What the panel shows: nothing, a composition, a layer or an asset.
 
 use iced::Color;
 use nade_core::color::{ColorView, InputColor};
 use nade_core::{CompositionId, CompositionSummary, InstanceId};
-use nade_domain::Instance;
+use nade_domain::{Asset, Instance};
 
 pub struct LayerTarget<'a> {
 	pub instance: &'a Instance,
@@ -89,4 +89,18 @@ pub enum InspectorTarget<'a> {
 		nest_targets: Vec<CompositionChoice>,
 	},
 	Layer(LayerTarget<'a>),
+	/// A media asset picked in the asset browser.
+	Asset(AssetTarget<'a>),
+}
+
+/// A media asset: its facts and how its footage is read.
+pub struct AssetTarget<'a> {
+	pub asset: &'a Asset,
+	/// Pass row picked under a multi-layer OpenEXR asset, if one is.
+	pub pass: Option<&'a str>,
+	/// Frame rate timecodes are shown in (the open composition's).
+	pub fps: f32,
+	/// Why the asset's input view cannot be shown (the footage comes in
+	/// without it), if it cannot.
+	pub input_view_unavailable: Option<String>,
 }
