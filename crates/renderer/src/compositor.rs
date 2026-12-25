@@ -110,6 +110,17 @@ impl Compositor {
 					draw_picture(image, &picture, *size, &paint);
 				}
 			}
+			LayerKind::Sequence {
+				sequence,
+				key,
+				index,
+				size,
+			} => {
+				let scale = layer.matrix.max_scale();
+				if let Some(picture) = self.media.sequence_frame(sequence, *key, *index, scale) {
+					draw_picture(image, &picture, *size, &paint);
+				}
+			}
 			LayerKind::Video {
 				path,
 				key,
@@ -589,6 +600,39 @@ mod tests {
 		assert_eq!(sizes.len(), 2);
 		assert!(sizes.contains(&[64.0, 32.0]), "{sizes:?}");
 		assert!(sizes.contains(&[40.0, 20.0]), "{sizes:?}");
+	}
+
+	#[test]
+	fn image_sequences_play_one_frame_per_composition_frame() {
+		let dir = std::env::temp_dir().join(format!("nade-renderer-sequence-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let sequence =
+			nade_core::ImageSequence::from_numbers(dir, "s.".into(), ".png".into(), 4, [10, 11, 13]).unwrap();
+		for (number, color) in [(10, [255, 0, 0, 255]), (11, [0, 255, 0, 255]), (13, [0, 0, 255, 255])] {
+			image::RgbaImage::from_pixel(100, 100, Rgba(color))
+				.save(sequence.path(number))
+				.unwrap();
+		}
+		let mut composition = Composition::new(nade_core::CompositionId::new(0), "Test", 100, 100, 10.0);
+		let layer = composition.add_instance_at(NodeId::new(0), "Seq", 1.0, sequence.duration(10.0));
+		layer.set_content(InstanceContent::Media(nade_domain::MediaSource::image_sequence(
+			nade_core::AssetId::new(0),
+			sequence.path(10),
+			nade_core::MediaInfo::still(100, 100),
+			sequence,
+			10.0,
+		)));
+
+		let mut compositor = Compositor::new();
+		let mut pixel_at = |time: f32| {
+			let scene = Scene::from_composition(&composition, time, 1.0, |_| true, &());
+			compositor.render(&scene).get_pixel(50, 50).0
+		};
+		assert_eq!(pixel_at(1.0), [255, 0, 0, 255]);
+		assert_eq!(pixel_at(1.1), [0, 255, 0, 255]);
+		// 12 は欠けているので 11 のまま
+		assert_eq!(pixel_at(1.2), [0, 255, 0, 255]);
+		assert_eq!(pixel_at(1.39), [0, 0, 255, 255]);
 	}
 
 	#[test]

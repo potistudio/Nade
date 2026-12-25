@@ -1,0 +1,241 @@
+//! Decoded frames of image sequences.
+//!
+//! Frames are kept by file within a memory budget (least recently used ones
+//! go first). While a layer plays forward, the next frames are decoded on the
+//! rayon pool so playback does not wait on PNG/EXR decoding.
+
+use nade_core::ImageSequence;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use crate::Picture;
+use crate::cache::{build_mip, mip_level};
+
+/// Decoded frames kept before the least recently used ones are dropped.
+const BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on kept files, failed ones included.
+const MAX_ENTRIES: usize = 2048;
+/// Frames decoded ahead of a layer that plays forward.
+const PREFETCH_FRAMES: i64 = 6;
+/// Largest step between two requests still treated as forward playback.
+const MAX_PLAY_STEP: i64 = 2;
+
+/// Full-size frame, filled once by whichever thread decodes it first.
+type Slot = Arc<OnceLock<Option<Arc<Picture>>>>;
+
+struct Entry {
+	slot: Slot,
+	/// Halvings of the full frame, level 1 first.
+	mips: Vec<Arc<Picture>>,
+	last_used: u64,
+}
+
+impl Entry {
+	fn bytes(&self) -> usize {
+		let full = self.slot.get().and_then(Option::as_ref);
+		full.into_iter()
+			.chain(&self.mips)
+			.map(|picture| picture.as_raw().len())
+			.sum()
+	}
+}
+
+#[derive(Default)]
+pub(crate) struct FrameCache {
+	entries: HashMap<PathBuf, Entry>,
+	/// Last frame index each layer asked for.
+	cursors: HashMap<u64, i64>,
+	clock: u64,
+	budget: usize,
+}
+
+impl FrameCache {
+	pub(crate) fn new() -> Self {
+		Self {
+			budget: BUDGET_BYTES,
+			..Self::default()
+		}
+	}
+
+	/// Frame shown at the 0-based `index` for the layer identified by `key`,
+	/// at a resolution suitable for drawing at `scale`.
+	pub(crate) fn frame(&mut self, sequence: &ImageSequence, key: u64, index: i64, scale: f32) -> Option<Arc<Picture>> {
+		self.clock += 1;
+		let last = self.cursors.insert(key, index);
+		if last.is_some_and(|last| index > last && index - last <= MAX_PLAY_STEP) {
+			self.prefetch(sequence, index);
+		}
+
+		let path = sequence.path(sequence.shown_number(index));
+		let slot = self.touch(&path);
+		let full = slot.get_or_init(|| decode(&path)).clone()?;
+		let picture = self.level(&path, full, mip_level(scale) as usize);
+		self.evict();
+		Some(picture)
+	}
+
+	/// Slot of `path`, marked as just used.
+	fn touch(&mut self, path: &Path) -> Slot {
+		let clock = self.clock;
+		let entry = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry {
+			slot: Slot::default(),
+			mips: Vec::new(),
+			last_used: clock,
+		});
+		entry.last_used = clock;
+		Arc::clone(&entry.slot)
+	}
+
+	/// Starts decoding the frames after `index` that are not decoded yet.
+	fn prefetch(&mut self, sequence: &ImageSequence, index: i64) {
+		let end = (index + PREFETCH_FRAMES).min(sequence.frame_count() - 1);
+		let mut previous = sequence.shown_number(index);
+		for ahead in index + 1..=end {
+			let number = sequence.shown_number(ahead);
+			if number == previous {
+				// 欠けたフレームは直前のフレームを使い回すので読む必要がない
+				continue;
+			}
+			previous = number;
+			let path = sequence.path(number);
+			let slot = self.touch(&path);
+			if slot.get().is_none() {
+				rayon::spawn(move || {
+					slot.get_or_init(|| decode(&path));
+				});
+			}
+		}
+	}
+
+	/// Mip `level` of the frame at `path`, built from `full` when missing.
+	fn level(&mut self, path: &Path, full: Arc<Picture>, level: usize) -> Arc<Picture> {
+		let Some(entry) = self.entries.get_mut(path) else {
+			return full;
+		};
+		while entry.mips.len() < level {
+			let previous = entry.mips.last().unwrap_or(&full);
+			if previous.width() <= 1 && previous.height() <= 1 {
+				break;
+			}
+			let smaller = build_mip(previous);
+			entry.mips.push(Arc::new(smaller));
+		}
+		match level {
+			0 => full,
+			level => Arc::clone(entry.mips.get(level - 1).or(entry.mips.last()).unwrap_or(&full)),
+		}
+	}
+
+	/// Drops the least recently used frames until the cache fits its budget.
+	fn evict(&mut self) {
+		let mut total: usize = self.entries.values().map(Entry::bytes).sum();
+		if total <= self.budget && self.entries.len() <= MAX_ENTRIES {
+			return;
+		}
+		let mut order: Vec<(u64, PathBuf)> = self
+			.entries
+			.iter()
+			.map(|(path, entry)| (entry.last_used, path.clone()))
+			.collect();
+		order.sort_unstable_by_key(|(last_used, _)| *last_used);
+		for (last_used, path) in order {
+			if total <= self.budget && self.entries.len() <= MAX_ENTRIES {
+				break;
+			}
+			// 今描いているフレームは残す
+			if last_used == self.clock {
+				continue;
+			}
+			if let Some(entry) = self.entries.remove(&path) {
+				total -= entry.bytes();
+			}
+		}
+	}
+}
+
+fn decode(path: &Path) -> Option<Arc<Picture>> {
+	match crate::decode::decode_still(path) {
+		Ok(picture) => Some(Arc::new(picture)),
+		Err(error) => {
+			tracing::warn!("media: failed to load sequence frame {}: {error:#}", path.display());
+			None
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Sequence `f_001.png`, `f_002.png`, `f_004.png` of 4×2 frames whose red
+	/// channel is the frame number.
+	fn sequence_on_disk(name: &str) -> ImageSequence {
+		let dir = std::env::temp_dir().join(format!("nade-media-frames-{name}-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let sequence = ImageSequence::from_numbers(dir, "f_".into(), ".png".into(), 3, [1, 2, 4]).unwrap();
+		for number in [1, 2, 4] {
+			image::RgbaImage::from_pixel(4, 2, image::Rgba([number as u8, 0, 0, 255]))
+				.save(sequence.path(number))
+				.unwrap();
+		}
+		sequence
+	}
+
+	fn red(picture: &Picture) -> u8 {
+		picture.get_pixel(0, 0).0[0]
+	}
+
+	#[test]
+	fn missing_frames_hold_the_previous_frame() {
+		let sequence = sequence_on_disk("hold");
+		let mut cache = FrameCache::new();
+		let shown: Vec<u8> = (0..5)
+			.map(|index| red(&cache.frame(&sequence, 1, index, 1.0).expect("frame decodes")))
+			.collect();
+		assert_eq!(shown, vec![1, 2, 2, 4, 4]);
+	}
+
+	#[test]
+	fn frames_are_mipmapped() {
+		let sequence = sequence_on_disk("mip");
+		let mut cache = FrameCache::new();
+		assert_eq!(cache.frame(&sequence, 1, 0, 1.0).unwrap().dimensions(), (4, 2));
+		assert_eq!(cache.frame(&sequence, 1, 0, 0.3).unwrap().dimensions(), (2, 1));
+		assert_eq!(cache.frame(&sequence, 1, 0, 0.01).unwrap().dimensions(), (1, 1));
+	}
+
+	#[test]
+	fn forward_playback_decodes_ahead() {
+		let sequence = sequence_on_disk("ahead");
+		let mut cache = FrameCache::new();
+		cache.frame(&sequence, 7, 0, 1.0);
+		cache.frame(&sequence, 7, 1, 1.0);
+		// 2 の次に見えるのは 4（3 は欠けている）
+		let ahead = Arc::clone(&cache.entries[&sequence.path(4)].slot);
+		let picture = ahead.wait().clone().expect("prefetched frame decodes");
+		assert_eq!(red(&picture), 4);
+		assert!(!cache.entries.contains_key(&sequence.path(3)));
+	}
+
+	#[test]
+	fn least_recently_used_frames_are_evicted() {
+		let sequence = sequence_on_disk("evict");
+		let mut cache = FrameCache::new();
+		// 1 フレーム (4×2×4 = 32 バイト) だけ残せる予算
+		cache.budget = 32;
+		cache.frame(&sequence, 1, 0, 1.0);
+		cache.frame(&sequence, 2, 1, 1.0);
+		assert!(!cache.entries.contains_key(&sequence.path(1)));
+		assert!(cache.entries.contains_key(&sequence.path(2)));
+	}
+
+	#[test]
+	fn unreadable_frames_draw_nothing() {
+		let sequence = sequence_on_disk("unreadable");
+		std::fs::remove_file(sequence.path(2)).unwrap();
+		let mut cache = FrameCache::new();
+		assert!(cache.frame(&sequence, 1, 1, 1.0).is_none());
+		assert_eq!(red(&cache.frame(&sequence, 1, 0, 1.0).unwrap()), 1);
+	}
+}

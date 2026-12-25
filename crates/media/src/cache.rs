@@ -1,11 +1,13 @@
-//! Per-thread cache of decoded stills and running video decoders.
+//! Per-thread cache of decoded stills, sequence frames and running video
+//! decoders.
 
-use nade_core::MediaInfo;
+use nade_core::{ImageSequence, MediaInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Picture;
+use crate::frames::FrameCache;
 use crate::video::VideoDecoder;
 
 /// Coarsest mip level kept for stills and decoded video.
@@ -24,6 +26,12 @@ pub fn mip_level(scale: f32) -> u32 {
 	((1.0 / scale).log2().floor() as u32).min(MAX_LEVEL)
 }
 
+/// Next mip level: `picture` halved in both directions.
+pub(crate) fn build_mip(picture: &Picture) -> Picture {
+	let (width, height) = ((picture.width() / 2).max(1), (picture.height() / 2).max(1));
+	image::imageops::resize(picture, width, height, image::imageops::Triangle)
+}
+
 fn level_size(width: u32, height: u32, level: u32) -> (u32, u32) {
 	((width >> level).max(1), (height >> level).max(1))
 }
@@ -35,17 +43,28 @@ struct VideoSlot {
 }
 
 /// Decoded footage shared by consecutive renders on one thread.
-#[derive(Default)]
 pub struct MediaCache {
 	/// Mip chains of premultiplied stills. `None` when the file failed to load.
 	stills: HashMap<PathBuf, Option<Vec<Arc<Picture>>>>,
+	frames: FrameCache,
 	videos: HashMap<(PathBuf, u64), VideoSlot>,
 	renders: u64,
 }
 
+impl Default for MediaCache {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl MediaCache {
 	pub fn new() -> Self {
-		Self::default()
+		Self {
+			stills: HashMap::new(),
+			frames: FrameCache::new(),
+			videos: HashMap::new(),
+			renders: 0,
+		}
 	}
 
 	/// Premultiplied still picture suitable for drawing at `scale`.
@@ -61,11 +80,23 @@ impl MediaCache {
 			if previous.width() <= 1 && previous.height() <= 1 {
 				break;
 			}
-			let (width, height) = ((previous.width() / 2).max(1), (previous.height() / 2).max(1));
-			let smaller = image::imageops::resize(previous.as_ref(), width, height, image::imageops::Triangle);
+			let smaller = build_mip(previous);
 			chain.push(Arc::new(smaller));
 		}
 		chain.get(level).or(chain.last()).cloned()
+	}
+
+	/// Frame at the 0-based `index` of an image sequence for the layer
+	/// identified by `key` (a missing frame shows the one before it), at a
+	/// resolution suitable for drawing at `scale`.
+	pub fn sequence_frame(
+		&mut self,
+		sequence: &ImageSequence,
+		key: u64,
+		index: i64,
+		scale: f32,
+	) -> Option<Arc<Picture>> {
+		self.frames.frame(sequence, key, index, scale)
 	}
 
 	/// Video frame at `source_time` for the layer identified by `key`, decoded

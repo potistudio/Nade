@@ -1,6 +1,6 @@
 //! Render-ready description of one composition frame.
 
-use nade_core::{Affine, BlendMode, CompositionId, MediaInfo};
+use nade_core::{Affine, BlendMode, CompositionId, ImageSequence, MediaInfo};
 use nade_domain::{Composition, EvaluatedEffect, Instance, InstanceContent, MediaKind, Project};
 use nade_typography::EvaluatedText;
 use std::path::PathBuf;
@@ -47,6 +47,14 @@ pub enum LayerKind {
 	Solid { size: [f32; 2], color: [f32; 4] },
 	/// Still image file.
 	Still { path: PathBuf, size: [f32; 2] },
+	/// Frame at the 0-based `index` of an image sequence. `key` separates
+	/// layers so each follows its own playback for decoding ahead.
+	Sequence {
+		sequence: ImageSequence,
+		key: u64,
+		index: i64,
+		size: [f32; 2],
+	},
 	/// Video frame at `source_time` seconds into the file. `key` separates
 	/// layers that play the same file so each keeps its own decoder.
 	Video {
@@ -196,6 +204,11 @@ fn scene_layer(instance: &Instance, time: f32, factor: f32, matrix: Affine, kind
 	})
 }
 
+/// Identifies a layer across compositions (media caches keep per-layer state).
+fn layer_key(composition: &Composition, instance: &Instance) -> u64 {
+	((composition.id().value() as u64) << 32) | instance.id().value() as u64
+}
+
 fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Option<LayerKind> {
 	let frame = [composition.width() as f32, composition.height() as f32];
 	let kind = match instance.content() {
@@ -207,10 +220,22 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 		}
 		InstanceContent::Media(source) => match source.kind {
 			MediaKind::Audio => return None,
-			MediaKind::Image | MediaKind::ImageSequence => LayerKind::Still {
+			MediaKind::Image => LayerKind::Still {
 				path: source.path.clone(),
 				size: source.size(),
 			},
+			MediaKind::ImageSequence => {
+				let sequence = source.sequence.clone()?;
+				let fps = source.info.fps.unwrap_or(composition.fps()).max(1.0);
+				let source_time = f64::from(instance.source_time_at(time));
+				LayerKind::Sequence {
+					sequence,
+					key: layer_key(composition, instance),
+					// 動画と同じく、境界ちょうどの時刻は次のフレームとみなす
+					index: (source_time * f64::from(fps) + 1e-3).floor() as i64,
+					size: source.size(),
+				}
+			}
 			MediaKind::Video if !source.info.is_moving() => LayerKind::Still {
 				path: source.path.clone(),
 				size: source.size(),
@@ -218,7 +243,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 			MediaKind::Video => LayerKind::Video {
 				path: source.path.clone(),
 				// 同じファイルを複数のコンポで使ってもデコーダを分ける
-				key: ((composition.id().value() as u64) << 32) | instance.id().value() as u64,
+				key: layer_key(composition, instance),
 				info: source.info,
 				source_time: instance.source_time_at(time),
 			},
