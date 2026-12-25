@@ -159,4 +159,7 @@ pub enum Message {
 	/// デバッグ用: プローブせずに取り込み中の行だけを出す
 	#[cfg(debug_assertions)]
 	DevStageImport(PathBuf),
+	/// デバッグ用: 選択中のアセットを開いて、そのパスの行を選ぶ
+	#[cfg(debug_assertions)]
+	DevSelectPass(usize),
 }

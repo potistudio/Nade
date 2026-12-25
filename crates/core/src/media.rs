@@ -156,6 +156,36 @@ impl ImageSequence {
 	}
 }
 
+/// Name of an OpenEXR pass for display: `Beauty › Combined` for
+/// `Beauty.Combined` (plain `R`/`G`/`B` channels have an empty name).
+pub fn exr_pass_label(pass: &str) -> String {
+	if pass.is_empty() {
+		"RGBA".to_string()
+	} else {
+		pass.replace('.', " › ")
+	}
+}
+
+/// Layer name for `pass` of the asset named `base`: `render · Beauty › Depth`.
+pub fn exr_layer_name(base: &str, pass: &str) -> String {
+	format!("{base} · {}", exr_pass_label(pass))
+}
+
+/// Pass a layer shows unless told otherwise: plain `R`/`G`/`B`, else the
+/// first `Combined` pass, else the first pass.
+pub fn default_exr_pass(passes: &[String]) -> Option<&String> {
+	let combined = |pass: &&String| {
+		pass.rsplit('.')
+			.next()
+			.is_some_and(|name| name.eq_ignore_ascii_case("Combined"))
+	};
+	passes
+		.iter()
+		.find(|pass| pass.is_empty())
+		.or_else(|| passes.iter().find(combined))
+		.or_else(|| passes.first())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -169,6 +199,16 @@ mod tests {
 			numbers.iter().copied(),
 		)
 		.unwrap()
+	}
+
+	#[test]
+	fn names_and_picks_exr_passes() {
+		assert_eq!(exr_pass_label("Beauty.Combined"), "Beauty › Combined");
+		assert_eq!(exr_pass_label(""), "RGBA");
+		let passes = ["Beauty.Depth", "Beauty.Combined", "Sky.Combined"].map(String::from);
+		assert_eq!(default_exr_pass(&passes).map(String::as_str), Some("Beauty.Combined"));
+		assert_eq!(default_exr_pass(&passes[..1]).map(String::as_str), Some("Beauty.Depth"));
+		assert_eq!(default_exr_pass(&[]), None);
 	}
 
 	#[test]

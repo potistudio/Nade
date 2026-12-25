@@ -18,7 +18,7 @@ mod video;
 
 pub use cache::{MediaCache, mip_level};
 pub use decode::decode_still;
-pub use exr::{view_layer_name, view_layers as exr_view_layers};
+pub use exr::passes as exr_passes;
 pub use probe::{is_still_image, probe};
 pub use sequence::{ImportSource, ProbedSource, group_imports, probe_source};
 pub use tools::{ffmpeg_path, ffprobe_path};

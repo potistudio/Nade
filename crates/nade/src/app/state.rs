@@ -33,6 +33,8 @@ pub(super) const DROP_SETTLE: std::time::Duration = std::time::Duration::from_mi
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AssetDrag {
 	pub(super) asset: AssetId,
+	/// Pass row of a multi-layer OpenEXR asset; `None` places the default.
+	pub(super) pass: Option<usize>,
 	pub(super) origin: iced::Point,
 	pub(super) position: iced::Point,
 	pub(super) active: bool,

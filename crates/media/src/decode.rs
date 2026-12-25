@@ -14,7 +14,7 @@ const SRGB_TABLE_SIZE: usize = 16384;
 ///
 /// Float images (OpenEXR) hold premultiplied scene-linear light: they are
 /// converted to sRGB and values above 1 are clipped. `exr_layer` names the
-/// OpenEXR layer to read (see [`crate::exr_view_layers`]); other formats
+/// OpenEXR pass to read (see [`crate::exr_passes`]); other formats
 /// ignore it.
 pub fn decode_still(path: &Path, exr_layer: Option<&str>) -> Result<Picture> {
 	if is_exr(path) {

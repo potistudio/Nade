@@ -11,7 +11,8 @@
 //! `move-out`, `trim-in`, `trim-out`, `ease`). Menus open with `menubar=edit` or
 //! `context=640,400` (window coordinates). Import feedback stages with
 //! `hover=/path/clip.mov` (files dragged over the window) and
-//! `importing=/path/clip.mov` (a placeholder row that never finishes).
+//! `importing=/path/clip.mov` (a placeholder row that never finishes). `pass=2` opens the selected
+//! multi-layer OpenEXR asset and selects its third pass, so `add=1` then places that pass.
 
 use std::path::PathBuf;
 
@@ -166,6 +167,10 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 				"solid" => vec![Message::Shell(ShellMessage::NewSolid)],
 				"hover" => vec![Message::FileHovered(PathBuf::from(value))],
 				"importing" => vec![Message::DevStageImport(PathBuf::from(value))],
+				"pass" => value
+					.parse()
+					.map(|index| vec![Message::DevSelectPass(index)])
+					.unwrap_or_default(),
 				"export" => vec![Message::ExportTo(Some(PathBuf::from(value)))],
 				"save" => vec![Message::SaveProjectTo(Some(PathBuf::from(value)))],
 				"open" => vec![Message::ProjectChosen(Some(PathBuf::from(value)))],

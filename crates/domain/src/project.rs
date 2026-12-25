@@ -435,8 +435,9 @@ impl Project {
 ///    at a stale fixed size.
 /// 7: image sequence assets and layers (`ImageSequence`, `sequence`); older versions refuse
 ///    these files instead of failing on the unknown asset and layer kinds.
-/// 8: assets and layers may show one OpenEXR layer of a multi-layer render (`exr_layer`);
-///    older versions refuse these files instead of showing the default layer for every one.
+/// 8: assets list the passes of a multi-layer OpenEXR render (`exr_passes`) and layers may show
+///    one of them (`exr_layer`); older versions refuse these files instead of showing the
+///    default pass on every such layer.
 const PROJECT_FORMAT: u32 = 8;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
@@ -921,7 +922,7 @@ mod tests {
 			24.0,
 		);
 		source.exr_layer = Some("Sky.Combined".into());
-		project.asset_mut(asset).unwrap().exr_layer = Some("Sky.Combined".into());
+		project.asset_mut(asset).unwrap().exr_passes = vec!["Beauty.Combined".into(), "Sky.Combined".into()];
 		assert_eq!(source.info.duration, Some(7.0 / 24.0));
 		let layer = project
 			.composition_mut(&comp)
@@ -937,8 +938,8 @@ mod tests {
 		let reopened = Project::open(&path).unwrap();
 		assert_eq!(reopened.asset(asset).unwrap().sequence.as_ref(), Some(&sequence));
 		assert_eq!(
-			reopened.asset(asset).unwrap().exr_layer.as_deref(),
-			Some("Sky.Combined")
+			reopened.asset(asset).unwrap().exr_passes,
+			["Beauty.Combined", "Sky.Combined"]
 		);
 		let content = reopened.composition(&comp).unwrap().get(layer).unwrap().content();
 		assert_eq!(content.as_media(), Some(&source));

@@ -6,6 +6,8 @@ use nade_core::AssetId;
 pub enum AssetBrowserMessage {
 	ToggleExpand(AssetId),
 	Select(AssetId),
+	/// Select one pass (by index) of a multi-layer OpenEXR asset.
+	SelectPass(AssetId, usize),
 	ClearSelection,
 	OpenItem(AssetId),
 

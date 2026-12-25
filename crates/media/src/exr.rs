@@ -1,10 +1,10 @@
 //! OpenEXR stills, multi-layer files included.
 //!
 //! The `image` crate only reads channels named exactly `R`, `G`, `B`. Renders
-//! from Blender's "OpenEXR MultiLayer" name them `Beauty.Combined.R` and so on,
-//! one part per view layer, so the layer to show is picked here and only its
-//! blocks are decoded. A layer is named by its channel prefix
-//! (`Beauty.Combined`; empty for plain `R`/`G`/`B`).
+//! from Blender's "OpenEXR MultiLayer" name them after the view layer and the
+//! render pass (`Beauty.Combined.R`, `Beauty.Depth.Z`, …), one part per pass.
+//! Each pass is named by its channel prefix (`Beauty.Combined`; empty for
+//! plain `R`/`G`/`B`); one of them is shown and only its blocks are decoded.
 
 use anyhow::{Context, Result};
 use exr::meta::MetaData;
@@ -14,58 +14,74 @@ use std::path::Path;
 use crate::Picture;
 use crate::decode::linear_premultiplied_to_srgb;
 
-/// Channels of the colour layer chosen in one part of the file.
+/// Channels a pass is drawn from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ColorLayer {
-	/// Index of the part (header) holding the channels.
-	part: usize,
-	rgb: [String; 3],
-	alpha: Option<String>,
+enum Channels {
+	/// Colour (`R`/`G`/`B`, also lower case as in Cryptomatte) or a vector
+	/// (`X`/`Y`/`Z`, drawn as colour), with an optional alpha.
+	Color { rgb: [String; 3], alpha: Option<String> },
+	/// A single channel such as depth (`Z`), drawn as grey.
+	Gray(String),
 }
 
-/// Colour layers of the file in file order: each part's channel prefixes
-/// that have `R`, `G` and `B` channels.
-fn color_layers(meta: &MetaData) -> Vec<(String, ColorLayer)> {
-	let mut layers = Vec::new();
+/// One drawable pass of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pass {
+	/// Index of the part (header) holding the channels.
+	part: usize,
+	prefix: String,
+	channels: Channels,
+}
+
+/// Drawable passes of the file in file order.
+fn passes_of(meta: &MetaData) -> Vec<Pass> {
+	let mut passes = Vec::new();
 	for (part, header) in meta.headers.iter().enumerate() {
 		if header.deep {
 			continue;
 		}
-		let names: Vec<String> = header
-			.channels
-			.list
-			.iter()
-			.map(|channel| channel.name.to_string())
-			.collect();
-		let mut prefixes: Vec<&str> = names
-			.iter()
-			.map(|name| name.rsplit_once('.').map_or("", |(prefix, _)| prefix))
-			.collect();
-		prefixes.dedup();
-		for prefix in prefixes {
+		// 同じ接頭辞のチャンネルを、ファイル内の順のまま 1 つのパスにまとめる
+		let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+		for channel in &header.channels.list {
+			let name = channel.name.to_string();
+			let prefix = name.rsplit_once('.').map_or("", |(prefix, _)| prefix).to_string();
+			match groups.iter_mut().find(|(known, _)| *known == prefix) {
+				Some((_, names)) => names.push(name),
+				None => groups.push((prefix, vec![name])),
+			}
+		}
+		for (prefix, names) in groups {
 			let channel = |suffix: &str| {
-				let name = if prefix.is_empty() {
-					suffix.to_string()
-				} else {
-					format!("{prefix}.{suffix}")
-				};
-				names.contains(&name).then_some(name)
+				names
+					.iter()
+					.find(|name| {
+						let own = name.rsplit_once('.').map_or(name.as_str(), |(_, own)| own);
+						own.eq_ignore_ascii_case(suffix)
+					})
+					.cloned()
 			};
-			let (Some(r), Some(g), Some(b)) = (channel("R"), channel("G"), channel("B")) else {
-				continue;
+			let color = match (channel("R"), channel("G"), channel("B")) {
+				(Some(r), Some(g), Some(b)) => Some([r, g, b]),
+				_ => match (channel("X"), channel("Y"), channel("Z")) {
+					(Some(x), Some(y), Some(z)) => Some([x, y, z]),
+					_ => None,
+				},
 			};
-			let layer = ColorLayer {
-				part,
-				rgb: [r, g, b],
-				alpha: channel("A"),
+			let channels = match color {
+				Some(rgb) => Channels::Color {
+					rgb,
+					alpha: channel("A"),
+				},
+				None if names.len() == 1 => Channels::Gray(names[0].clone()),
+				None => continue,
 			};
-			layers.push((prefix.to_string(), layer));
+			passes.push(Pass { part, prefix, channels });
 		}
 	}
-	layers
+	passes
 }
 
-/// Whether the layer prefix is a view layer's `Combined` pass.
+/// Whether the pass is a view layer's `Combined` pass.
 fn is_combined(prefix: &str) -> bool {
 	prefix
 		.rsplit('.')
@@ -73,69 +89,32 @@ fn is_combined(prefix: &str) -> bool {
 		.is_some_and(|pass| pass.eq_ignore_ascii_case("Combined"))
 }
 
-/// The layer named `wanted`, or the one to show by default: plain
-/// `R`/`G`/`B` first, then the first `Combined` render pass, then any other
-/// colour layer (in file order).
-fn color_layer(meta: &MetaData, wanted: Option<&str>) -> Option<ColorLayer> {
-	let layers = color_layers(meta);
+/// The pass named `wanted`, or the one shown by default: plain `R`/`G`/`B`
+/// first, then the first `Combined` pass, then any other colour pass, then
+/// anything (in file order).
+fn pass(meta: &MetaData, wanted: Option<&str>) -> Option<Pass> {
+	let passes = passes_of(meta);
 	if let Some(wanted) = wanted {
-		return layers
-			.into_iter()
-			.find(|(prefix, _)| prefix == wanted)
-			.map(|(_, layer)| layer);
+		return passes.into_iter().find(|pass| pass.prefix == wanted);
 	}
-	let rank = |prefix: &str| match prefix {
-		"" => 0,
-		prefix if is_combined(prefix) => 1,
-		_ => 2,
+	let rank = |pass: &Pass| match (&pass.channels, pass.prefix.as_str()) {
+		(Channels::Color { .. }, "") => 0,
+		(Channels::Color { .. }, prefix) if is_combined(prefix) => 1,
+		(Channels::Color { .. }, _) => 2,
+		(Channels::Gray(_), _) => 3,
 	};
-	layers
-		.into_iter()
-		.min_by_key(|(prefix, _)| rank(prefix))
-		.map(|(_, layer)| layer)
+	passes.into_iter().min_by_key(rank)
 }
 
-/// The pass to show for each view layer of a multi-layer render, in file
-/// order: its `Combined` pass (`Beauty.Combined`, …). A view layer rendered
-/// with a transparent film for its background only (an empty `Combined`)
-/// shows its `Environment` pass instead. Empty when the file has plain
-/// `R`/`G`/`B` channels or fewer than two view layers, since it then shows
-/// one picture anyway.
-pub fn view_layers(path: &Path) -> Result<Vec<String>> {
-	let meta = read_meta(path)?;
-	let layers = color_layers(&meta);
-	if layers.iter().any(|(prefix, _)| prefix.is_empty()) {
-		return Ok(Vec::new());
-	}
-	let prefixes: Vec<&str> = layers.iter().map(|(prefix, _)| prefix.as_str()).collect();
-	let mut shown: Vec<String> = Vec::new();
-	for &prefix in &prefixes {
-		if !is_combined(prefix) || shown.iter().any(|layer| layer == prefix) {
-			continue;
-		}
-		let environment = format!("{}.Environment", view_layer_name(prefix));
-		// 透過フィルムで背景だけを描いたビューレイヤーは Combined が空になり、絵は Environment に入る
-		let layer = if prefixes.contains(&environment.as_str()) && is_blank(path, prefix)? {
-			environment
-		} else {
-			prefix.to_string()
-		};
-		shown.push(layer);
-	}
-	if shown.len() < 2 {
-		shown.clear();
-	}
-	Ok(shown)
-}
-
-/// Whether the layer draws nothing at all.
-fn is_blank(path: &Path, layer: &str) -> Result<bool> {
-	Ok(decode(path, Some(layer))?.pixels().all(|pixel| pixel.0 == [0; 4]))
-}
-
-/// View layer a layer belongs to: `Beauty` for `Beauty.Combined`.
-pub fn view_layer_name(layer: &str) -> &str {
-	layer.rsplit_once('.').map_or(layer, |(view_layer, _)| view_layer)
+/// Passes a multi-layer render can show (`Beauty.Combined`, `Beauty.Depth`,
+/// …), in file order. Empty when the file holds a single picture.
+pub fn passes(path: &Path) -> Result<Vec<String>> {
+	let passes = passes_of(&read_meta(path)?);
+	Ok(if passes.len() < 2 {
+		Vec::new()
+	} else {
+		passes.into_iter().map(|pass| pass.prefix).collect()
+	})
 }
 
 fn read_meta(path: &Path) -> Result<MetaData> {
@@ -150,167 +129,190 @@ pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
 	Ok((size.width() as u32, size.height() as u32))
 }
 
-/// Premultiplied sRGB picture of the colour layer `wanted` (the default one
-/// when `None`), over the display window.
+/// Premultiplied sRGB picture of the pass `wanted` (the default one when
+/// `None`), over the display window.
 pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 	let meta = read_meta(path)?;
-	let layer = match wanted {
-		Some(wanted) => {
-			color_layer(&meta, Some(wanted)).with_context(|| format!("no layer “{wanted}” in the OpenEXR file"))?
-		}
-		None => color_layer(&meta, None).context("no RGB layer in the OpenEXR file")?,
+	let pass = match wanted {
+		Some(wanted) => pass(&meta, Some(wanted)).with_context(|| format!("no pass “{wanted}” in the OpenEXR file"))?,
+		None => pass(&meta, None).context("no drawable channels in the OpenEXR file")?,
 	};
-	let header = &meta.headers[layer.part];
+	let header = &meta.headers[pass.part];
 	let display = header.shared_attributes.display_window;
 	let (width, height) = (display.size.width(), display.size.height());
 	// データウィンドウはディスプレイウィンドウからずれていることがある（オーバースキャン・切り抜き）
 	let offset = header.own_attributes.layer_position - display.position;
+	let place = move |picture: &mut Picture, position: Vec2<usize>, pixel: [f32; 4]| {
+		let x = position.x() as i32 + offset.x();
+		let y = position.y() as i32 + offset.y();
+		if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
+			picture.put_pixel(x as u32, y as u32, image::Rgba(linear_premultiplied_to_srgb(pixel)));
+		}
+	};
+	// 読み込み先はディスプレイウィンドウの大きさで用意する（チャンネルの型はパスごとに異なる）
+	let (canvas_width, canvas_height) = (width as u32, height as u32);
 
-	let [r, g, b] = layer.rgb;
-	let image = read()
-		.no_deep_data()
-		.largest_resolution_level()
-		.specific_channels()
-		.required(r.as_str())
-		.required(g.as_str())
-		.required(b.as_str())
-		.optional(layer.alpha.as_deref().unwrap_or("A"), 1.0_f32)
-		.collect_pixels(
-			move |_size, _channels| Picture::new(width as u32, height as u32),
-			move |picture: &mut Picture, position: Vec2<usize>, (r, g, b, a): (f32, f32, f32, f32)| {
-				let x = position.x() as i32 + offset.x();
-				let y = position.y() as i32 + offset.y();
-				if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-					picture.put_pixel(
-						x as u32,
-						y as u32,
-						image::Rgba(linear_premultiplied_to_srgb([r, g, b, a])),
-					);
-				}
-			},
-		)
-		.first_valid_layer()
-		.all_attributes()
-		.from_file(path)
-		.with_context(|| format!("decoding {}", path.display()))?;
-	Ok(image.layer_data.channel_data.pixels)
+	let picture = match &pass.channels {
+		Channels::Color { rgb: [r, g, b], alpha } => {
+			let reader = read()
+				.no_deep_data()
+				.largest_resolution_level()
+				.specific_channels()
+				.required(r.as_str())
+				.required(g.as_str())
+				.required(b.as_str());
+			// アルファの無いパスは不透明
+			match alpha {
+				Some(alpha) => reader
+					.required(alpha.as_str())
+					.collect_pixels(
+						move |_, _| Picture::new(canvas_width, canvas_height),
+						move |picture: &mut Picture, position, (r, g, b, a)| place(picture, position, [r, g, b, a]),
+					)
+					.first_valid_layer()
+					.all_attributes()
+					.from_file(path)
+					.map(|image| image.layer_data.channel_data.pixels),
+				None => reader
+					.collect_pixels(
+						move |_, _| Picture::new(canvas_width, canvas_height),
+						move |picture: &mut Picture, position, (r, g, b): (f32, f32, f32)| {
+							place(picture, position, [r, g, b, 1.0])
+						},
+					)
+					.first_valid_layer()
+					.all_attributes()
+					.from_file(path)
+					.map(|image| image.layer_data.channel_data.pixels),
+			}
+		}
+		Channels::Gray(name) => read()
+			.no_deep_data()
+			.largest_resolution_level()
+			.specific_channels()
+			.required(name.as_str())
+			.collect_pixels(
+				move |_, _| Picture::new(canvas_width, canvas_height),
+				move |picture: &mut Picture, position, (value,): (f32,)| {
+					place(picture, position, [value, value, value, 1.0])
+				},
+			)
+			.first_valid_layer()
+			.all_attributes()
+			.from_file(path)
+			.map(|image| image.layer_data.channel_data.pixels),
+	};
+	picture.with_context(|| format!("decoding {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use exr::image::{AnyChannel, AnyChannels, FlatSamples};
-	use smallvec::smallvec;
 
 	fn channel(name: &str, value: f32) -> AnyChannel<FlatSamples> {
 		AnyChannel::new(name, FlatSamples::F32(vec![value; 4 * 2]))
 	}
 
-	/// Parts like a Blender multi-layer render: a mist pass first, then two
-	/// view layers with their combined passes.
-	fn write_multilayer(path: &Path) {
-		let size = (4, 2);
-		let mist = Layer::new(
-			size,
-			LayerAttributes::named("Mist"),
+	fn part(name: &str, channels: &[(&str, f32)]) -> Layer<AnyChannels<FlatSamples>> {
+		Layer::new(
+			(4, 2),
+			LayerAttributes::named(name),
 			Encoding::FAST_LOSSLESS,
-			AnyChannels::sort(smallvec![channel("Mist.Mist.Z", 0.5)]),
-		);
-		let beauty = Layer::new(
-			size,
-			LayerAttributes::named("Beauty"),
-			Encoding::FAST_LOSSLESS,
-			AnyChannels::sort(smallvec![
-				channel("Beauty.Combined.A", 0.5),
-				channel("Beauty.Combined.B", 0.0),
-				channel("Beauty.Combined.G", 0.1079),
-				channel("Beauty.Combined.R", 0.5),
-				channel("Beauty.Normal.X", 9.0),
-				channel("Beauty.Normal.Y", 9.0),
-			]),
-		);
-		let sky = Layer::new(
-			size,
-			LayerAttributes::named("Sky"),
-			Encoding::FAST_LOSSLESS,
-			AnyChannels::sort(smallvec![
-				channel("Sky.Combined.B", 1.0),
-				channel("Sky.Combined.G", 0.0),
-				channel("Sky.Combined.R", 0.0),
-				channel("Sky.Environment.B", 1.0),
-				channel("Sky.Environment.G", 1.0),
-				channel("Sky.Environment.R", 1.0),
-			]),
-		);
-		// 透過フィルムで背景だけを描いたビューレイヤー（Combined は空）
-		let stars = Layer::new(
-			size,
-			LayerAttributes::named("Stars"),
-			Encoding::FAST_LOSSLESS,
-			AnyChannels::sort(smallvec![
-				channel("Stars.Combined.A", 0.0),
-				channel("Stars.Combined.B", 0.0),
-				channel("Stars.Combined.G", 0.0),
-				channel("Stars.Combined.R", 0.0),
-				channel("Stars.Environment.B", 0.0),
-				channel("Stars.Environment.G", 1.0),
-				channel("Stars.Environment.R", 0.0),
-			]),
-		);
-		Image::from_layers(
-			ImageAttributes::new(IntegerBounds::from_dimensions(size)),
-			vec![mist, beauty, sky, stars],
+			AnyChannels::sort(channels.iter().map(|(name, value)| channel(name, *value)).collect()),
 		)
-		.write()
-		.to_file(path)
-		.unwrap();
+	}
+
+	/// Parts like a Blender multi-layer render, one per pass.
+	fn write_multilayer(path: &Path) {
+		let parts = vec![
+			part("Beauty.Depth", &[("Beauty.Depth.Z", 0.2158)]),
+			part(
+				"Beauty.Combined",
+				&[
+					("Beauty.Combined.A", 0.5),
+					("Beauty.Combined.B", 0.0),
+					("Beauty.Combined.G", 0.1079),
+					("Beauty.Combined.R", 0.5),
+				],
+			),
+			part(
+				"Beauty.Normal",
+				&[
+					("Beauty.Normal.X", 1.0),
+					("Beauty.Normal.Y", 0.0),
+					("Beauty.Normal.Z", 0.0),
+				],
+			),
+			part(
+				"Beauty.CryptoObject00",
+				&[
+					("Beauty.CryptoObject00.a", 0.0),
+					("Beauty.CryptoObject00.b", 0.0),
+					("Beauty.CryptoObject00.g", 1.0),
+					("Beauty.CryptoObject00.r", 0.0),
+				],
+			),
+			part(
+				"Sky.Environment",
+				&[
+					("Sky.Environment.B", 1.0),
+					("Sky.Environment.G", 0.0),
+					("Sky.Environment.R", 0.0),
+				],
+			),
+		];
+		Image::from_layers(ImageAttributes::new(IntegerBounds::from_dimensions((4, 2))), parts)
+			.write()
+			.to_file(path)
+			.unwrap();
+	}
+
+	fn temp(name: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!("nade-media-exr-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		dir.join(name)
 	}
 
 	#[test]
-	fn reads_the_combined_pass_of_multilayer_files() {
-		let dir = std::env::temp_dir().join(format!("nade-media-exr-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("multilayer.exr");
+	fn lists_every_pass_and_shows_combined_by_default() {
+		let path = temp("multilayer.exr");
 		write_multilayer(&path);
-
-		let layer = color_layer(&read_meta(&path).unwrap(), None).unwrap();
-		assert_eq!(layer.part, 1);
-		assert_eq!(layer.rgb[0], "Beauty.Combined.R");
-		assert_eq!(layer.alpha.as_deref(), Some("Beauty.Combined.A"));
-
+		assert_eq!(
+			passes(&path).unwrap(),
+			[
+				"Beauty.Depth",
+				"Beauty.Combined",
+				"Beauty.Normal",
+				"Beauty.CryptoObject00",
+				"Sky.Environment"
+			]
+		);
 		assert_eq!(dimensions(&path).unwrap(), (4, 2));
-		let picture = decode(&path, None).unwrap();
-		assert_eq!(picture.dimensions(), (4, 2));
 		// 乗算済み (0.5, 0.1079, 0, 0.5) → 赤 1.0 / 緑 ≒ sRGB 0.5 を半透明で
-		assert_eq!(picture.get_pixel(3, 1).0, [128, 64, 0, 128]);
+		assert_eq!(decode(&path, None).unwrap().get_pixel(3, 1).0, [128, 64, 0, 128]);
+	}
 
-		// ビューレイヤーごとに Combined だけを挙げる（Environment などのパスは含めない）
-		let layers = view_layers(&path).unwrap();
-		assert_eq!(layers, ["Beauty.Combined", "Sky.Combined", "Stars.Environment"]);
-		assert_eq!(view_layer_name(&layers[1]), "Sky");
-		assert_eq!(view_layer_name(&layers[2]), "Stars");
-		assert_eq!(
-			decode(&path, Some("Stars.Environment")).unwrap().get_pixel(0, 0).0,
-			[0, 255, 0, 255]
-		);
-		assert_eq!(
-			decode(&path, Some("Sky.Combined")).unwrap().get_pixel(0, 0).0,
-			[0, 0, 255, 255]
-		);
+	#[test]
+	fn decodes_the_chosen_pass() {
+		let path = temp("passes.exr");
+		write_multilayer(&path);
+		let pixel = |pass: &str| decode(&path, Some(pass)).unwrap().get_pixel(0, 0).0;
+		// 1 チャンネルはグレー、XYZ は色、アルファの無いパスは不透明
+		assert_eq!(pixel("Beauty.Depth"), [128, 128, 128, 255]);
+		assert_eq!(pixel("Beauty.Normal"), [255, 0, 0, 255]);
+		assert_eq!(pixel("Beauty.CryptoObject00"), [0, 0, 0, 0]);
+		assert_eq!(pixel("Sky.Environment"), [0, 0, 255, 255]);
 		assert!(decode(&path, Some("Birds.Combined")).is_err());
 	}
 
 	#[test]
-	fn plain_rgb_wins_over_passes() {
-		let dir = std::env::temp_dir().join(format!("nade-media-exr-plain-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("plain.exr");
+	fn plain_rgb_files_hold_one_picture() {
+		let path = temp("plain.exr");
 		image::Rgba32FImage::from_pixel(2, 2, image::Rgba([1.0, 0.0, 0.0, 1.0]))
 			.save(&path)
 			.unwrap();
-		let layer = color_layer(&read_meta(&path).unwrap(), None).unwrap();
-		assert_eq!(layer.rgb, ["R", "G", "B"].map(String::from));
+		assert!(passes(&path).unwrap().is_empty());
 		assert_eq!(decode(&path, None).unwrap().get_pixel(0, 0).0, [255, 0, 0, 255]);
-		assert!(view_layers(&path).unwrap().is_empty());
 	}
 }

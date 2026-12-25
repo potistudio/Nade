@@ -52,9 +52,9 @@ fn format_number(number: i64, padding: usize) -> String {
 pub struct ProbedSource {
 	/// Stream facts (a sequence takes its first frame's size).
 	pub info: MediaInfo,
-	/// View layers of a multi-layer OpenEXR render, each imported as its own
-	/// asset (see [`crate::exr_view_layers`]). Empty for everything else.
-	pub view_layers: Vec<String>,
+	/// Passes of a multi-layer OpenEXR render (see [`crate::exr_passes`]).
+	/// Empty for everything else.
+	pub exr_passes: Vec<String>,
 }
 
 /// Probes an import source (a sequence through its first frame).
@@ -67,12 +67,12 @@ pub fn probe_source(source: &ImportSource) -> Result<ProbedSource> {
 			MediaInfo::still(width, height)
 		}
 	};
-	let view_layers = if crate::decode::is_exr(&path) {
-		crate::exr::view_layers(&path)?
+	let exr_passes = if crate::decode::is_exr(&path) {
+		crate::exr::passes(&path)?
 	} else {
 		Vec::new()
 	};
-	Ok(ProbedSource { info, view_layers })
+	Ok(ProbedSource { info, exr_passes })
 }
 
 /// A file name split around its frame number.
@@ -349,6 +349,6 @@ mod tests {
 		let probed = probe_source(&sources[0]).expect("first frame probes");
 		assert_eq!((probed.info.width, probed.info.height), (6, 4));
 		assert!(!probed.info.is_moving());
-		assert!(probed.view_layers.is_empty());
+		assert!(probed.exr_passes.is_empty());
 	}
 }

@@ -617,6 +617,15 @@ impl App {
 			}
 
 			#[cfg(debug_assertions)]
+			Message::DevSelectPass(index) => {
+				if let Some(id) = self.asset_browser.selected_id {
+					self.asset_browser.expanded_ids.insert(id);
+					self.asset_browser.selected_pass = Some((id, index));
+				}
+				Task::none()
+			}
+
+			#[cfg(debug_assertions)]
 			Message::DevScreenshot(screenshot) => {
 				if let Some(capture) = &self.capture {
 					capture.save(&screenshot);
@@ -3218,13 +3227,19 @@ impl App {
 	}
 
 	fn apply_assets_message(&mut self, msg: AssetBrowserMessage) -> Task<Message> {
-		// メディアの行を押したら、そのままタイムラインへドラッグできるよう構えておく
-		if let AssetBrowserMessage::Select(id) = msg
+		// メディアやパスの行を押したら、そのままタイムラインへドラッグできるよう構えておく
+		let pressed = match msg {
+			AssetBrowserMessage::Select(id) => Some((id, None)),
+			AssetBrowserMessage::SelectPass(id, index) => Some((id, Some(index))),
+			_ => None,
+		};
+		if let Some((id, pass)) = pressed
 			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_media())
 		{
 			let origin = last_cursor();
 			self.asset_drag = Some(AssetDrag {
 				asset: id,
+				pass,
 				origin,
 				position: origin,
 				active: false,
@@ -3324,7 +3339,7 @@ impl App {
 	}
 
 	fn import_source(&mut self, source: ImportSource, probed: Result<ProbedSource, String>, parent: Option<AssetId>) {
-		let ProbedSource { info, view_layers } = match probed {
+		let ProbedSource { info, exr_passes } = match probed {
 			Ok(probed) => probed,
 			Err(error) => {
 				tracing::warn!("Failed to read media {}: {error}", source.probe_path().display());
@@ -3337,40 +3352,30 @@ impl App {
 				return;
 			}
 		};
-		// マルチレイヤー EXR はビューレイヤーごとに別のアセットにする
-		let layers: Vec<Option<String>> = if view_layers.is_empty() {
-			vec![None]
-		} else {
-			view_layers.into_iter().map(Some).collect()
+		let id = match &source {
+			ImportSource::File(path) => self.project.import_media(path, parent),
+			ImportSource::Sequence(sequence) => Some(self.project.import_sequence(sequence.clone(), parent)),
 		};
-		let mut imported = Vec::new();
-		for layer in &layers {
-			let id = match &source {
-				ImportSource::File(path) => self.project.import_media(path, parent),
-				ImportSource::Sequence(sequence) => Some(self.project.import_sequence(sequence.clone(), parent)),
-			};
-			let Some(id) = id else {
-				tracing::warn!("Unsupported media type: {}", source.probe_path().display());
-				self.show_toast(Icon::Close, "Unsupported media type");
-				return;
-			};
-			if let Some(asset) = self.project.asset_mut(id) {
-				asset.media_info = Some(info);
-				if let Some(layer) = layer {
-					asset.name = format!("{} {}", asset.name, nade_media::view_layer_name(layer));
-					asset.exr_layer = Some(layer.clone());
-				}
-			}
-			imported.push(id);
-		}
-		if let Some(&first) = imported.first() {
-			self.reveal_imported(first, parent);
-		}
-
+		let Some(id) = id else {
+			tracing::warn!("Unsupported media type: {}", source.probe_path().display());
+			self.show_toast(Icon::Close, "Unsupported media type");
+			return;
+		};
 		let mut details = Vec::new();
-		if layers.len() > 1 {
-			details.push(format!("{} view layers", layers.len()));
+		if !exr_passes.is_empty() {
+			details.push(format!("{} passes", exr_passes.len()));
 		}
+		tracing::info!(
+			"Imported media: {} ({info:?}, passes {exr_passes:?})",
+			source.display_name()
+		);
+		// マルチレイヤー EXR のパスはアセットの子として並べ、置くときに選ぶ
+		if let Some(asset) = self.project.asset_mut(id) {
+			asset.media_info = Some(info);
+			asset.exr_passes = exr_passes;
+		}
+		self.reveal_imported(id, parent);
+
 		let name = match &source {
 			ImportSource::File(path) => path
 				.file_name()
@@ -3386,10 +3391,6 @@ impl App {
 				sequence.base_name()
 			}
 		};
-		tracing::info!(
-			"Imported media: {} ({info:?}, layers {layers:?})",
-			source.display_name()
-		);
 		let details: String = details.iter().map(|detail| format!(" · {detail}")).collect();
 		self.show_toast(Icon::Import, format!("Imported “{name}”{details}"));
 	}
@@ -3400,6 +3401,7 @@ impl App {
 			self.asset_browser.expanded_ids.insert(parent_id);
 		}
 		self.asset_browser.selected_id = Some(id);
+		self.asset_browser.selected_pass = None;
 	}
 
 	fn create_asset_folder(&mut self) {
@@ -3444,7 +3446,7 @@ impl App {
 			return;
 		}
 		if let Some(drop) = self.asset_drop(&drag) {
-			self.add_asset_to_timeline(drag.asset, drop.start, Some(drop.placement));
+			self.add_asset_to_timeline(drag.asset, drag.pass, drop.start, Some(drop.placement));
 		}
 	}
 
@@ -3455,7 +3457,8 @@ impl App {
 
 	fn add_selected_asset_to_timeline(&mut self) {
 		if let Some(id) = self.asset_browser.selected_id {
-			self.add_asset_to_timeline(id, self.current_model.preview.time, None);
+			let pass = self.asset_browser.selected_pass();
+			self.add_asset_to_timeline(id, pass, self.current_model.preview.time, None);
 		}
 	}
 
@@ -3485,9 +3488,16 @@ impl App {
 
 	/// Adds a media asset as a layer starting at `start_time`.
 	///
-	/// `placement` puts it on a given track (opening a new one there first
+	/// `pass` picks one of a multi-layer OpenEXR asset's passes (by index);
+	/// `None` shows its default pass. `placement` puts it on a given track (opening a new one there first
 	/// when asked); without it the first free track is used.
-	fn add_asset_to_timeline(&mut self, id: AssetId, start_time: f32, placement: Option<TrackPlacement>) {
+	fn add_asset_to_timeline(
+		&mut self,
+		id: AssetId,
+		pass: Option<usize>,
+		start_time: f32,
+		placement: Option<TrackPlacement>,
+	) {
 		let Some(asset) = self.project.asset(id) else {
 			return;
 		};
@@ -3495,9 +3505,17 @@ impl App {
 			tracing::debug!("Add to timeline ignored for non-media asset");
 			return;
 		}
-		let name = asset.name.clone();
+		let exr_layer = match pass {
+			Some(index) => asset.exr_passes.get(index),
+			None => nade_core::default_exr_pass(&asset.exr_passes),
+		}
+		.cloned();
+		// 同じ素材の別パスを並べても見分けられるよう、パス名を添える
+		let name = match &exr_layer {
+			Some(pass) => nade_core::exr_layer_name(&asset.name, pass),
+			None => asset.name.clone(),
+		};
 		let sequence = asset.sequence.clone();
-		let exr_layer = asset.exr_layer.clone();
 		let (Some(path), Some(info), Some((kind, duration))) =
 			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
 		else {
@@ -3654,14 +3672,20 @@ impl App {
 		{
 			// ポインタの右下に、掴んでいる行を浮かべる
 			layers = layers.push(
-				container(nade_asset_browser::drag_ghost(&asset.name, asset.kind()))
-					.padding(iced::Padding {
-						top: drag.position.y + 6.0,
-						left: drag.position.x + 10.0,
-						..iced::Padding::ZERO
-					})
-					.width(Length::Fill)
-					.height(Length::Fill),
+				container(nade_asset_browser::drag_ghost(
+					match drag.pass.and_then(|index| asset.exr_passes.get(index)) {
+						Some(pass) => nade_core::exr_layer_name(&asset.name, pass),
+						None => asset.name.clone(),
+					},
+					asset.kind(),
+				))
+				.padding(iced::Padding {
+					top: drag.position.y + 6.0,
+					left: drag.position.x + 10.0,
+					..iced::Padding::ZERO
+				})
+				.width(Length::Fill)
+				.height(Length::Fill),
 			);
 		}
 		if let Some(open) = self.menu {
