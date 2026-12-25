@@ -292,7 +292,7 @@ mod tests {
 		image::RgbaImage::from_pixel(8, 4, image::Rgba([9, 0, 0, 255]))
 			.save(sequence.path(1))
 			.unwrap();
-		assert!(crate::refresh([sequence.path(1).as_path()]));
+		crate::refresh([sequence.path(1).as_path()]);
 		assert_eq!(shown(&mut cache), 9);
 	}
 
