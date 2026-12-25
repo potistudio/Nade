@@ -3329,7 +3329,12 @@ impl App {
 			Ok(info) => info,
 			Err(error) => {
 				tracing::warn!("Failed to read media {}: {error}", source.probe_path().display());
-				self.show_toast(Icon::Close, format!("Couldn’t read “{}”", source.display_name()));
+				// ログを見られない環境でも原因が分かるよう、根本の理由を添える
+				let reason = error.rsplit(": ").next().unwrap_or(&error);
+				self.show_toast(
+					Icon::Close,
+					format!("Couldn’t read “{}”: {reason}", source.display_name()),
+				);
 				return;
 			}
 		};
