@@ -1,4 +1,4 @@
-use nade_core::{AssetId, BitDepth, CompositionId, NodeId, SampleRate};
+use nade_core::{AssetId, BitDepth, CompositionId, ImageSequence, NodeId, SampleRate};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -172,6 +172,20 @@ impl Project {
 			asset.source_path = Some(path.to_path_buf());
 		}
 		Some(id)
+	}
+
+	/// Imports an image sequence into the project tree.
+	///
+	/// The asset is named after the text before the frame number (without
+	/// trailing separators), or after its folder when that text is empty.
+	pub fn import_sequence(&mut self, sequence: ImageSequence, parent: Option<AssetId>) -> AssetId {
+		let name = sequence_name(&sequence);
+		let id = self.create_asset_in(parent, name, AssetType::ImageSequence);
+		if let Some(asset) = self.asset_mut(id) {
+			asset.source_path = Some(sequence.path(sequence.first));
+			asset.sequence = Some(sequence);
+		}
+		id
 	}
 
 	/// Adds a new composition to the project with the given description and returns its ID
@@ -419,10 +433,27 @@ impl Project {
 /// 6: solids may match their composition size (`matches_composition`); older files read with
 ///    fixed-size solids, and older versions refuse these files instead of drawing such solids
 ///    at a stale fixed size.
-const PROJECT_FORMAT: u32 = 6;
+/// 7: image sequence assets and layers (`ImageSequence`, `sequence`); older versions refuse
+///    these files instead of failing on the unknown asset and layer kinds.
+const PROJECT_FORMAT: u32 = 7;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
+
+/// Asset name of an image sequence: `shot` for `shot_0001.png`.
+fn sequence_name(sequence: &ImageSequence) -> String {
+	let name = sequence
+		.prefix
+		.trim_end_matches(|c: char| matches!(c, '_' | '.' | '-') || c.is_whitespace());
+	if !name.is_empty() {
+		return name.to_string();
+	}
+	sequence
+		.directory
+		.file_name()
+		.map(|folder| folder.to_string_lossy().into_owned())
+		.unwrap_or_else(|| "Image Sequence".to_string())
+}
 
 /// Upgrades assets read from an older file layout.
 fn migrate_assets(format: u32, mut assets: Vec<Asset>) -> Vec<Asset> {
@@ -480,6 +511,7 @@ impl Default for Project {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::instance::MediaSource;
 
 	#[test]
 	fn test_create_project() {
@@ -864,6 +896,60 @@ mod tests {
 			asset.source_path.as_deref(),
 			Some(std::path::Path::new("/tmp/demo.png"))
 		);
+	}
+
+	#[test]
+	fn import_sequence_names_the_asset_after_the_frames() {
+		let mut project = Project::default();
+		let sequence = |prefix: &str| {
+			ImageSequence::from_numbers("/renders/beauty".into(), prefix.into(), ".exr".into(), 4, [1, 2, 4]).unwrap()
+		};
+		let id = project.import_sequence(sequence("shot_v002_"), None);
+		let asset = project.asset(id).unwrap();
+		assert_eq!(asset.kind(), AssetType::ImageSequence);
+		assert_eq!(asset.name, "shot_v002");
+		assert_eq!(
+			asset.source_path.as_deref(),
+			Some(std::path::Path::new("/renders/beauty/shot_v002_0001.exr"))
+		);
+		assert_eq!(asset.sequence.as_ref().unwrap().missing, vec![[3, 3]]);
+
+		let unnamed = project.import_sequence(sequence(""), None);
+		assert_eq!(project.asset(unnamed).unwrap().name, "beauty");
+	}
+
+	#[test]
+	fn image_sequences_round_trip() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 3, 7]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		project.asset_mut(asset).unwrap().media_info = Some(nade_core::MediaInfo::still(8, 4));
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence.clone(),
+			24.0,
+		);
+		assert_eq!(source.info.duration, Some(7.0 / 24.0));
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 0.0, 7.0 / 24.0);
+		layer.set_content(InstanceContent::Media(source.clone()));
+		let layer = layer.id();
+
+		let dir = std::env::temp_dir().join(format!("nade-sequence-project-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("sequence.nade");
+		project.save_as(&path).unwrap();
+		let reopened = Project::open(&path).unwrap();
+		assert_eq!(reopened.asset(asset).unwrap().sequence.as_ref(), Some(&sequence));
+		let content = reopened.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(content.as_media(), Some(&source));
+		assert!(content.is_timed_media());
 	}
 
 	#[test]

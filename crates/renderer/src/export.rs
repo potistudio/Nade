@@ -175,6 +175,7 @@ mod tests {
 				has_audio: true,
 				..MediaInfo::default()
 			},
+			sequence: None,
 		}));
 	}
 

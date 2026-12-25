@@ -1,4 +1,4 @@
-use nade_core::{AssetId, MediaInfo};
+use nade_core::{AssetId, ImageSequence, MediaInfo};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -6,6 +6,8 @@ pub enum AssetType {
 	Image,
 	Video,
 	Audio,
+	/// Numbered stills played one per composition frame.
+	ImageSequence,
 	Composition,
 	Folder,
 }
@@ -22,7 +24,7 @@ impl AssetType {
 	}
 
 	pub fn is_media(self) -> bool {
-		matches!(self, Self::Image | Self::Video | Self::Audio)
+		matches!(self, Self::Image | Self::Video | Self::Audio | Self::ImageSequence)
 	}
 }
 
@@ -38,6 +40,9 @@ pub struct Asset {
 	pub source_path: Option<PathBuf>,
 	/// Probed stream facts (set once the file has been inspected).
 	pub media_info: Option<MediaInfo>,
+	/// Frames of an image sequence asset (`source_path` is its first frame).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sequence: Option<ImageSequence>,
 }
 
 impl Asset {
@@ -50,6 +55,7 @@ impl Asset {
 			children: Vec::new(),
 			source_path: None,
 			media_info: None,
+			sequence: None,
 		}
 	}
 

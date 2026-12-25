@@ -119,8 +119,9 @@ fn kind_rank(kind: AssetType) -> u8 {
 		AssetType::Folder => 0,
 		AssetType::Composition => 1,
 		AssetType::Video => 2,
-		AssetType::Image => 3,
-		AssetType::Audio => 4,
+		AssetType::ImageSequence => 3,
+		AssetType::Image => 4,
+		AssetType::Audio => 5,
 	}
 }
 

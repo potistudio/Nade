@@ -3362,13 +3362,17 @@ impl App {
 			AssetType::Video if !info.has_video => MediaKind::Audio,
 			AssetType::Video => MediaKind::Video,
 			AssetType::Audio => MediaKind::Audio,
+			AssetType::ImageSequence => MediaKind::ImageSequence,
 			_ => return None,
 		};
+		let fps = self.composition_fps().max(1.0);
 		let duration = match kind {
 			MediaKind::Image => 5.0,
 			MediaKind::Video | MediaKind::Audio => info.duration.unwrap_or(5.0),
+			// 連番は置き先のコンポの 1 フレームに 1 枚ずつ割り当てる
+			MediaKind::ImageSequence => asset.sequence.as_ref()?.duration(fps),
 		}
-		.max(1.0 / self.composition_fps().max(1.0));
+		.max(1.0 / fps);
 		Some((kind, duration))
 	}
 
@@ -3385,6 +3389,7 @@ impl App {
 			return;
 		}
 		let name = asset.name.clone();
+		let sequence = asset.sequence.clone();
 		let (Some(path), Some(info), Some((kind, duration))) =
 			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
 		else {
@@ -3400,7 +3405,7 @@ impl App {
 		let Some(comp) = self.project.composition_mut(&composition_id) else {
 			return;
 		};
-		let (comp_width, comp_height) = (comp.width() as f32, comp.height() as f32);
+		let (comp_width, comp_height, comp_fps) = (comp.width() as f32, comp.height() as f32, comp.fps());
 		let instance = match placement {
 			Some(placement) => {
 				if placement.insert {
@@ -3410,11 +3415,15 @@ impl App {
 			}
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
-		let source = MediaSource {
-			asset: id,
-			kind,
-			path,
-			info,
+		let source = match sequence.filter(|_| kind == MediaKind::ImageSequence) {
+			Some(sequence) => MediaSource::image_sequence(id, path, info, sequence, comp_fps),
+			None => MediaSource {
+				asset: id,
+				kind,
+				path,
+				info,
+				sequence: None,
+			},
 		};
 		// コンポより大きい素材はフレームに収まるよう縮小する
 		let [width, height] = source.size();

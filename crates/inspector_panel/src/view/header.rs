@@ -32,6 +32,7 @@ pub(crate) fn layer_header<'a>(layer: &LayerTarget<'a>) -> Element<'a, Inspector
 			MediaKind::Image => Icon::Image,
 			MediaKind::Video => Icon::Video,
 			MediaKind::Audio => Icon::Audio,
+			MediaKind::ImageSequence => Icon::ImageSequence,
 		},
 		InstanceContent::Composition(_) => Icon::Comp,
 	};

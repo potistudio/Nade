@@ -1,4 +1,6 @@
-use nade_core::{AnimationCurve, AssetId, BlendMode, CompositionId, MediaInfo, NodeId, Transform, id::InstanceId};
+use nade_core::{
+	AnimationCurve, AssetId, BlendMode, CompositionId, ImageSequence, MediaInfo, NodeId, Transform, id::InstanceId,
+};
 use nade_typography::{FillStyle, TextDocument, TextKeyRef};
 use std::path::PathBuf;
 
@@ -182,6 +184,8 @@ pub enum MediaKind {
 	Image,
 	Video,
 	Audio,
+	/// Numbered stills, one per frame of the composition the layer is in.
+	ImageSequence,
 }
 
 /// Footage referenced by a media layer.
@@ -190,17 +194,43 @@ pub struct MediaSource {
 	/// Asset the layer was created from.
 	pub asset: AssetId,
 	pub kind: MediaKind,
-	/// File on disk.
+	/// File on disk (the first frame of an image sequence).
 	pub path: PathBuf,
+	/// Stream facts. An image sequence carries the frame rate of the
+	/// composition it was placed in and the matching duration.
 	pub info: MediaInfo,
+	/// Frames of an image sequence.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sequence: Option<ImageSequence>,
 }
 
 impl MediaSource {
+	/// Image sequence layer playing one frame per frame of a composition
+	/// running at `fps`. `info` holds the probed frame size.
+	pub fn image_sequence(asset: AssetId, path: PathBuf, info: MediaInfo, sequence: ImageSequence, fps: f32) -> Self {
+		let fps = fps.max(1.0);
+		Self {
+			asset,
+			kind: MediaKind::ImageSequence,
+			path,
+			info: MediaInfo {
+				fps: Some(fps),
+				duration: Some(sequence.duration(fps)),
+				has_video: true,
+				has_audio: false,
+				..info
+			},
+			sequence: Some(sequence),
+		}
+	}
+
 	/// Size of the picture in composition pixels (zero for audio).
 	pub fn size(&self) -> [f32; 2] {
 		match self.kind {
 			MediaKind::Audio => [0.0, 0.0],
-			MediaKind::Image | MediaKind::Video => [self.info.width as f32, self.info.height as f32],
+			MediaKind::Image | MediaKind::Video | MediaKind::ImageSequence => {
+				[self.info.width as f32, self.info.height as f32]
+			}
 		}
 	}
 
@@ -513,8 +543,12 @@ impl InstanceContent {
 
 	/// Whether the layer's length is bound to footage that has its own timing.
 	pub fn is_timed_media(&self) -> bool {
-		self.as_media()
-			.is_some_and(|source| matches!(source.kind, MediaKind::Video | MediaKind::Audio))
+		self.as_media().is_some_and(|source| {
+			matches!(
+				source.kind,
+				MediaKind::Video | MediaKind::Audio | MediaKind::ImageSequence
+			)
+		})
 	}
 
 	/// Human readable layer kind.
@@ -527,6 +561,7 @@ impl InstanceContent {
 				MediaKind::Image => "Image Layer",
 				MediaKind::Video => "Video Layer",
 				MediaKind::Audio => "Audio Layer",
+				MediaKind::ImageSequence => "Image Sequence Layer",
 			},
 			Self::Composition(_) => "Composition Layer",
 		}

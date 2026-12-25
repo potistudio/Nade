@@ -321,6 +321,7 @@ fn kind_glyph(kind: AssetType) -> (Icon, Color) {
 		AssetType::Folder => (Icon::Folder, ACCENT_BRIGHT_COLOR),
 		AssetType::Composition => (Icon::Comp, ACCENT_BRIGHT_COLOR),
 		AssetType::Image => (Icon::Image, SUCCESS_COLOR),
+		AssetType::ImageSequence => (Icon::ImageSequence, SUCCESS_COLOR),
 		AssetType::Video => (Icon::Video, LABEL_COLORS[1]),
 		AssetType::Audio => (Icon::Audio, WARNING_COLOR),
 	}
@@ -331,6 +332,7 @@ fn kind_meta(kind: AssetType) -> Option<&'static str> {
 		AssetType::Folder => None,
 		AssetType::Composition => Some("COMP"),
 		AssetType::Image => Some("IMG"),
+		AssetType::ImageSequence => Some("SEQ"),
 		AssetType::Video => Some("VID"),
 		AssetType::Audio => Some("AUD"),
 	}

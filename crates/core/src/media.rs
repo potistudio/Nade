@@ -68,6 +68,11 @@ impl ImageSequence {
 		self.missing.iter().map(|[from, to]| to - from + 1).sum()
 	}
 
+	/// Playing time when each frame lasts one frame at `fps`.
+	pub fn duration(&self, fps: f32) -> f32 {
+		self.frame_count() as f32 / fps.max(1.0)
+	}
+
 	/// File of frame `number`.
 	pub fn path(&self, number: i64) -> PathBuf {
 		self.directory.join(self.file_name(number))

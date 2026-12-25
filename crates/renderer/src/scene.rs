@@ -207,7 +207,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 		}
 		InstanceContent::Media(source) => match source.kind {
 			MediaKind::Audio => return None,
-			MediaKind::Image => LayerKind::Still {
+			MediaKind::Image | MediaKind::ImageSequence => LayerKind::Still {
 				path: source.path.clone(),
 				size: source.size(),
 			},

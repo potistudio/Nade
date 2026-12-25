@@ -142,6 +142,7 @@ fn view_instance<'a>(
 			nade_domain::MediaKind::Image => Icon::Image,
 			nade_domain::MediaKind::Video => Icon::Video,
 			nade_domain::MediaKind::Audio => Icon::Audio,
+			nade_domain::MediaKind::ImageSequence => Icon::ImageSequence,
 		},
 		nade_domain::InstanceContent::Composition(_) => Icon::Comp,
 	};

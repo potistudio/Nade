@@ -44,6 +44,7 @@ icon_set! {
 	FolderPlus => "folder_plus",
 	Grid => "grid",
 	Image => "image",
+	ImageSequence => "image_sequence",
 	Import => "import",
 	Insert => "insert",
 	InterpBezier => "interp_bezier",

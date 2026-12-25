@@ -87,6 +87,7 @@ pub(crate) fn layer_view<'a>(
 				MediaKind::Image => Icon::Image,
 				MediaKind::Video => Icon::Video,
 				MediaKind::Audio => Icon::Audio,
+				MediaKind::ImageSequence => Icon::ImageSequence,
 			},
 			"Footage",
 			fit,
