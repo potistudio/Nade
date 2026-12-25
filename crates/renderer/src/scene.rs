@@ -1,18 +1,29 @@
 //! Render-ready description of one composition frame.
 
-use nade_core::{Affine, BlendMode, CompositionId, ImageSequence, MediaInfo, color::ColorView};
+use nade_core::color::{ColorView, InputColor};
+use nade_core::{Affine, AssetId, BlendMode, CompositionId, ImageSequence, MediaInfo};
 use nade_domain::{Composition, EvaluatedEffect, Instance, InstanceContent, MediaKind, Project};
 use nade_typography::EvaluatedText;
 use std::path::PathBuf;
 
-/// Where nested compositions are looked up.
+/// Where nested compositions and the footage settings of assets are
+/// looked up.
 pub trait CompositionLibrary {
 	fn composition(&self, id: CompositionId) -> Option<&Composition>;
+
+	/// How the footage of `asset` is read (Auto when unknown).
+	fn input_color(&self, _asset: AssetId) -> InputColor {
+		InputColor::default()
+	}
 }
 
 impl CompositionLibrary for Project {
 	fn composition(&self, id: CompositionId) -> Option<&Composition> {
 		Project::composition(self, &id)
+	}
+
+	fn input_color(&self, asset: AssetId) -> InputColor {
+		self.asset(asset).map(|asset| asset.color).unwrap_or_default()
 	}
 }
 
@@ -25,6 +36,43 @@ impl CompositionLibrary for [Composition] {
 impl CompositionLibrary for Vec<Composition> {
 	fn composition(&self, id: CompositionId) -> Option<&Composition> {
 		self.as_slice().composition(id)
+	}
+}
+
+/// A project's compositions and asset input colors, copied so another
+/// thread can render from them (exports) while the project is edited.
+#[derive(Debug, Clone, Default)]
+pub struct SceneLibrary {
+	compositions: Vec<Composition>,
+	colors: std::collections::HashMap<AssetId, InputColor>,
+}
+
+impl SceneLibrary {
+	pub fn of(project: &Project) -> Self {
+		Self {
+			compositions: project
+				.compositions()
+				.iter()
+				.filter_map(|id| project.composition(id).cloned())
+				.collect(),
+			colors: project
+				.assets()
+				.into_iter()
+				.filter_map(|id| project.asset(id))
+				.filter(|asset| !asset.color.is_default())
+				.map(|asset| (asset.id(), asset.color))
+				.collect(),
+		}
+	}
+}
+
+impl CompositionLibrary for SceneLibrary {
+	fn composition(&self, id: CompositionId) -> Option<&Composition> {
+		self.compositions.composition(id)
+	}
+
+	fn input_color(&self, asset: AssetId) -> InputColor {
+		self.colors.get(&asset).copied().unwrap_or_default()
 	}
 }
 
@@ -45,10 +93,12 @@ pub enum LayerKind {
 	Text(Box<EvaluatedText>),
 	/// Solid rectangle of `size` composition pixels.
 	Solid { size: [f32; 2], color: [f32; 4] },
-	/// Still image file (`exr_layer`: the OpenEXR layer to show, if not the default one).
+	/// Still image file (`exr_layer`: the OpenEXR layer to show, if not the
+	/// default one), read as `color` says.
 	Still {
 		path: PathBuf,
 		exr_layer: Option<String>,
+		color: InputColor,
 		size: [f32; 2],
 	},
 	/// Frame at the 0-based `index` of an image sequence. `key` separates
@@ -56,6 +106,7 @@ pub enum LayerKind {
 	Sequence {
 		sequence: ImageSequence,
 		exr_layer: Option<String>,
+		color: InputColor,
 		key: u64,
 		index: i64,
 		size: [f32; 2],
@@ -66,6 +117,7 @@ pub enum LayerKind {
 		path: PathBuf,
 		key: u64,
 		info: MediaInfo,
+		color: InputColor,
 		source_time: f32,
 	},
 	/// Another composition rendered offscreen (transparent background) and
@@ -163,7 +215,7 @@ fn build(
 			let matrix = output.then_apply(composition.world_matrix(instance.id(), time));
 			let kind = match instance.content().as_composition() {
 				Some(id) => nested_layer(id, instance, time, matrix, library, stack)?,
-				None => layer_kind(composition, instance, time)?,
+				None => layer_kind(composition, instance, time, library)?,
 			};
 			scene_layer(instance, time, factor, matrix, kind)
 		})
@@ -219,7 +271,12 @@ fn layer_key(composition: &Composition, instance: &Instance) -> u64 {
 	((composition.id().value() as u64) << 32) | instance.id().value() as u64
 }
 
-fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Option<LayerKind> {
+fn layer_kind(
+	composition: &Composition,
+	instance: &Instance,
+	time: f32,
+	library: &(impl CompositionLibrary + ?Sized),
+) -> Option<LayerKind> {
 	let frame = [composition.width() as f32, composition.height() as f32];
 	let kind = match instance.content() {
 		InstanceContent::Empty => return None,
@@ -233,6 +290,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 			MediaKind::Image => LayerKind::Still {
 				path: source.path.clone(),
 				exr_layer: source.exr_layer.clone(),
+				color: library.input_color(source.asset),
 				size: source.size(),
 			},
 			MediaKind::ImageSequence => {
@@ -242,6 +300,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 				LayerKind::Sequence {
 					sequence,
 					exr_layer: source.exr_layer.clone(),
+					color: library.input_color(source.asset),
 					key: layer_key(composition, instance),
 					// 動画と同じく、境界ちょうどの時刻は次のフレームとみなす
 					index: (source_time * f64::from(fps) + 1e-3).floor() as i64,
@@ -251,6 +310,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 			MediaKind::Video if !source.info.is_moving() => LayerKind::Still {
 				path: source.path.clone(),
 				exr_layer: None,
+				color: library.input_color(source.asset),
 				size: source.size(),
 			},
 			MediaKind::Video => LayerKind::Video {
@@ -258,6 +318,7 @@ fn layer_kind(composition: &Composition, instance: &Instance, time: f32) -> Opti
 				// 同じファイルを複数のコンポで使ってもデコーダを分ける
 				key: layer_key(composition, instance),
 				info: source.info,
+				color: library.input_color(source.asset),
 				source_time: instance.source_time_at(time),
 			},
 		},

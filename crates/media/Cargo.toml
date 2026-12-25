@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+nade_color.workspace = true
 nade_core.workspace = true
 exr = "1.74.0"
 half = "2.7.1"

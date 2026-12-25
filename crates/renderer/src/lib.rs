@@ -9,7 +9,7 @@ mod text;
 
 pub use compositor::{Compositor, render_scene};
 pub use export::{export_composition, export_settings, frame_count};
-pub use scene::{CompositionLibrary, LayerKind, Scene, SceneLayer};
+pub use scene::{CompositionLibrary, LayerKind, Scene, SceneLayer, SceneLibrary};
 pub(crate) use text::draw_text;
 pub use text::{measure_text, measure_text_document};
 

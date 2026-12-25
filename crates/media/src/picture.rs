@@ -91,6 +91,16 @@ impl LinearImage {
 		}
 	}
 
+	/// Image of row-major premultiplied linear pixels.
+	pub(crate) fn from_pixels(width: u32, height: u32, pixels: Vec<[f32; 4]>) -> Self {
+		debug_assert_eq!(pixels.len(), width as usize * height as usize);
+		Self {
+			width,
+			height,
+			pixels: pixels.into_iter().map(to_half).collect(),
+		}
+	}
+
 	pub fn width(&self) -> u32 {
 		self.width
 	}

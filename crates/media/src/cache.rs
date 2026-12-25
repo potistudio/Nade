@@ -1,6 +1,7 @@
 //! Per-thread cache of decoded stills, sequence frames and running video
 //! decoders.
 
+use nade_core::color::{InputColor, InputColorKey};
 use nade_core::{ImageSequence, MediaInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ struct VideoSlot {
 	decoder: VideoDecoder,
 	level: u32,
 	last_used: u64,
+	/// Last decoded frame and that frame read as the input color says.
+	interpreted: Option<(Arc<Picture>, InputColorKey, Arc<Picture>)>,
 }
 
 /// Mip chain of a premultiplied still (`None` when the file failed to load).
@@ -46,9 +49,9 @@ type StillChain = Option<Vec<Arc<Picture>>>;
 
 /// Decoded footage shared by consecutive renders on one thread.
 pub struct MediaCache {
-	/// Mip chains of premultiplied stills by file and OpenEXR layer. `None`
-	/// when the file failed to load.
-	stills: HashMap<(PathBuf, Option<String>), StillChain>,
+	/// Mip chains of premultiplied stills by file, OpenEXR layer and input
+	/// color. `None` when the file failed to load.
+	stills: HashMap<(PathBuf, Option<String>, InputColorKey), StillChain>,
 	frames: FrameCache,
 	videos: HashMap<(PathBuf, u64), VideoSlot>,
 	renders: u64,
@@ -70,13 +73,20 @@ impl MediaCache {
 		}
 	}
 
-	/// Premultiplied still picture suitable for drawing at `scale`.
-	/// `exr_layer` picks the OpenEXR layer to read (`None` for the default one).
-	pub fn still(&mut self, path: &Path, exr_layer: Option<&str>, scale: f32) -> Option<Arc<Picture>> {
+	/// Premultiplied still picture suitable for drawing at `scale`, read as
+	/// `color` says. `exr_layer` picks the OpenEXR layer to read (`None` for
+	/// the default one).
+	pub fn still(
+		&mut self,
+		path: &Path,
+		exr_layer: Option<&str>,
+		color: &InputColor,
+		scale: f32,
+	) -> Option<Arc<Picture>> {
 		let chain = self
 			.stills
-			.entry((path.to_path_buf(), exr_layer.map(str::to_owned)))
-			.or_insert_with(|| load_still(path, exr_layer))
+			.entry((path.to_path_buf(), exr_layer.map(str::to_owned), color.key()))
+			.or_insert_with(|| load_still(path, exr_layer, color))
 			.as_mut()?;
 		let level = mip_level(scale) as usize;
 		while chain.len() <= level {
@@ -91,26 +101,29 @@ impl MediaCache {
 	}
 
 	/// Frame at the 0-based `index` of an image sequence for the layer
-	/// identified by `key` (a missing frame shows the one before it), at a
-	/// resolution suitable for drawing at `scale`.
+	/// identified by `key` (a missing frame shows the one before it), read as
+	/// `color` says, at a resolution suitable for drawing at `scale`.
 	pub fn sequence_frame(
 		&mut self,
 		sequence: &ImageSequence,
 		exr_layer: Option<&str>,
+		color: &InputColor,
 		key: u64,
 		index: i64,
 		scale: f32,
 	) -> Option<Arc<Picture>> {
-		self.frames.frame(sequence, exr_layer, key, index, scale)
+		self.frames.frame(sequence, exr_layer, color, key, index, scale)
 	}
 
 	/// Video frame at `source_time` for the layer identified by `key`, decoded
-	/// at a resolution suitable for drawing at `scale`.
+	/// at a resolution suitable for drawing at `scale` and read as `color`
+	/// says.
 	pub fn video_frame(
 		&mut self,
 		path: &Path,
 		key: u64,
 		info: &MediaInfo,
+		color: &InputColor,
 		source_time: f32,
 		scale: f32,
 	) -> Option<Arc<Picture>> {
@@ -131,6 +144,7 @@ impl MediaCache {
 				),
 				level,
 				last_used: renders,
+				interpreted: None,
 			});
 		if slot.level != level {
 			slot.decoder = VideoDecoder::new(
@@ -142,7 +156,21 @@ impl MediaCache {
 			slot.level = level;
 		}
 		slot.last_used = renders;
-		slot.decoder.frame_at(source_time)
+		let frame = slot.decoder.frame_at(source_time)?;
+		if color.is_default() {
+			return Some(frame);
+		}
+		// 止まっている間は同じフレームが返るので、変換し直さない
+		let key = color.key();
+		if let Some((source, known, interpreted)) = &slot.interpreted
+			&& Arc::ptr_eq(source, &frame)
+			&& *known == key
+		{
+			return Some(Arc::clone(interpreted));
+		}
+		let interpreted = Arc::new(crate::interpret::interpret((*frame).clone(), color, None));
+		slot.interpreted = Some((frame, key, Arc::clone(&interpreted)));
+		Some(interpreted)
 	}
 
 	/// Call once per rendered frame: stops decoders that went unused.
@@ -154,9 +182,9 @@ impl MediaCache {
 	}
 }
 
-fn load_still(path: &Path, exr_layer: Option<&str>) -> Option<Vec<Arc<Picture>>> {
+fn load_still(path: &Path, exr_layer: Option<&str>, color: &InputColor) -> Option<Vec<Arc<Picture>>> {
 	match crate::decode::decode_still(path, exr_layer) {
-		Ok(picture) => Some(vec![Arc::new(picture)]),
+		Ok(picture) => Some(vec![Arc::new(crate::interpret::interpret(picture, color, exr_layer))]),
 		Err(error) => {
 			tracing::warn!("media: failed to load {}: {error:#}", path.display());
 			None
@@ -188,14 +216,26 @@ mod tests {
 			.unwrap();
 
 		let mut cache = MediaCache::new();
-		let full = cache.still(&path, None, 1.0).expect("png loads");
+		let full = cache
+			.still(&path, None, &InputColor::default(), 1.0)
+			.expect("png loads");
 		assert_eq!(full.dimensions(), (8, 4));
 		let Picture::Srgb8(image) = &*full else {
 			panic!("8-bit footage stays sRGB");
 		};
 		assert_eq!(image.get_pixel(0, 0).0, [100, 50, 0, 128]);
-		assert_eq!(cache.still(&path, None, 0.25).expect("mip").dimensions(), (2, 1));
-		assert!(cache.still(&dir.join("missing.png"), None, 1.0).is_none());
+		assert_eq!(
+			cache
+				.still(&path, None, &InputColor::default(), 0.25)
+				.expect("mip")
+				.dimensions(),
+			(2, 1)
+		);
+		assert!(
+			cache
+				.still(&dir.join("missing.png"), None, &InputColor::default(), 1.0)
+				.is_none()
+		);
 	}
 
 	#[test]
@@ -213,11 +253,17 @@ mod tests {
 		};
 		let mut cache = MediaCache::new();
 		assert_eq!(
-			cache.video_frame(&path, 1, &info, 0.0, 1.0).unwrap().dimensions(),
+			cache
+				.video_frame(&path, 1, &info, &InputColor::default(), 0.0, 1.0)
+				.unwrap()
+				.dimensions(),
 			(64, 36)
 		);
 		assert_eq!(
-			cache.video_frame(&path, 1, &info, 0.1, 0.3).unwrap().dimensions(),
+			cache
+				.video_frame(&path, 1, &info, &InputColor::default(), 0.1, 0.3)
+				.unwrap()
+				.dimensions(),
 			(32, 18)
 		);
 		assert_eq!(cache.videos.len(), 1);

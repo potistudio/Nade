@@ -3151,6 +3151,7 @@ dependencies = [
  "exr",
  "half",
  "image",
+ "nade_color",
  "nade_core",
  "rayon",
  "tracing",

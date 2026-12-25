@@ -100,22 +100,29 @@ impl Compositor {
 				layer.time,
 			),
 			LayerKind::Solid { size, color } => draw_solid(canvas, &paint, *size, *color),
-			LayerKind::Still { path, exr_layer, size } => {
-				if let Some(picture) = self.media.still(path, exr_layer.as_deref(), layer.matrix.max_scale()) {
+			LayerKind::Still {
+				path,
+				exr_layer,
+				color,
+				size,
+			} => {
+				let scale = layer.matrix.max_scale();
+				if let Some(picture) = self.media.still(path, exr_layer.as_deref(), color, scale) {
 					draw_picture(canvas, &picture, *size, &paint);
 				}
 			}
 			LayerKind::Sequence {
 				sequence,
 				exr_layer,
+				color,
 				key,
 				index,
 				size,
 			} => {
 				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self
-					.media
-					.sequence_frame(sequence, exr_layer.as_deref(), *key, *index, scale)
+				if let Some(picture) =
+					self.media
+						.sequence_frame(sequence, exr_layer.as_deref(), color, *key, *index, scale)
 				{
 					draw_picture(canvas, &picture, *size, &paint);
 				}
@@ -124,10 +131,11 @@ impl Compositor {
 				path,
 				key,
 				info,
+				color,
 				source_time,
 			} => {
 				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self.media.video_frame(path, *key, info, *source_time, scale) {
+				if let Some(picture) = self.media.video_frame(path, *key, info, color, *source_time, scale) {
 					let size = [info.width as f32, info.height as f32];
 					draw_picture(canvas, &picture, size, &paint);
 				}
@@ -768,6 +776,41 @@ mod tests {
 		// 12 は欠けているので 11 のまま
 		assert_eq!(pixel_at(1.2), [0, 255, 0, 255]);
 		assert_eq!(pixel_at(1.39), [0, 0, 255, 255]);
+	}
+
+	/// Footage is read as its asset says: here 8-bit values taken as linear
+	/// light, so mid grey comes out brighter.
+	#[test]
+	fn footage_follows_its_asset_input_color() {
+		let dir = std::env::temp_dir().join(format!("nade-renderer-input-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("grey.png");
+		image::RgbaImage::from_pixel(10, 10, Rgba([128, 128, 128, 255]))
+			.save(&path)
+			.unwrap();
+		let mut project = nade_domain::Project::default();
+		let asset = project.import_media(&path, None).unwrap();
+		let main = project.create_composition("Main", 10, 10, 30.0);
+		let layer = project
+			.composition_mut(&main)
+			.unwrap()
+			.add_instance_named(NodeId::new(0), "Grey");
+		layer.set_content(InstanceContent::Media(nade_domain::MediaSource {
+			asset,
+			kind: nade_domain::MediaKind::Image,
+			path,
+			info: nade_core::MediaInfo::still(10, 10),
+			sequence: None,
+			exr_layer: None,
+		}));
+		let render = |project: &nade_domain::Project| {
+			let composition = project.composition(&main).unwrap();
+			let scene = Scene::from_composition(composition, 0.0, 1.0, |_| true, project);
+			Compositor::new().render(&scene).get_pixel(5, 5).0
+		};
+		assert_eq!(render(&project), [128, 128, 128, 255]);
+		project.asset_mut(asset).unwrap().color.space = nade_core::color::InputColorSpace::LinearRec709;
+		assert_eq!(render(&project), [188, 188, 188, 255]);
 	}
 
 	#[test]
