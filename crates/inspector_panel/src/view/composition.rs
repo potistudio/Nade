@@ -1,14 +1,16 @@
-//! Composition settings: facts, size, duration, background and nesting.
+//! Composition settings: facts, size, duration, background, view (tone
+//! mapping) and nesting.
 
 use iced::widget::{Space, button, column, container, pick_list, row, scrollable, tooltip};
 use iced::{Alignment, Border, Color, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
 	AXIS_X_COLOR, AXIS_Y_COLOR, FONT_TINY, FONT_TITLE, FONT_UI, LABEL_COLORS, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-	SPACE_5, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR,
+	SPACE_5, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_core::CompositionSummary;
+use nade_core::color::{ColorView, ViewTransform};
 
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
@@ -23,6 +25,8 @@ pub(crate) fn composition_view<'a>(
 	summary: CompositionSummary<'a>,
 	layers: usize,
 	background: [f32; 4],
+	color_view: ColorView,
+	view_unavailable: Option<String>,
 	nest_targets: Vec<CompositionChoice>,
 ) -> Element<'a, InspectorMessage> {
 	let header = row![
@@ -135,6 +139,56 @@ pub(crate) fn composition_view<'a>(
 	.vertical_spacing(SPACE_2);
 
 	let setting_label = |label: &'a str| property_name(ui_label(label, FONT_UI).color(TEXT_SECONDARY_COLOR), 76.0);
+	let setting = |label: &'a str, control: Element<'a, InspectorMessage>| -> Element<'a, InspectorMessage> {
+		row![setting_label(label), control]
+			.spacing(SPACE_1)
+			.align_y(Alignment::Center)
+			.height(ROW_HEIGHT)
+			.into()
+	};
+	let mut view = column![setting(
+		"View",
+		picker(pick_list(
+			ViewTransform::ALL,
+			Some(color_view.transform),
+			InspectorMessage::SetCompositionView
+		))
+		.into(),
+	)]
+	.spacing(SPACE_1);
+	if let Some(reason) = view_unavailable {
+		view = view.push(
+			row![
+				Space::new().width(76.0 + SPACE_1),
+				ui_label(format!("{reason}. Showing Standard."), FONT_TINY + 1.0)
+					.color(WARNING_COLOR)
+					.width(Length::Fill),
+			]
+			.align_y(Alignment::Center),
+		);
+	}
+	let looks = color_view.transform.looks();
+	if looks.len() > 1 {
+		view = view.push(setting(
+			"Look",
+			picker(pick_list(
+				looks,
+				Some(color_view.effective_look()),
+				InspectorMessage::SetCompositionLook,
+			))
+			.into(),
+		));
+	}
+	view = view.push(setting(
+		"Exposure",
+		number_field(color_view.exposure, InspectorMessage::SetCompositionExposure)
+			.default_value(0.0)
+			.step(0.01)
+			.precision(2)
+			.into(),
+	));
+	let view = container(view).padding([SPACE_3, SPACE_4 + 2.0]).style(widgets::card);
+
 	let settings = container(
 		column![
 			row![setting_label("Size"), size]
@@ -170,10 +224,26 @@ pub(crate) fn composition_view<'a>(
 	.style(widgets::card);
 
 	scrollable(
-		column![header, facts, settings]
+		column![header, facts, settings, view]
 			.spacing(SPACE_5)
 			.padding([SPACE_5, SPACE_4 + 2.0]),
 	)
 	.style(widgets::scrollable)
 	.into()
+}
+
+/// A setting's pick list, styled as the inspector's.
+fn picker<'a, T, L, V>(
+	list: iced::widget::PickList<'a, T, L, V, InspectorMessage>,
+) -> iced::widget::PickList<'a, T, L, V, InspectorMessage>
+where
+	T: ToString + PartialEq + Clone,
+	L: std::borrow::Borrow<[T]> + 'a,
+	V: std::borrow::Borrow<T> + 'a,
+{
+	list.text_size(FONT_UI)
+		.padding([2, 8])
+		.width(Length::Fill)
+		.style(widgets::pick_list)
+		.menu_style(widgets::menu)
 }

@@ -1,6 +1,7 @@
 //! Typed messages and property groups of the panel.
 
 use iced::widget::text_editor;
+use nade_core::color::{Look, ViewTransform};
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
@@ -689,6 +690,12 @@ pub enum InspectorMessage {
 	FitCompositionToLayers,
 	/// Composition background color (RGB, 0..1).
 	SetCompositionBackground([f32; 3]),
+	/// View transform (tone mapping) of the composition.
+	SetCompositionView(ViewTransform),
+	/// Look of the composition's view transform.
+	SetCompositionLook(Look),
+	/// Exposure of the composition's view, in stops.
+	SetCompositionExposure(f32),
 	/// Parent layer (None = no parent); keeps the layer where it is.
 	SetParent(Option<InstanceId>),
 	SetBlendMode(BlendMode),

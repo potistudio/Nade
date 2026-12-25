@@ -2979,6 +2979,7 @@ dependencies = [
  "nade_asset_browser",
  "nade_audio",
  "nade_browser_panel",
+ "nade_color",
  "nade_constants",
  "nade_core",
  "nade_curve_editor_panel",

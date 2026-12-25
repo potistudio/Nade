@@ -42,8 +42,10 @@ pub fn view<'a>(target: InspectorTarget<'a>, ui: &'a InspectorUi, now: Instant) 
 			summary,
 			layers,
 			background,
+			color_view,
+			view_unavailable,
 			nest_targets,
-		} => composition_view(summary, layers, background, nest_targets),
+		} => composition_view(summary, layers, background, color_view, view_unavailable, nest_targets),
 		InspectorTarget::Layer(layer) => layer_view(layer, ui, now),
 	};
 

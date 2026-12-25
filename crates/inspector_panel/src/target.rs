@@ -1,6 +1,7 @@
 //! What the panel shows: nothing, a composition or a layer.
 
 use iced::Color;
+use nade_core::color::ColorView;
 use nade_core::{CompositionId, CompositionSummary, InstanceId};
 use nade_domain::Instance;
 
@@ -74,6 +75,11 @@ pub enum InspectorTarget<'a> {
 		summary: CompositionSummary<'a>,
 		layers: usize,
 		background: [f32; 4],
+		/// View transform, look and exposure of the composition.
+		color_view: ColorView,
+		/// Why the chosen view transform cannot be shown (Standard is shown
+		/// instead), if it cannot.
+		view_unavailable: Option<String>,
 		/// Compositions this one can be nested into (no loops).
 		nest_targets: Vec<CompositionChoice>,
 	},

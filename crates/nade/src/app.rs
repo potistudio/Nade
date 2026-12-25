@@ -57,6 +57,9 @@ use crate::theme::{SHELL_GUTTER, STATUS_BAR_HEIGHT, TITLE_BAR_HEIGHT, panel_area
 use crate::workspace::Workspace;
 use nade_viewer_panel::{LayerBox, Tool, ViewerState};
 
+/// Largest exposure a composition's view accepts, in stops either way.
+const MAX_EXPOSURE_STOPS: f32 = 16.0;
+
 /// Main application state managing the UI, rendering, and project data
 pub(super) struct App {
 	/// Project data (assets, metadata, etc.)
@@ -2642,7 +2645,10 @@ impl App {
 			InspectorMessage::SetCompositionSize { .. }
 			| InspectorMessage::SetCompositionDuration(_)
 			| InspectorMessage::FitCompositionToLayers
-			| InspectorMessage::SetCompositionBackground(_) => self.apply_composition_setting(msg),
+			| InspectorMessage::SetCompositionBackground(_)
+			| InspectorMessage::SetCompositionView(_)
+			| InspectorMessage::SetCompositionLook(_)
+			| InspectorMessage::SetCompositionExposure(_) => self.apply_composition_setting(msg),
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
@@ -3139,6 +3145,23 @@ impl App {
 				}
 			}
 			InspectorMessage::SetCompositionBackground([r, g, b]) => comp.set_background([r, g, b, 1.0]),
+			InspectorMessage::SetCompositionView(transform) => {
+				// Look はそのビューに無ければ None として扱われるので、選び直しても残しておく
+				comp.set_color_view(nade_core::color::ColorView {
+					transform,
+					..comp.color_view()
+				});
+			}
+			InspectorMessage::SetCompositionLook(look) => comp.set_color_view(nade_core::color::ColorView {
+				look,
+				..comp.color_view()
+			}),
+			InspectorMessage::SetCompositionExposure(stops) if stops.is_finite() => {
+				comp.set_color_view(nade_core::color::ColorView {
+					exposure: stops.clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS),
+					..comp.color_view()
+				});
+			}
 			_ => return,
 		}
 		// 尺を縮めたら再生ヘッドを範囲内に戻す
@@ -3213,6 +3236,8 @@ impl App {
 					},
 					layers: comp.len(),
 					background: comp.background(),
+					color_view: comp.color_view(),
+					view_unavailable: nade_color::unavailable_reason(comp.color_view().transform),
 					nest_targets: {
 						let mut targets: Vec<_> = self
 							.project
