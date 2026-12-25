@@ -163,8 +163,10 @@ pub fn render_objects<'a>(
 				text.spacing,
 				text.fill_color,
 			);
+			// 文字は合成と同じリニアのキャンバスに描く
+			let mut canvas = compositor::decode_srgb8(&img);
 			draw_text(
-				&mut img,
+				&mut canvas,
 				&document.evaluate(time),
 				&paint,
 				nade_typography::TextLayoutCache::global(),
@@ -172,6 +174,7 @@ pub fn render_objects<'a>(
 				1.0,
 				time,
 			);
+			img = compositor::encode_srgb8(&canvas);
 		}
 	}
 	img

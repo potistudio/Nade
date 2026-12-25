@@ -127,7 +127,7 @@ impl VideoDecoder {
 			}
 			stream.next_index += 1;
 		}
-		Picture::from_raw(width, height, buffer)
+		image::RgbaImage::from_raw(width, height, buffer).map(Picture::Srgb8)
 	}
 
 	fn spawn(&self, index: i64) -> Result<Stream> {
@@ -192,7 +192,10 @@ pub(crate) mod tests {
 	}
 
 	fn red(picture: &Picture) -> u8 {
-		picture.get_pixel(32, 18)[0]
+		let Picture::Srgb8(image) = picture else {
+			panic!("video frames are 8-bit sRGB");
+		};
+		image.get_pixel(32, 18)[0]
 	}
 
 	#[test]

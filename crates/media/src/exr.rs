@@ -11,8 +11,7 @@ use exr::meta::MetaData;
 use exr::prelude::*;
 use std::path::Path;
 
-use crate::Picture;
-use crate::decode::linear_premultiplied_to_srgb;
+use crate::{LinearImage, Picture};
 
 /// Channels a pass is drawn from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +128,7 @@ pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
 	Ok((size.width() as u32, size.height() as u32))
 }
 
-/// Premultiplied sRGB picture of the pass `wanted` (the default one when
+/// Premultiplied scene-linear picture of the pass `wanted` (the default one when
 /// `None`), over the display window.
 pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 	let meta = read_meta(path)?;
@@ -142,11 +141,11 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 	let (width, height) = (display.size.width(), display.size.height());
 	// データウィンドウはディスプレイウィンドウからずれていることがある（オーバースキャン・切り抜き）
 	let offset = header.own_attributes.layer_position - display.position;
-	let place = move |picture: &mut Picture, position: Vec2<usize>, pixel: [f32; 4]| {
+	let place = move |picture: &mut LinearImage, position: Vec2<usize>, pixel: [f32; 4]| {
 		let x = position.x() as i32 + offset.x();
 		let y = position.y() as i32 + offset.y();
 		if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-			picture.put_pixel(x as u32, y as u32, image::Rgba(linear_premultiplied_to_srgb(pixel)));
+			picture.put(x as u32, y as u32, pixel);
 		}
 	};
 	// 読み込み先はディスプレイウィンドウの大きさで用意する（チャンネルの型はパスごとに異なる）
@@ -166,8 +165,8 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 				Some(alpha) => reader
 					.required(alpha.as_str())
 					.collect_pixels(
-						move |_, _| Picture::new(canvas_width, canvas_height),
-						move |picture: &mut Picture, position, (r, g, b, a)| place(picture, position, [r, g, b, a]),
+						move |_, _| LinearImage::new(canvas_width, canvas_height),
+						move |picture: &mut LinearImage, position, (r, g, b, a)| place(picture, position, [r, g, b, a]),
 					)
 					.first_valid_layer()
 					.all_attributes()
@@ -175,8 +174,8 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 					.map(|image| image.layer_data.channel_data.pixels),
 				None => reader
 					.collect_pixels(
-						move |_, _| Picture::new(canvas_width, canvas_height),
-						move |picture: &mut Picture, position, (r, g, b): (f32, f32, f32)| {
+						move |_, _| LinearImage::new(canvas_width, canvas_height),
+						move |picture: &mut LinearImage, position, (r, g, b): (f32, f32, f32)| {
 							place(picture, position, [r, g, b, 1.0])
 						},
 					)
@@ -192,8 +191,8 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 			.specific_channels()
 			.required(name.as_str())
 			.collect_pixels(
-				move |_, _| Picture::new(canvas_width, canvas_height),
-				move |picture: &mut Picture, position, (value,): (f32,)| {
+				move |_, _| LinearImage::new(canvas_width, canvas_height),
+				move |picture: &mut LinearImage, position, (value,): (f32,)| {
 					place(picture, position, [value, value, value, 1.0])
 				},
 			)
@@ -202,7 +201,9 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 			.from_file(path)
 			.map(|image| image.layer_data.channel_data.pixels),
 	};
-	picture.with_context(|| format!("decoding {}", path.display()))
+	picture
+		.map(Picture::Linear)
+		.with_context(|| format!("decoding {}", path.display()))
 }
 
 #[cfg(test)]
@@ -226,13 +227,13 @@ mod tests {
 	/// Parts like a Blender multi-layer render, one per pass.
 	fn write_multilayer(path: &Path) {
 		let parts = vec![
-			part("Beauty.Depth", &[("Beauty.Depth.Z", 0.2158)]),
+			part("Beauty.Depth", &[("Beauty.Depth.Z", 2.5)]),
 			part(
 				"Beauty.Combined",
 				&[
 					("Beauty.Combined.A", 0.5),
 					("Beauty.Combined.B", 0.0),
-					("Beauty.Combined.G", 0.1079),
+					("Beauty.Combined.G", 0.125),
 					("Beauty.Combined.R", 0.5),
 				],
 			),
@@ -289,20 +290,20 @@ mod tests {
 			]
 		);
 		assert_eq!(dimensions(&path).unwrap(), (4, 2));
-		// 乗算済み (0.5, 0.1079, 0, 0.5) → 赤 1.0 / 緑 ≒ sRGB 0.5 を半透明で
-		assert_eq!(decode(&path, None).unwrap().get_pixel(3, 1).0, [128, 64, 0, 128]);
+		assert_eq!(decode(&path, None).unwrap().linear_pixel(3, 1), [0.5, 0.125, 0.0, 0.5]);
 	}
 
 	#[test]
 	fn decodes_the_chosen_pass() {
 		let path = temp("passes.exr");
 		write_multilayer(&path);
-		let pixel = |pass: &str| decode(&path, Some(pass)).unwrap().get_pixel(0, 0).0;
+		let pixel = |pass: &str| decode(&path, Some(pass)).unwrap().linear_pixel(0, 0);
 		// 1 チャンネルはグレー、XYZ は色、アルファの無いパスは不透明
-		assert_eq!(pixel("Beauty.Depth"), [128, 128, 128, 255]);
-		assert_eq!(pixel("Beauty.Normal"), [255, 0, 0, 255]);
-		assert_eq!(pixel("Beauty.CryptoObject00"), [0, 0, 0, 0]);
-		assert_eq!(pixel("Sky.Environment"), [0, 0, 255, 255]);
+		assert_eq!(pixel("Beauty.Depth"), [2.5, 2.5, 2.5, 1.0], "depth past 1 is kept");
+		assert_eq!(pixel("Beauty.Normal"), [1.0, 0.0, 0.0, 1.0]);
+		// Cryptomatte は値をそのまま持つ（α 0 でも色を消さない）
+		assert_eq!(pixel("Beauty.CryptoObject00"), [0.0, 1.0, 0.0, 0.0]);
+		assert_eq!(pixel("Sky.Environment"), [0.0, 0.0, 1.0, 1.0]);
 		assert!(decode(&path, Some("Birds.Combined")).is_err());
 	}
 
@@ -313,6 +314,6 @@ mod tests {
 			.save(&path)
 			.unwrap();
 		assert!(passes(&path).unwrap().is_empty());
-		assert_eq!(decode(&path, None).unwrap().get_pixel(0, 0).0, [255, 0, 0, 255]);
+		assert_eq!(decode(&path, None).unwrap().linear_pixel(0, 0), [1.0, 0.0, 0.0, 1.0]);
 	}
 }

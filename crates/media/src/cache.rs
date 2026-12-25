@@ -28,8 +28,7 @@ pub fn mip_level(scale: f32) -> u32 {
 
 /// Next mip level: `picture` halved in both directions.
 pub(crate) fn build_mip(picture: &Picture) -> Picture {
-	let (width, height) = ((picture.width() / 2).max(1), (picture.height() / 2).max(1));
-	image::imageops::resize(picture, width, height, image::imageops::Triangle)
+	picture.half_size()
 }
 
 fn level_size(width: u32, height: u32, level: u32) -> (u32, u32) {
@@ -191,7 +190,10 @@ mod tests {
 		let mut cache = MediaCache::new();
 		let full = cache.still(&path, None, 1.0).expect("png loads");
 		assert_eq!(full.dimensions(), (8, 4));
-		assert_eq!(full.get_pixel(0, 0).0, [100, 50, 0, 128]);
+		let Picture::Srgb8(image) = &*full else {
+			panic!("8-bit footage stays sRGB");
+		};
+		assert_eq!(image.get_pixel(0, 0).0, [100, 50, 0, 128]);
 		assert_eq!(cache.still(&path, None, 0.25).expect("mip").dimensions(), (2, 1));
 		assert!(cache.still(&dir.join("missing.png"), None, 1.0).is_none());
 	}

@@ -15,6 +15,7 @@ workspace = true
 anyhow.workspace = true
 nade_core.workspace = true
 exr = "1.74.0"
+half = "2.7.1"
 image = "0.25.10"
 rayon = "1.12.0"
 tracing.workspace = true

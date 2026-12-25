@@ -1,8 +1,8 @@
 //! Text layers: `nade_typography` layout + `nade_text_render` layered offscreen rendering,
 //! composited onto the canvas.
 
-use image::RgbaImage;
 use nade_core::BlendMode;
+use nade_core::color::srgb_premultiplied_to_linear;
 use nade_effects::{EffectContext, Surface};
 use nade_text_render::{GlyphMaskCache, TextLayer, render_text_coverage, render_text_layer_cached};
 use nade_typography::{EvaluatedText, FontCatalog, Rect, TextDocument, TextLayoutCache, TextPaintList, WHITE};
@@ -51,7 +51,7 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 /// The layout comes from `layouts` and glyph outlines / masks from `masks`, so a layer that
 /// only moves, fades or changes its appearance is neither re-shaped nor re-rasterized.
 pub(crate) fn draw_text(
-	image: &mut RgbaImage,
+	image: &mut Surface,
 	evaluated: &EvaluatedText,
 	paint: &Paint,
 	layouts: &TextLayoutCache,
@@ -68,7 +68,7 @@ pub(crate) fn draw_text(
 		return;
 	}
 	let layout = layouts.get_or_layout(evaluated, FontCatalog::global());
-	let canvas = [image.width(), image.height()];
+	let canvas = [image.width as u32, image.height as u32];
 	let list = TextPaintList::new(&layout, evaluated);
 	if list.is_single_plain() {
 		let Some(layer) = render_text_layer_cached(&layout, evaluated, &paint.matrix, canvas, Some(masks)) else {
@@ -101,6 +101,13 @@ pub(crate) fn draw_text(
 	compositor::composite_surface(image, &group, paint);
 }
 
+/// The text renderer paints in sRGB (as the colors were picked): this is its
+/// pixel at `(x, y)` in the compositor's linear light.
+#[inline]
+fn linear_pixel(layer: &TextLayer, x: i32, y: i32) -> [f32; 4] {
+	srgb_premultiplied_to_linear(layer.pixel(x, y))
+}
+
 /// Copies the offscreen into its place on a canvas sized surface.
 fn place(surface: &mut Surface, layer: &TextLayer) {
 	let width = surface.width;
@@ -110,7 +117,7 @@ fn place(surface: &mut Surface, layer: &TextLayer) {
 		.enumerate()
 		.for_each(|(y, row)| {
 			for (x, pixel) in row.iter_mut().enumerate() {
-				*pixel = layer.pixel(x as i32, y as i32);
+				*pixel = linear_pixel(layer, x as i32, y as i32);
 			}
 		});
 }
@@ -125,7 +132,11 @@ fn blend_layer(group: &mut Surface, layer: &TextLayer, opacity: f32, blend: Blen
 		.enumerate()
 		.for_each(|(y, row)| {
 			for (x, pixel) in row.iter_mut().enumerate() {
-				blend_pixel(pixel, layer.pixel(x as i32, y as i32).map(|c| c * opacity), blend);
+				compositor::composite(
+					pixel,
+					linear_pixel(layer, x as i32, y as i32).map(|c| c * opacity),
+					blend,
+				);
 			}
 		});
 }
@@ -139,48 +150,20 @@ fn blend_surface(group: &mut Surface, surface: &Surface, opacity: f32, blend: Bl
 		.zip(surface.pixels.par_iter())
 		.for_each(|(pixel, source)| {
 			let alpha = source[3].clamp(0.0, 1.0);
-			let source = [
-				source[0].clamp(0.0, alpha),
-				source[1].clamp(0.0, alpha),
-				source[2].clamp(0.0, alpha),
-				alpha,
-			];
-			blend_pixel(pixel, source.map(|c| c * opacity), blend);
+			let source = [source[0].max(0.0), source[1].max(0.0), source[2].max(0.0), alpha];
+			compositor::composite(pixel, source.map(|c| c * opacity), blend);
 		});
 }
 
-/// [`compositor::composite`] on premultiplied float pixels.
-fn blend_pixel(pixel: &mut [f32; 4], source: [f32; 4], blend: BlendMode) {
-	let sa = source[3].clamp(0.0, 1.0);
-	if sa <= 0.0 {
-		return;
-	}
-	let ba = pixel[3];
-	let keep = 1.0 - sa;
-	for channel in 0..3 {
-		let (cs, cb) = (source[channel], pixel[channel]);
-		pixel[channel] = match blend {
-			BlendMode::Normal => cs + cb * keep,
-			mode => {
-				let straight_b = if ba > 0.0 { (cb / ba).min(1.0) } else { 0.0 };
-				let straight_s = (cs / sa).min(1.0);
-				cs * (1.0 - ba) + cb * keep + sa * ba * mode.channel(straight_b, straight_s)
-			}
-		};
-	}
-	pixel[3] = sa + ba * keep;
-}
-
 /// Blends the offscreen onto the canvas with the layer opacity and blend mode.
-fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: BlendMode) {
+fn blend_onto(image: &mut Surface, layer: &TextLayer, opacity: f32, blend: BlendMode) {
 	if layer.left < 0 || layer.top < 0 || layer.width == 0 {
 		return;
 	}
-	let stride = image.width() as usize * 4;
 	let (x0, y0, width) = (layer.left as usize, layer.top as usize, layer.width as usize);
-	let pixels: &mut [u8] = image;
-	pixels
-		.par_chunks_mut(stride)
+	image
+		.pixels
+		.par_chunks_mut(image.width.max(1))
 		.skip(y0)
 		.take(layer.height as usize)
 		.zip(layer.pixels.par_chunks(width))
@@ -189,8 +172,8 @@ fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: Ble
 				if color[3] <= 0.0 {
 					continue;
 				}
-				let offset = (x0 + x) * 4;
-				compositor::composite(&mut row[offset..offset + 4], color.map(|c| c * opacity), blend);
+				let color = srgb_premultiplied_to_linear(*color);
+				compositor::composite(&mut row[x0 + x], color.map(|c| c * opacity), blend);
 			}
 		});
 }
@@ -199,6 +182,7 @@ fn blend_onto(image: &mut RgbaImage, layer: &TextLayer, opacity: f32, blend: Ble
 mod tests {
 	use super::*;
 	use crate::scene::{LayerKind, Scene, SceneLayer};
+	use image::RgbaImage;
 	use nade_core::{Affine, BlendMode, NodeId};
 	use nade_domain::{Composition, InstanceContent};
 	use nade_typography::{BlockAlign, WritingMode};
@@ -304,9 +288,10 @@ mod tests {
 		let solo = crate::render_scene(&text_scene(nade_typography::TextDocument::new("O"), 0.5));
 		let peak = |image: &RgbaImage| image.pixels().map(|pixel| pixel[0]).max().unwrap_or(0);
 		let overlapped = crate::render_scene(&text_scene(document, 0.5));
-		assert!(peak(&solo) <= 129, "half opacity, got {}", peak(&solo));
+		// 半分の不透明度はリニアで半分の光（sRGB 188）
+		assert!(peak(&solo) <= 189, "half opacity, got {}", peak(&solo));
 		assert!(
-			peak(&overlapped) <= 129,
+			peak(&overlapped) <= 189,
 			"overlap double-composited: {}",
 			peak(&overlapped)
 		);
@@ -370,7 +355,7 @@ mod tests {
 		let image = crate::render_scene(&text_scene(document, 0.5));
 		let peak = image.pixels().map(|pixel| pixel[0]).max().unwrap_or(0);
 		assert!(
-			(126..=129).contains(&peak),
+			(186..=190).contains(&peak),
 			"background, strokes and fill overlap: {peak}"
 		);
 		// The background plate fills the whole box evenly.
@@ -538,6 +523,6 @@ mod tests {
 		};
 		let (full, half) = (brightest(1.0), brightest(0.5));
 		assert!(full > 240, "{full}");
-		assert!((i32::from(half) - 128).abs() <= 3, "{half}");
+		assert!((i32::from(half) - 188).abs() <= 3, "{half}");
 	}
 }

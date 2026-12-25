@@ -38,7 +38,7 @@ impl Entry {
 		let full = self.slot.get().and_then(Option::as_ref);
 		full.into_iter()
 			.chain(&self.mips)
-			.map(|picture| picture.as_raw().len())
+			.map(|picture| picture.byte_size())
 			.sum()
 	}
 }
@@ -196,7 +196,10 @@ mod tests {
 	}
 
 	fn red(picture: &Picture) -> u8 {
-		picture.get_pixel(0, 0).0[0]
+		let Picture::Srgb8(image) = picture else {
+			panic!("PNG frames stay sRGB");
+		};
+		image.get_pixel(0, 0).0[0]
 	}
 
 	#[test]
