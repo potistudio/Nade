@@ -3,7 +3,7 @@
 //! Only the files the user picked are looked at: the directory is never
 //! scanned, so picking one frame imports one still.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use nade_core::{ImageSequence, MediaInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,9 +52,7 @@ pub fn probe_source(source: &ImportSource) -> Result<MediaInfo> {
 	match source {
 		ImportSource::File(path) => probe(path),
 		ImportSource::Sequence(sequence) => {
-			let path = sequence.path(sequence.first);
-			let (width, height) = image::image_dimensions(&path)
-				.with_context(|| format!("reading image header of {}", path.display()))?;
+			let (width, height) = crate::decode::still_dimensions(&sequence.path(sequence.first))?;
 			Ok(MediaInfo::still(width, height))
 		}
 	}

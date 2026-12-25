@@ -23,8 +23,7 @@ pub fn is_still_image(path: &Path) -> bool {
 /// Inspect a media file on disk.
 pub fn probe(path: &Path) -> Result<MediaInfo> {
 	if is_still_image(path) {
-		let (width, height) =
-			image::image_dimensions(path).with_context(|| format!("reading image header of {}", path.display()))?;
+		let (width, height) = crate::decode::still_dimensions(path)?;
 		return Ok(MediaInfo::still(width, height));
 	}
 

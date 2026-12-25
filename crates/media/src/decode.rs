@@ -15,6 +15,9 @@ const SRGB_TABLE_SIZE: usize = 16384;
 /// Float images (OpenEXR) hold premultiplied scene-linear light: they are
 /// converted to sRGB and values above 1 are clipped.
 pub fn decode_still(path: &Path) -> Result<Picture> {
+	if is_exr(path) {
+		return crate::exr::decode(path);
+	}
 	let image = image::open(path).with_context(|| format!("decoding {}", path.display()))?;
 	Ok(match image {
 		DynamicImage::ImageRgba32F(linear) => {
@@ -42,8 +45,21 @@ pub fn decode_still(path: &Path) -> Result<Picture> {
 	})
 }
 
+/// Pixel size of the still at `path`, read from its header.
+pub(crate) fn still_dimensions(path: &Path) -> Result<(u32, u32)> {
+	if is_exr(path) {
+		return crate::exr::dimensions(path);
+	}
+	image::image_dimensions(path).with_context(|| format!("reading image header of {}", path.display()))
+}
+
+fn is_exr(path: &Path) -> bool {
+	path.extension()
+		.is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
+}
+
 /// Premultiplied linear RGBA → premultiplied sRGB bytes.
-fn linear_premultiplied_to_srgb([r, g, b, a]: [f32; 4]) -> [u8; 4] {
+pub(crate) fn linear_premultiplied_to_srgb([r, g, b, a]: [f32; 4]) -> [u8; 4] {
 	let alpha = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
 	if alpha <= 0.0 {
 		return [0; 4];

@@ -9,6 +9,7 @@
 
 mod cache;
 mod decode;
+mod exr;
 mod frames;
 mod probe;
 mod sequence;

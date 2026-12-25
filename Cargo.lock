@@ -3138,9 +3138,11 @@ name = "nade_media"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "exr",
  "image",
  "nade_core",
  "rayon",
+ "smallvec",
  "tracing",
 ]
 
