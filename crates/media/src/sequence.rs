@@ -38,13 +38,7 @@ impl ImportSource {
 				.file_name()
 				.map(|name| name.to_string_lossy().into_owned())
 				.unwrap_or_default(),
-			Self::Sequence(sequence) => format!(
-				"{}[{}-{}]{}",
-				sequence.prefix,
-				format_number(sequence.first, sequence.padding),
-				format_number(sequence.last, sequence.padding),
-				sequence.suffix
-			),
+			Self::Sequence(sequence) => sequence.pattern_name(),
 		}
 	}
 }

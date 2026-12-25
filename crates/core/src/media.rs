@@ -84,6 +84,15 @@ impl ImageSequence {
 			.unwrap_or_else(|| "Image Sequence".to_string())
 	}
 
+	/// File names of the whole sequence: `shot_[0001-0240].png`.
+	pub fn pattern_name(&self) -> String {
+		let padding = self.padding;
+		format!(
+			"{}[{:0padding$}-{:0padding$}]{}",
+			self.prefix, self.first, self.last, self.suffix
+		)
+	}
+
 	/// Playing time when each frame lasts one frame at `fps`.
 	pub fn duration(&self, fps: f32) -> f32 {
 		self.frame_count() as f32 / fps.max(1.0)
@@ -167,6 +176,7 @@ mod tests {
 		let sequence = sequence(&[1, 2]);
 		assert_eq!(sequence.path(7), PathBuf::from("/shots/shot_0007.png"));
 		assert_eq!(sequence.file_name(12345), "shot_12345.png");
+		assert_eq!(sequence.pattern_name(), "shot_[0001-0002].png");
 	}
 
 	#[test]
