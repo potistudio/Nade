@@ -1,7 +1,9 @@
 //! Telling numbered image sequences apart from single files in an import.
 //!
 //! Only the files the user picked are looked at: the directory is never
-//! scanned, so picking one frame imports one still.
+//! scanned, so picking one frame imports one still. Once imported, a
+//! sequence's folder is looked at again to tell which of its frames are
+//! there (see [`missing_frames`]).
 
 use anyhow::Result;
 use nade_core::{ImageSequence, MediaInfo};
@@ -224,6 +226,46 @@ fn sequence_of(group: &Group, frames: &[(PathBuf, String)]) -> Option<ImportSour
 	.map(ImportSource::Sequence)
 }
 
+/// Frames between the first and the last of `sequence` that are not in
+/// its folder now, as [`ImageSequence::missing`] ranges: frames rendered
+/// since the import fill their gap, and deleted ones open one. The first
+/// and last frames bound the sequence and are taken as there.
+pub fn missing_frames(sequence: &ImageSequence) -> std::io::Result<Vec<[i64; 2]>> {
+	let mut present = Vec::new();
+	for entry in std::fs::read_dir(&sequence.directory)? {
+		let entry = entry?;
+		let name = entry.file_name();
+		let Some(name) = name.to_str() else {
+			continue;
+		};
+		let Some(digits) = name
+			.strip_prefix(sequence.prefix.as_str())
+			.and_then(|rest| rest.strip_suffix(sequence.suffix.as_str()))
+		else {
+			continue;
+		};
+		if digits.is_empty() || digits.len() > MAX_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+			continue;
+		}
+		let Ok(number) = digits.parse::<i64>() else {
+			continue;
+		};
+		// 桁数が違う同じ番号（shot_1.png と shot_0001.png）は別の連番
+		if number > sequence.first && number < sequence.last && sequence.file_name(number) == name {
+			present.push(number);
+		}
+	}
+	present.push(sequence.first);
+	present.push(sequence.last);
+	present.sort_unstable();
+	present.dedup();
+	Ok(present
+		.windows(2)
+		.filter(|pair| pair[1] - pair[0] > 1)
+		.map(|pair| [pair[0] + 1, pair[1] - 1])
+		.collect())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -334,6 +376,26 @@ mod tests {
 			sources,
 			vec![ImportSource::File(PathBuf::from("/renders/shot_0001.png"))]
 		);
+	}
+
+	#[test]
+	fn missing_frames_follow_the_folder() {
+		let dir = std::env::temp_dir().join(format!("nade-media-rescan-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let sequence = ImageSequence::from_numbers(dir.clone(), "f_".into(), ".png".into(), 3, [1, 2, 6]).unwrap();
+		for number in [1, 2, 6] {
+			std::fs::write(sequence.path(number), b"").unwrap();
+		}
+		// 範囲外・桁違い・別の名前は数えない
+		for name in ["f_007.png", "f_4.png", "g_004.png", "f_004.exr"] {
+			std::fs::write(dir.join(name), b"").unwrap();
+		}
+		assert_eq!(missing_frames(&sequence).unwrap(), vec![[3, 5]]);
+
+		// 描き上がったフレームは埋まり、消したフレームは欠ける
+		std::fs::write(sequence.path(4), b"").unwrap();
+		std::fs::remove_file(sequence.path(2)).unwrap();
+		assert_eq!(missing_frames(&sequence).unwrap(), vec![[2, 3], [5, 5]]);
 	}
 
 	#[test]
