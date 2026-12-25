@@ -84,6 +84,8 @@ pub struct AssetRow<'a> {
 	pub rename: Option<&'a str>,
 	/// Frames absent from an image sequence.
 	pub missing_frames: i64,
+	/// The footage was not found on disk.
+	pub offline: bool,
 }
 
 /// Everything the asset browser needs to render one frame.
@@ -198,6 +200,7 @@ impl AssetBrowserState {
 				.filter(|draft| draft.id == id)
 				.map(|draft| draft.text.as_str()),
 			missing_frames: asset.sequence.as_ref().map_or(0, |sequence| sequence.missing_count()),
+			offline: asset.offline,
 		}));
 
 		if !expanded {

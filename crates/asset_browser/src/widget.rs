@@ -223,12 +223,13 @@ fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		icon_color: color,
 		label: row.label.into(),
 		editor: row.rename.map(|draft| rename_field(row.label, draft)),
-		// 連番の欠けは種類の代わりに件数を警告色で出す
-		meta: match row.missing_frames {
-			0 => kind_meta(row.kind).map(Cow::Borrowed),
-			missing => Some(Cow::Owned(format!("{missing} MISSING"))),
+		// 見つからない素材と連番の欠けは、種類の代わりに警告色で出す
+		meta: match (row.offline, row.missing_frames) {
+			(true, _) => Some(Cow::Borrowed("MISSING")),
+			(false, 0) => kind_meta(row.kind).map(Cow::Borrowed),
+			(false, missing) => Some(Cow::Owned(format!("{missing} MISSING"))),
 		},
-		meta_warning: row.missing_frames > 0,
+		meta_warning: row.offline || row.missing_frames > 0,
 		selected: row.selected,
 		on_select: AssetBrowserMessage::Select(row.id),
 		on_open: AssetBrowserMessage::OpenItem(row.id),
