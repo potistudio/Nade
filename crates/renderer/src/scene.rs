@@ -1,6 +1,6 @@
 //! Render-ready description of one composition frame.
 
-use nade_core::{Affine, BlendMode, CompositionId, ImageSequence, MediaInfo};
+use nade_core::{Affine, BlendMode, CompositionId, ImageSequence, MediaInfo, color::ColorView};
 use nade_domain::{Composition, EvaluatedEffect, Instance, InstanceContent, MediaKind, Project};
 use nade_typography::EvaluatedText;
 use std::path::PathBuf;
@@ -112,6 +112,9 @@ pub struct Scene {
 	pub width: u32,
 	pub height: u32,
 	pub background: [f32; 4],
+	/// How the finished frame is shown (the top-level composition's; nested
+	/// scenes leave their light as it is).
+	pub view: ColorView,
 	pub layers: Vec<SceneLayer>,
 }
 
@@ -135,6 +138,7 @@ impl Scene {
 		};
 		let mut scene = build(composition, time, factor, &is_track_rendered, library, &mut Vec::new());
 		scene.background = composition.background();
+		scene.view = composition.color_view();
 		scene
 	}
 }
@@ -170,6 +174,7 @@ fn build(
 		height,
 		// ネストしたコンポは透明背景で合成する（呼び出し元が上書きする）
 		background: [0.0; 4],
+		view: ColorView::default(),
 		layers,
 	}
 }

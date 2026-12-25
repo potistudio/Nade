@@ -3187,6 +3187,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "image",
+ "nade_color",
  "nade_core",
  "nade_domain",
  "nade_effects",

@@ -2,9 +2,11 @@
 //!
 //! Layers are composited in premultiplied scene-linear light on a float
 //! canvas, so light past 1 survives blending, effects and nesting. The
-//! finished frame is encoded to 8-bit sRGB only at the very end.
+//! finished frame goes through the composition's view transform (tone
+//! mapping, see [`nade_color`]) to 8-bit sRGB only at the very end.
 
 use image::{ImageBuffer, Rgba, RgbaImage};
+use nade_color::DisplayTransform;
 use nade_core::color;
 use nade_core::{Affine, BlendMode};
 use nade_media::{MediaCache, Picture};
@@ -37,11 +39,12 @@ impl Compositor {
 		(self.text_layouts.stats(), self.glyph_masks.stats())
 	}
 
-	/// Render `scene` to an opaque 8-bit sRGB image (flattened over black).
+	/// Render `scene` to an opaque 8-bit sRGB image (flattened over black,
+	/// through the scene's view transform).
 	pub fn render(&mut self, scene: &Scene) -> RgbaImage {
 		let canvas = self.render_premultiplied(scene);
 		self.media.finish_render();
-		encode_srgb8(&canvas)
+		encode_display(&canvas, &DisplayTransform::new(&scene.view))
 	}
 
 	/// Render `scene` keeping its alpha (premultiplied scene-linear light).
@@ -170,8 +173,28 @@ pub(crate) fn decode_srgb8(image: &RgbaImage) -> Surface {
 	}
 }
 
-/// The finished frame flattened over black, as 8-bit sRGB. Light past 1 is
-/// clipped here and only here.
+/// The finished frame flattened over black, shown through `view`, as 8-bit
+/// sRGB.
+pub(crate) fn encode_display(canvas: &Surface, view: &DisplayTransform) -> RgbaImage {
+	if view.is_plain() {
+		return encode_srgb8(canvas);
+	}
+	let mut bytes = vec![0u8; canvas.pixels.len() * 4];
+	bytes
+		.par_chunks_exact_mut(4)
+		.zip(canvas.pixels.par_iter())
+		.for_each(|(out, pixel)| {
+			// 乗算済みなので、黒の上に置いた光は色の値そのもの
+			let [r, g, b] = view
+				.display([pixel[0], pixel[1], pixel[2]])
+				.map(|value| (value * 255.0 + 0.5) as u8);
+			out.copy_from_slice(&[r, g, b, 255]);
+		});
+	ImageBuffer::from_raw(canvas.width as u32, canvas.height as u32, bytes).expect("buffer matches the canvas")
+}
+
+/// The finished frame flattened over black, as 8-bit sRGB (the Standard
+/// view). Light past 1 is clipped here and only here.
 pub(crate) fn encode_srgb8(canvas: &Surface) -> RgbaImage {
 	let mut bytes = vec![0u8; canvas.pixels.len() * 4];
 	bytes
@@ -417,6 +440,7 @@ mod tests {
 			width: 100,
 			height: 100,
 			background: [0.0, 0.0, 0.0, 1.0],
+			view: Default::default(),
 			layers,
 		}
 	}
@@ -612,6 +636,23 @@ mod tests {
 		draw_picture(&mut canvas, &picture, [2.0, 2.0], &paint);
 		assert!((canvas.get(0, 0)[0] - 6.0).abs() < 1e-2, "{:?}", canvas.get(0, 0));
 		assert_eq!(encode_srgb8(&canvas).get_pixel(0, 0).0, [255, 128, 0, 255]);
+	}
+
+	/// The scene's view transform shapes the finished frame: exposure scales
+	/// the light, and a tone mapping rolls bright light off below white.
+	#[test]
+	fn scenes_show_through_their_view() {
+		use nade_core::color::{ColorView, ViewTransform};
+		let mut white = scene(Vec::new());
+		white.background = [1.0; 4];
+		white.view.exposure = -1.0;
+		assert_eq!(render_scene(&white).get_pixel(0, 0).0, [188, 188, 188, 255]);
+		white.view = ColorView {
+			transform: ViewTransform::PbrNeutral,
+			..ColorView::default()
+		};
+		let [r, g, b, _] = render_scene(&white).get_pixel(0, 0).0;
+		assert!(r == g && g == b && (200..255).contains(&r), "{r}");
 	}
 
 	#[test]

@@ -319,6 +319,7 @@ mod tests {
 			width: 32,
 			height: 32,
 			background: [0.0, 0.0, 0.0, 1.0],
+			view: Default::default(),
 			layers: vec![layer],
 		};
 		let image = crate::render_scene(&scene);
