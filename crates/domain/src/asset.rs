@@ -53,6 +53,12 @@ pub struct Asset {
 	/// follows it.
 	#[serde(default, skip_serializing_if = "InputColor::is_default")]
 	pub color: InputColor,
+	/// Frames per second an image sequence plays at (After Effects' Assume
+	/// This Frame Rate). `None`: one frame per frame of the composition a
+	/// layer was placed in. Set it with [`crate::Project::set_frame_rate`]
+	/// so the layers follow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub frame_rate: Option<f32>,
 	/// The footage was not on disk when it was last looked for. Found again
 	/// on every run, so not saved.
 	#[serde(skip)]
@@ -98,6 +104,7 @@ impl Asset {
 			sequence: None,
 			exr_passes: Vec::new(),
 			color: InputColor::default(),
+			frame_rate: None,
 			offline: false,
 		}
 	}

@@ -383,6 +383,42 @@ impl Composition {
 		}
 	}
 
+	/// Has every layer playing `asset`'s image sequence play it at `fps`.
+	/// A layer keeps showing the same frames, faster or slower: its trim
+	/// scales with the rate, and one that played to the last frame still
+	/// does. It keeps where it starts.
+	pub fn set_sequence_rate(&mut self, asset: AssetId, fps: f32) {
+		let new = fps.max(1.0);
+		for instance in &mut self.instances {
+			let InstanceContent::Media(source) = instance.content() else {
+				continue;
+			};
+			let (Some(sequence), true) = (&source.sequence, source.asset == asset) else {
+				continue;
+			};
+			let old = source.info.fps.unwrap_or(self.fps).max(1.0);
+			if (old - new).abs() < 1e-4 {
+				continue;
+			}
+			let (old_length, new_length) = (sequence.duration(old), sequence.duration(new));
+			// 半フレーム以内なら最後まで流していたとみなす
+			let to_the_end = instance.source_offset + instance.duration() >= old_length - 0.5 / old;
+			let scale = old / new;
+			let offset = instance.source_offset * scale;
+			let duration = if to_the_end {
+				(new_length - offset).max(1.0 / new)
+			} else {
+				instance.duration() * scale
+			};
+			instance.source_offset = offset;
+			instance.set_duration(duration);
+			if let InstanceContent::Media(source) = instance.content_mut() {
+				source.info.fps = Some(new);
+				source.info.duration = Some(new_length);
+			}
+		}
+	}
+
 	/// IDでオブジェクトを取得
 	pub fn get(&self, id: InstanceId) -> Option<&Instance> {
 		self.instances.iter().find(|obj| obj.id() == id)

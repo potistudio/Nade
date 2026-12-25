@@ -362,6 +362,7 @@ impl Project {
 						AssetState {
 							name: asset.name.clone(),
 							color: asset.color,
+							frame_rate: asset.frame_rate,
 							footage: asset.footage(),
 						},
 					)
@@ -380,12 +381,27 @@ impl Project {
 			};
 			asset.name = state.name;
 			asset.color = state.color;
+			asset.frame_rate = state.frame_rate;
 			if let Some(footage) = state.footage {
 				asset.source_path = Some(footage.path);
 				asset.media_info = Some(footage.info);
 				asset.sequence = footage.sequence;
 				asset.exr_passes = footage.exr_passes;
 			}
+		}
+	}
+
+	/// Has `asset`'s image sequence play at `fps` frames per second (`None`:
+	/// at the rate of the composition each layer is in), and every layer
+	/// made from it follow (see [`Composition::set_sequence_rate`]).
+	pub fn set_frame_rate(&mut self, asset: AssetId, fps: Option<f32>) {
+		let Some(target) = self.asset_mut(asset) else {
+			return;
+		};
+		target.frame_rate = fps;
+		for composition in self.compositions.values_mut() {
+			let fps = fps.unwrap_or(composition.fps());
+			composition.set_sequence_rate(asset, fps);
 		}
 	}
 
@@ -568,6 +584,7 @@ pub struct ProjectSnapshot {
 struct AssetState {
 	name: String,
 	color: nade_core::color::InputColor,
+	frame_rate: Option<f32>,
 	footage: Option<Footage>,
 }
 
@@ -1153,6 +1170,66 @@ mod tests {
 			project.asset(asset).unwrap().source_path.as_deref(),
 			Some(Path::new("/plates/b.png"))
 		);
+	}
+
+	#[test]
+	fn sequences_play_at_their_asset_rate() {
+		let mut project = Project::default();
+		// 48 フレーム: 48 fps のコンポでは 1 秒
+		let sequence = ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 4, [1, 48]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 48.0);
+		let mut add = |start: f32, offset: f32, duration: f32| {
+			let source = MediaSource::image_sequence(
+				asset,
+				sequence.path(1),
+				nade_core::MediaInfo::still(8, 4),
+				sequence.clone(),
+				48.0,
+			);
+			let layer = project
+				.composition_mut(&comp)
+				.unwrap()
+				.add_instance_at(NodeId::new(0), "f", start, duration);
+			layer.set_content(InstanceContent::Media(source));
+			layer.source_offset = offset;
+			layer.id()
+		};
+		let whole = add(1.0, 0.0, 1.0);
+		// 12 フレーム目から 24 フレーム分
+		let trimmed = add(0.0, 0.25, 0.5);
+		let before = project.snapshot();
+
+		project.set_frame_rate(asset, Some(24.0));
+		let layer = |project: &Project, id| project.composition(&comp).unwrap().get(id).unwrap().clone();
+		let whole_layer = layer(&project, whole);
+		assert_eq!(whole_layer.start_time(), 1.0, "keeps where it starts");
+		assert!(
+			(whole_layer.duration() - 2.0).abs() < 1e-5,
+			"still plays to the last frame"
+		);
+		let source = whole_layer.content().as_media().unwrap();
+		assert_eq!(source.info.fps, Some(24.0));
+		assert_eq!(source.info.duration, Some(2.0));
+		let trimmed_layer = layer(&project, trimmed);
+		assert!(
+			(trimmed_layer.source_offset - 0.5).abs() < 1e-5,
+			"starts on frame 12 still"
+		);
+		assert!(
+			(trimmed_layer.duration() - 1.0).abs() < 1e-5,
+			"shows the same 24 frames"
+		);
+
+		// コンポのレートへ戻す
+		project.set_frame_rate(asset, None);
+		assert!((layer(&project, whole).duration() - 1.0).abs() < 1e-5);
+		assert_eq!(project.asset(asset).unwrap().frame_rate, None);
+
+		project.set_frame_rate(asset, Some(12.0));
+		project.restore(before);
+		assert_eq!(project.asset(asset).unwrap().frame_rate, None);
+		assert!((layer(&project, whole).duration() - 1.0).abs() < 1e-5);
 	}
 
 	#[test]
