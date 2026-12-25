@@ -10,12 +10,14 @@
 mod cache;
 mod decode;
 mod probe;
+mod sequence;
 mod tools;
 mod video;
 
 pub use cache::{MediaCache, mip_level};
 pub use decode::decode_still;
 pub use probe::{is_still_image, probe};
+pub use sequence::{ImportSource, group_imports, probe_source};
 pub use tools::{ffmpeg_path, ffprobe_path};
 pub use video::VideoDecoder;
 

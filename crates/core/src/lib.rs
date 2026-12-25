@@ -13,7 +13,7 @@ pub mod sample_rate;
 
 pub use affine::{Affine, BlendMode};
 pub use bitdepth::BitDepth;
-pub use media::MediaInfo;
+pub use media::{ImageSequence, MediaInfo};
 pub use sample_rate::SampleRate;
 
 // =============================================================================
