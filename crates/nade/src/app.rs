@@ -2635,6 +2635,7 @@ impl App {
 			| InspectorMessage::SetSolidMatchesComposition(_)
 			| InspectorMessage::FitToComposition
 			| InspectorMessage::SetBlendMode(_)
+			| InspectorMessage::SetExrLayer(_)
 			| InspectorMessage::AddEffect(_)
 			| InspectorMessage::RemoveAllEffects
 			| InspectorMessage::Effect { .. } => self.edit_selected_layer(msg),
@@ -3186,6 +3187,11 @@ impl App {
 					frame: [comp.width() as f32, comp.height() as f32],
 					parents,
 					nested,
+					exr_passes: obj
+						.content()
+						.as_media()
+						.and_then(|source| self.project.asset(source.asset))
+						.map_or(&[], |asset| asset.exr_passes.as_slice()),
 					text_selection: self.inline_text_selection(instance),
 				})
 			}

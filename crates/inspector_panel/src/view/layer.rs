@@ -93,7 +93,7 @@ pub(crate) fn layer_view<'a>(
 			fit,
 			ui,
 			now,
-			footage_rows(source, instance, layer.fps),
+			footage_rows(source, instance, layer.fps, layer.exr_passes),
 		));
 	}
 

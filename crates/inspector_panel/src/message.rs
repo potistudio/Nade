@@ -692,6 +692,8 @@ pub enum InspectorMessage {
 	/// Parent layer (None = no parent); keeps the layer where it is.
 	SetParent(Option<InstanceId>),
 	SetBlendMode(BlendMode),
+	/// Pass of a multi-layer OpenEXR source the layer shows.
+	SetExrLayer(String),
 	/// Open the composition a comp layer plays.
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.

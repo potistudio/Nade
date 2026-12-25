@@ -1,13 +1,14 @@
 //! Footage section: source file facts.
 
-use iced::Element;
-use iced::widget::{button, column, tooltip};
+use iced::widget::{button, column, pick_list, tooltip};
+use iced::{Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{FONT_UI, SPACE_1, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR};
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_domain::{Instance, MediaKind, MediaSource};
 
 use crate::InspectorMessage;
+use crate::target::PassChoice;
 use crate::view::{ROW_HEIGHT, labelled};
 
 pub(crate) fn fit_button<'a>() -> Element<'a, InspectorMessage> {
@@ -27,6 +28,7 @@ pub(crate) fn footage_rows<'a>(
 	source: &'a MediaSource,
 	instance: &Instance,
 	fps: f32,
+	passes: &'a [String],
 ) -> Element<'a, InspectorMessage> {
 	let fact = |label: &'a str, value: String| -> Element<'a, InspectorMessage> {
 		labelled(label, mono_label(value, FONT_UI).color(TEXT_PRIMARY_COLOR).into())
@@ -48,10 +50,26 @@ pub(crate) fn footage_rows<'a>(
 			.into()
 	)]
 	.spacing(SPACE_1);
-	if let Some(layer) = &source.exr_layer {
-		// マルチレイヤー EXR のどのビューレイヤーを映しているか
-		let name = layer.strip_suffix(".Combined").unwrap_or(layer).replace('.', " · ");
-		rows = rows.push(fact("Layer", name));
+	if !passes.is_empty() {
+		// マルチレイヤー EXR のどのパスを映すか、置いたあとでも選び直せる
+		let shown = source
+			.exr_layer
+			.as_ref()
+			.or_else(|| nade_core::default_exr_pass(passes))
+			.cloned()
+			.map(PassChoice);
+		let choices: Vec<PassChoice> = passes.iter().cloned().map(PassChoice).collect();
+		let picker = pick_list(choices, shown, |choice: PassChoice| {
+			InspectorMessage::SetExrLayer(choice.0)
+		})
+		.text_size(FONT_UI)
+		.padding([2, 8])
+		.width(Length::Fill)
+		.style(widgets::pick_list)
+		.menu_style(widgets::menu);
+		rows = rows.push(labelled("Layer", picker.into()));
+	} else if let Some(layer) = &source.exr_layer {
+		rows = rows.push(fact("Layer", nade_core::exr_pass_label(layer)));
 	}
 	if source.kind != MediaKind::Audio {
 		rows = rows.push(fact("Size", format!("{} × {}", source.info.width, source.info.height)));

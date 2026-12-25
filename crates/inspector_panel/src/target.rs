@@ -15,6 +15,9 @@ pub struct LayerTarget<'a> {
 	pub parents: Vec<ParentChoice>,
 	/// Name of the composition a comp layer plays.
 	pub nested: Option<&'a str>,
+	/// Passes of the multi-layer OpenEXR asset a media layer shows (empty
+	/// for any other source).
+	pub exr_passes: &'a [String],
 	/// Text selected while the layer is edited inline in the viewer (byte range). While it is
 	/// non-empty the Text section shows and edits the selection's style.
 	pub text_selection: Option<std::ops::Range<usize>>,
@@ -33,6 +36,16 @@ impl ParentChoice {
 			id: None,
 			name: "None".to_string(),
 		}
+	}
+}
+
+/// An entry of the Footage "Layer" picker: one OpenEXR pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassChoice(pub String);
+
+impl std::fmt::Display for PassChoice {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&nade_core::exr_pass_label(&self.0))
 	}
 }
 
