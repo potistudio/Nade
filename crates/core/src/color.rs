@@ -121,9 +121,156 @@ pub fn linear_premultiplied_to_srgb8([r, g, b, a]: [f32; 4]) -> [u8; 4] {
 	[channel(r), channel(g), channel(b), to_byte(alpha)]
 }
 
+/// How a composition's scene-linear light becomes the picture on screen and
+/// in the exported file.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ColorView {
+	pub transform: ViewTransform,
+	/// Only for transforms that have looks; see [`ViewTransform::looks`].
+	pub look: Look,
+	/// Stops applied to the scene-linear light before the view transform.
+	pub exposure: f32,
+}
+
+impl ColorView {
+	/// The look that applies: `None` when the transform has no such look.
+	pub fn effective_look(&self) -> Look {
+		if self.transform.looks().contains(&self.look) {
+			self.look
+		} else {
+			Look::None
+		}
+	}
+}
+
+/// Tone mapping from scene-linear light to the sRGB display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum ViewTransform {
+	/// The plain sRGB curve: light past 1 is clipped.
+	#[default]
+	Standard,
+	/// Blender's AgX (needs Blender's color management files).
+	AgX,
+	/// Blender's Filmic (needs Blender's color management files).
+	Filmic,
+	/// ACES 1.0 filmic curve, Stephen Hill's fit of the RRT + sRGB ODT.
+	Aces,
+	/// Khronos PBR Neutral.
+	PbrNeutral,
+}
+
+impl ViewTransform {
+	pub const ALL: [Self; 5] = [Self::Standard, Self::AgX, Self::Filmic, Self::Aces, Self::PbrNeutral];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Standard => "Standard",
+			Self::AgX => "AgX",
+			Self::Filmic => "Filmic",
+			Self::Aces => "ACES",
+			Self::PbrNeutral => "Khronos PBR Neutral",
+		}
+	}
+
+	/// Looks this transform offers, `Look::None` first (as Blender lists them).
+	pub fn looks(self) -> &'static [Look] {
+		match self {
+			Self::AgX => &[
+				Look::None,
+				Look::Punchy,
+				Look::Greyscale,
+				Look::VeryHighContrast,
+				Look::HighContrast,
+				Look::MediumHighContrast,
+				Look::BaseContrast,
+				Look::MediumLowContrast,
+				Look::LowContrast,
+				Look::VeryLowContrast,
+			],
+			Self::Filmic => &[
+				Look::None,
+				Look::VeryHighContrast,
+				Look::HighContrast,
+				Look::MediumHighContrast,
+				Look::MediumContrast,
+				Look::MediumLowContrast,
+				Look::LowContrast,
+				Look::VeryLowContrast,
+			],
+			_ => &[Look::None],
+		}
+	}
+}
+
+impl std::fmt::Display for ViewTransform {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.label())
+	}
+}
+
+/// Creative look applied before the view transform (Blender's looks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum Look {
+	#[default]
+	None,
+	Punchy,
+	Greyscale,
+	VeryHighContrast,
+	HighContrast,
+	MediumHighContrast,
+	/// AgX only.
+	BaseContrast,
+	/// Filmic only.
+	MediumContrast,
+	MediumLowContrast,
+	LowContrast,
+	VeryLowContrast,
+}
+
+impl Look {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::None => "None",
+			Self::Punchy => "Punchy",
+			Self::Greyscale => "Greyscale",
+			Self::VeryHighContrast => "Very High Contrast",
+			Self::HighContrast => "High Contrast",
+			Self::MediumHighContrast => "Medium High Contrast",
+			Self::BaseContrast => "Base Contrast",
+			Self::MediumContrast => "Medium Contrast",
+			Self::MediumLowContrast => "Medium Low Contrast",
+			Self::LowContrast => "Low Contrast",
+			Self::VeryLowContrast => "Very Low Contrast",
+		}
+	}
+}
+
+impl std::fmt::Display for Look {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.label())
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn looks_belong_to_their_transform() {
+		let view = ColorView {
+			transform: ViewTransform::Filmic,
+			look: Look::Punchy,
+			exposure: 0.0,
+		};
+		assert_eq!(view.effective_look(), Look::None, "Punchy is an AgX look");
+		let view = ColorView {
+			transform: ViewTransform::AgX,
+			..view
+		};
+		assert_eq!(view.effective_look(), Look::Punchy);
+		assert_eq!(ViewTransform::Aces.looks(), [Look::None]);
+	}
 
 	#[test]
 	fn curves_round_trip() {
