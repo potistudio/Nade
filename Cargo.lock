@@ -3040,6 +3040,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nade_color"
+version = "0.0.1"
+dependencies = [
+ "nade_core",
+ "rayon",
+ "tracing",
+]
+
+[[package]]
 name = "nade_constants"
 version = "0.0.1"
 dependencies = [

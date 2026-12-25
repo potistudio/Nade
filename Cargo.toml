@@ -28,6 +28,9 @@ opt-level = 3
 [profile.dev.package.nade_media]
 opt-level = 3
 
+[profile.dev.package.nade_color]
+opt-level = 3
+
 [profile.dev.package.nade_effects]
 opt-level = 3
 
@@ -55,6 +58,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 
 # Nade
 nade_audio = { path = "crates/audio" }
+nade_color = { path = "crates/color" }
 nade_constants = { path = "crates/constants" }
 nade_core = { path = "crates/core" }
 nade_curve_editor_panel = { path = "crates/curve_editor_panel" }
