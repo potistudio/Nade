@@ -83,6 +83,8 @@ pub(super) struct App {
 
 	/// アセットブラウザ
 	asset_browser: AssetBrowserState,
+	/// インスペクターがアセットブラウザで選んだ素材を出すか（最後に触った選択パネルがアセットブラウザ）
+	inspecting_asset: bool,
 
 	/// パネルシステム（レイアウト・リサイズ管理）
 	panel_system: PanelSystem<PanelContent>,
@@ -213,6 +215,7 @@ impl App {
 			pending_coalesce: None,
 			pointer_down: false,
 			asset_drag: None,
+			inspecting_asset: false,
 			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
@@ -429,6 +432,21 @@ impl App {
 	}
 
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+		let pressed = matches!(message, Message::PanelSystem(PanelSystemMessage::FocusPointer));
+		let task = self.update_message(message);
+		// インスペクターは最後に押した選択パネル（アセットブラウザか、それ以外）の選択を出す。
+		// インスペクター自身を押しても切り替えない
+		if pressed {
+			match self.panel_system.focused_content() {
+				Some(PanelContent::Assets) => self.inspecting_asset = true,
+				Some(PanelContent::Inspector) | None => {}
+				Some(_) => self.inspecting_asset = false,
+			}
+		}
+		task
+	}
+
+	fn update_message(&mut self, message: Message) -> Task<Message> {
 		crate::platform::sync_scroll_phase(&mut self.timeline.state);
 		match &message {
 			// 左ボタン解放はパネルドラッグ終了メッセージで届くため、ここでも共通の解放処置を行う
@@ -1921,6 +1939,8 @@ impl App {
 
 	fn select_object(&mut self, id: ObjectId) {
 		self.history.break_coalescing();
+		// 素材をタイムラインへ置いたときなども、選んだレイヤーを出す
+		self.inspecting_asset = false;
 		self.project_pane.selected_id.replace(id);
 		self.apply_selection_consequences(id);
 	}
@@ -3139,20 +3159,35 @@ impl App {
 
 	/// Changes how the selected media layer's asset is read; every layer made
 	/// from the asset follows.
-	fn apply_footage_color(&mut self, msg: InspectorMessage) {
+	/// The media asset picked in the asset browser, while the inspector shows it.
+	fn inspected_asset(&self) -> Option<&nade_domain::Asset> {
+		if !self.inspecting_asset {
+			return None;
+		}
+		self.asset_browser
+			.selected_id
+			.and_then(|id| self.project.asset(id))
+			.filter(|asset| asset.kind().is_media())
+	}
+
+	/// The asset whose input color the inspector edits: the one it shows, or
+	/// the selected media layer's.
+	fn footage_asset(&self) -> Option<AssetId> {
+		if let Some(asset) = self.inspected_asset() {
+			return Some(asset.id());
+		}
 		let Some(ObjectId::Instance { composition, instance }) = self.project_pane.selected_id else {
-			return;
+			return None;
 		};
-		let Some(asset) = self
-			.project
+		self.project
 			.composition(&composition)
 			.and_then(|comp| comp.get(instance))
 			.and_then(|layer| layer.content().as_media())
 			.map(|source| source.asset)
-		else {
-			return;
-		};
-		let Some(asset) = self.project.asset_mut(asset) else {
+	}
+
+	fn apply_footage_color(&mut self, msg: InspectorMessage) {
+		let Some(asset) = self.footage_asset().and_then(|id| self.project.asset_mut(id)) else {
 			return;
 		};
 		let color = &mut asset.color;
@@ -3228,8 +3263,23 @@ impl App {
 	}
 
 	fn inspector_target(&self) -> nade_inspector_panel::InspectorTarget<'_> {
-		use nade_inspector_panel::{InspectorTarget, LayerTarget};
+		use nade_inspector_panel::{AssetTarget, InspectorTarget, LayerTarget};
 
+		if let Some(asset) = self.inspected_asset() {
+			return InspectorTarget::Asset(AssetTarget {
+				asset,
+				pass: self
+					.asset_browser
+					.selected_pass()
+					.and_then(|index| asset.exr_passes.get(index))
+					.map(String::as_str),
+				fps: self.composition_fps(),
+				input_view_unavailable: asset
+					.color
+					.view
+					.and_then(|view| nade_color::unavailable_reason(view.transform)),
+			});
+		}
 		match self.project_pane.selected_id {
 			Some(ObjectId::Instance { composition, instance }) => {
 				let Some(obj) = self
