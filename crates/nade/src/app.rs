@@ -86,6 +86,8 @@ pub(super) struct App {
 	asset_browser: AssetBrowserState,
 	/// インスペクターがアセットブラウザで選んだ素材を出すか（最後に触った選択パネルがアセットブラウザ）
 	inspecting_asset: bool,
+	/// この update のあとで素材をディスクに探し直す（プロジェクトを開いた・取り消しで素材の場所が戻った）
+	footage_rescan_pending: bool,
 
 	/// パネルシステム（レイアウト・リサイズ管理）
 	panel_system: PanelSystem<PanelContent>,
@@ -217,6 +219,7 @@ impl App {
 			pointer_down: false,
 			asset_drag: None,
 			inspecting_asset: false,
+			footage_rescan_pending: false,
 			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
@@ -442,7 +445,10 @@ impl App {
 
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
 		let pressed = matches!(message, Message::PanelSystem(PanelSystemMessage::FocusPointer));
-		let task = self.update_message(message);
+		let mut task = self.update_message(message);
+		if std::mem::take(&mut self.footage_rescan_pending) {
+			task = Task::batch([task, self.rescan_footage(Rescan::Everything)]);
+		}
 		// インスペクターは最後に押した選択パネル（アセットブラウザか、それ以外）の選択を出す。
 		// インスペクター自身を押しても切り替えない
 		if pressed {
@@ -1079,6 +1085,7 @@ impl App {
 		}
 		self.project = project;
 		self.history.reset(&self.project);
+		self.footage_rescan_pending = true;
 		self.clipboard.clear();
 		self.active_composition = None;
 		self.project_pane = ProjectPaneState::default();
@@ -1692,6 +1699,8 @@ impl App {
 
 	/// Undo / Redo 後に UI 側の派生状態を作り直す
 	fn after_history_change(&mut self) {
+		// 差し替えの取り消しなどで素材の場所が戻ったかもしれない
+		self.footage_rescan_pending = true;
 		// 取り消し・やり直しで本文が入れ替わったので、変換中の文字は捨てる
 		if let Some(edit) = &mut self.inline_text_edit {
 			edit.clear_preedit();
@@ -3481,18 +3490,26 @@ impl App {
 	/// Looks at footage on disk again in the background:
 	/// [`Message::FootageRescanned`] brings what changed.
 	fn rescan_footage(&self, scope: Rescan) -> Task<Message> {
-		let sequences: Vec<(AssetId, nade_core::ImageSequence)> = self
+		use crate::services::footage::Location;
+		let footage: Vec<(AssetId, Location)> = self
 			.project
 			.assets()
 			.into_iter()
-			.filter_map(|id| Some((id, self.project.asset(id)?.sequence.clone()?)))
+			.filter_map(|id| {
+				let asset = self.project.asset(id).filter(|asset| asset.kind().is_media())?;
+				let location = match &asset.sequence {
+					Some(sequence) => Location::Sequence(sequence.clone()),
+					None => Location::File(asset.source_path.clone()?),
+				};
+				Some((id, location))
+			})
 			.collect();
 		if !self.has_footage() {
 			return Task::none();
 		}
 		Task::perform(
 			async move {
-				tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, sequences))
+				tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, footage))
 					.await
 					.unwrap_or_default()
 			},
@@ -3514,6 +3531,24 @@ impl App {
 	/// again when anything it shows may have changed.
 	fn apply_rescanned_footage(&mut self, found: crate::services::footage::Rescanned) {
 		let mut changed = found.files_changed;
+		// 新たに見つからなくなった素材だけを知らせる（開いたときも、消されたときも）
+		let mut lost = Vec::new();
+		for (id, offline) in found.offline {
+			if let Some(asset) = self.project.asset_mut(id)
+				&& asset.offline != offline
+			{
+				asset.offline = offline;
+				changed = true;
+				if offline {
+					lost.push(asset.name.clone());
+				}
+			}
+		}
+		match lost.as_slice() {
+			[] => {}
+			[name] => self.show_toast(Icon::Close, format!("Footage “{name}” is missing")),
+			names => self.show_toast(Icon::Close, format!("{} footage items are missing", names.len())),
+		}
 		for (asset, missing) in found.sequences {
 			if self.project.set_sequence_missing(asset, &missing) {
 				self.history

@@ -107,18 +107,28 @@ pub enum Rescan {
 	Reload,
 }
 
+/// 見直すアセットの置き場所
+#[derive(Debug, Clone)]
+pub enum Location {
+	/// 静止画・動画・音声のファイル
+	File(PathBuf),
+	Sequence(ImageSequence),
+}
+
 /// 見直した結果
 #[derive(Debug, Clone, Default)]
 pub struct Rescanned {
 	/// 前に読んだファイルが変わった（そこから描いたフレームは古い）
 	pub files_changed: bool,
-	/// 調べた連番アセットごとの、今ディスクに無いフレーム
+	/// 調べた連番アセットごとの、今ディスクに無いフレーム（1 枚も無い連番は除く）
 	pub sequences: Vec<(AssetId, Vec<[i64; 2]>)>,
+	/// 調べたアセットごとの、素材がディスクに無いか
+	pub offline: Vec<(AssetId, bool)>,
 }
 
-/// `scope` のファイルと、その中に入る `sequences` のフォルダを調べ直す。
+/// `scope` のファイルと、その中に入る `footage` の置き場所を調べ直す。
 /// ディスクを読むので UI スレッドの外で呼ぶ
-pub fn rescan(scope: &Rescan, sequences: Vec<(AssetId, ImageSequence)>) -> Rescanned {
+pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 	let files_changed = match scope {
 		Rescan::Paths(paths) => nade_media::refresh(paths.iter().map(PathBuf::as_path)),
 		Rescan::Everything => nade_media::refresh_all(),
@@ -127,25 +137,40 @@ pub fn rescan(scope: &Rescan, sequences: Vec<(AssetId, ImageSequence)>) -> Resca
 			true
 		}
 	};
-	let sequences = sequences
-		.into_iter()
-		.filter(|(_, sequence)| match scope {
-			// 書き込みのあったフォルダの連番だけ
-			Rescan::Paths(paths) => paths
-				.iter()
-				.any(|path| path.parent() == Some(sequence.directory.as_path())),
-			Rescan::Everything | Rescan::Reload => true,
-		})
-		.filter_map(|(asset, sequence)| match nade_media::frames_on_disk(&sequence) {
-			Ok(frames) => Some((asset, frames.missing)),
-			Err(error) => {
-				tracing::warn!("footage: cannot list {}: {error}", sequence.directory.display());
-				None
-			}
-		})
-		.collect();
-	Rescanned {
+	let mut found = Rescanned {
 		files_changed,
-		sequences,
+		..Rescanned::default()
+	};
+	for (asset, location) in footage {
+		match location {
+			// ファイル 1 つなら調べるのは安いので毎回すべて
+			Location::File(path) => found.offline.push((asset, !path.exists())),
+			Location::Sequence(sequence) => {
+				// 書き込みのあったフォルダの連番だけ
+				let in_scope = match scope {
+					Rescan::Paths(paths) => paths
+						.iter()
+						.any(|path| path.parent() == Some(sequence.directory.as_path())),
+					Rescan::Everything | Rescan::Reload => true,
+				};
+				if !in_scope {
+					continue;
+				}
+				match nade_media::frames_on_disk(&sequence) {
+					Ok(frames) if frames.found => {
+						found.sequences.push((asset, frames.missing));
+						found.offline.push((asset, false));
+					}
+					Ok(_) => found.offline.push((asset, true)),
+					Err(error) => {
+						if error.kind() != std::io::ErrorKind::NotFound {
+							tracing::warn!("footage: cannot list {}: {error}", sequence.directory.display());
+						}
+						found.offline.push((asset, true));
+					}
+				}
+			}
+		}
 	}
+	found
 }
