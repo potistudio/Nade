@@ -53,6 +53,36 @@ pub struct Asset {
 	/// follows it.
 	#[serde(default, skip_serializing_if = "InputColor::is_default")]
 	pub color: InputColor,
+	/// The footage was not on disk when it was last looked for. Found again
+	/// on every run, so not saved.
+	#[serde(skip)]
+	pub offline: bool,
+}
+
+/// The footage an asset reads: what Replace Footage changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Footage {
+	/// File read (an image sequence's first frame).
+	pub path: PathBuf,
+	pub info: MediaInfo,
+	pub sequence: Option<ImageSequence>,
+	/// Passes of a multi-layer OpenEXR render (empty for anything else).
+	pub exr_passes: Vec<String>,
+}
+
+impl Footage {
+	/// Name an asset imported from this footage gets: the sequence's name,
+	/// or the file name without its extension.
+	pub fn default_name(&self) -> String {
+		match &self.sequence {
+			Some(sequence) => sequence.base_name(),
+			None => self
+				.path
+				.file_stem()
+				.map(|stem| stem.to_string_lossy().into_owned())
+				.unwrap_or_default(),
+		}
+	}
 }
 
 impl Asset {
@@ -68,6 +98,7 @@ impl Asset {
 			sequence: None,
 			exr_passes: Vec::new(),
 			color: InputColor::default(),
+			offline: false,
 		}
 	}
 
@@ -77,5 +108,29 @@ impl Asset {
 
 	pub fn kind(&self) -> AssetType {
 		self.kind
+	}
+
+	/// The footage the asset reads, when it was imported from disk.
+	pub fn footage(&self) -> Option<Footage> {
+		Some(Footage {
+			path: self.source_path.clone()?,
+			info: self.media_info.unwrap_or_default(),
+			sequence: self.sequence.clone(),
+			exr_passes: self.exr_passes.clone(),
+		})
+	}
+
+	/// Reads `footage` from now on. An asset still named after its old
+	/// footage takes the new footage's name; one the user renamed keeps its
+	/// name.
+	pub(crate) fn set_footage(&mut self, footage: Footage) {
+		if self.footage().is_some_and(|old| old.default_name() == self.name) {
+			self.name = footage.default_name();
+		}
+		self.source_path = Some(footage.path);
+		self.media_info = Some(footage.info);
+		self.sequence = footage.sequence;
+		self.exr_passes = footage.exr_passes;
+		self.offline = false;
 	}
 }

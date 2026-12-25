@@ -1,5 +1,6 @@
-use nade_core::{Affine, AssetId, CompositionId, NodeId, color::ColorView, id::InstanceId};
+use nade_core::{Affine, AssetId, CompositionId, MediaInfo, NodeId, color::ColorView, id::InstanceId};
 
+use crate::asset::Footage;
 use crate::instance::{Instance, InstanceContent, TransformProperty};
 
 /// Composition is a container that manages multiple instances and controls them over time.
@@ -344,6 +345,42 @@ impl Composition {
 			}
 		}
 		changed
+	}
+
+	/// Has every layer made from `asset` play `footage` instead. The layers
+	/// keep their timing; an image sequence keeps the frame rate it plays
+	/// at, and an OpenEXR pass the new file lacks falls back to its default
+	/// one.
+	pub fn replace_footage(&mut self, asset: AssetId, footage: &Footage) {
+		for instance in &mut self.instances {
+			let InstanceContent::Media(source) = instance.content_mut() else {
+				continue;
+			};
+			if source.asset != asset {
+				continue;
+			}
+			source.path = footage.path.clone();
+			source.info = match &footage.sequence {
+				Some(sequence) => {
+					let fps = source.info.fps.unwrap_or(30.0).max(1.0);
+					MediaInfo {
+						width: footage.info.width,
+						height: footage.info.height,
+						duration: Some(sequence.duration(fps)),
+						..source.info
+					}
+				}
+				None => footage.info,
+			};
+			source.sequence = footage.sequence.clone();
+			if source
+				.exr_layer
+				.as_ref()
+				.is_some_and(|pass| !footage.exr_passes.contains(pass))
+			{
+				source.exr_layer = None;
+			}
+		}
 	}
 
 	/// IDでオブジェクトを取得

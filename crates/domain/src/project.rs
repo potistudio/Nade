@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::{
-	asset::{Asset, AssetType},
+	asset::{Asset, AssetType, Footage},
 	composition::Composition,
 	instance::{Instance, InstanceContent},
 	node::Node,
@@ -349,22 +349,58 @@ impl Project {
 	}
 
 	//==== History =============================================================
-	/// Copy of every composition, used for undo / redo.
+	/// Copy of every composition and of what undo covers of each asset.
 	pub fn snapshot(&self) -> ProjectSnapshot {
 		ProjectSnapshot {
 			compositions: self.compositions.clone(),
-			asset_colors: self.assets.iter().map(|asset| (asset.id(), asset.color)).collect(),
+			assets: self
+				.assets
+				.iter()
+				.map(|asset| {
+					(
+						asset.id(),
+						AssetState {
+							name: asset.name.clone(),
+							color: asset.color,
+							footage: asset.footage(),
+						},
+					)
+				})
+				.collect(),
 		}
 	}
 
-	/// Restore the compositions and asset input colors captured by
+	/// Restore the compositions and asset states captured by
 	/// [`Project::snapshot`]. Assets added since keep their own settings.
 	pub fn restore(&mut self, snapshot: ProjectSnapshot) {
 		self.compositions = snapshot.compositions;
-		for (id, color) in snapshot.asset_colors {
-			if let Some(asset) = self.asset_mut(id) {
-				asset.color = color;
+		for (id, state) in snapshot.assets {
+			let Some(asset) = self.asset_mut(id) else {
+				continue;
+			};
+			asset.name = state.name;
+			asset.color = state.color;
+			if let Some(footage) = state.footage {
+				asset.source_path = Some(footage.path);
+				asset.media_info = Some(footage.info);
+				asset.sequence = footage.sequence;
+				asset.exr_passes = footage.exr_passes;
 			}
+		}
+	}
+
+	/// Points `asset` at other footage (After Effects' Replace Footage):
+	/// the asset and every layer made from it read `footage` from now on.
+	/// The layers keep their timing (see [`Composition::replace_footage`]).
+	pub fn replace_footage(&mut self, asset: AssetId, footage: Footage) {
+		if self.asset(asset).is_none() {
+			return;
+		}
+		for composition in self.compositions.values_mut() {
+			composition.replace_footage(asset, &footage);
+		}
+		if let Some(target) = self.asset_mut(asset) {
+			target.set_footage(footage);
 		}
 	}
 
@@ -518,20 +554,37 @@ struct ProjectFile {
 	next_ids: Option<NextIds>,
 }
 
-/// Editable state of a project at one point in time: its compositions and
-/// how each asset's footage is read.
+/// Editable state of a project at one point in time: its compositions and,
+/// for each asset, its name, how its footage is read and which footage it
+/// reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSnapshot {
 	compositions: HashMap<CompositionId, Composition>,
-	asset_colors: Vec<(AssetId, nade_core::color::InputColor)>,
+	assets: Vec<(AssetId, AssetState)>,
+}
+
+/// What undo covers of an asset.
+#[derive(Debug, Clone, PartialEq)]
+struct AssetState {
+	name: String,
+	color: nade_core::color::InputColor,
+	footage: Option<Footage>,
 }
 
 impl ProjectSnapshot {
-	/// [`Project::set_sequence_missing`] for the layers of this step, so
-	/// that undoing to it does not bring back frames that left the disk.
+	/// [`Project::set_sequence_missing`] for this step, so that undoing to
+	/// it does not bring back frames that left the disk.
 	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) {
 		for composition in self.compositions.values_mut() {
 			composition.set_sequence_missing(asset, missing);
+		}
+		if let Some(sequence) = self
+			.assets
+			.iter_mut()
+			.find(|(id, _)| *id == asset)
+			.and_then(|(_, state)| state.footage.as_mut()?.sequence.as_mut())
+		{
+			sequence.missing = missing.to_vec();
 		}
 	}
 }
@@ -1030,6 +1083,76 @@ mod tests {
 		before.set_sequence_missing(asset, &[[5, 6]]);
 		project.restore(before);
 		assert_eq!(missing(&project), vec![[5, 6]]);
+	}
+
+	#[test]
+	fn replaced_footage_reaches_every_layer_and_undoes() {
+		let mut project = Project::default();
+		let old = ImageSequence::from_numbers("/renders/v001".into(), "shot_v001_".into(), ".exr".into(), 4, [1, 10])
+			.unwrap();
+		let asset = project.import_sequence(old.clone(), None);
+		project.asset_mut(asset).unwrap().exr_passes = vec!["Beauty.Combined".into(), "Beauty.Depth".into()];
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let mut source =
+			MediaSource::image_sequence(asset, old.path(1), nade_core::MediaInfo::still(8, 4), old.clone(), 24.0);
+		source.exr_layer = Some("Beauty.Depth".into());
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 2.0, 1.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let before = project.snapshot();
+
+		let new = ImageSequence::from_numbers("/renders/v002".into(), "shot_v002_".into(), ".exr".into(), 4, [1, 20])
+			.unwrap();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: new.path(1),
+				info: nade_core::MediaInfo::still(16, 8),
+				sequence: Some(new.clone()),
+				exr_passes: vec!["Beauty.Combined".into()],
+			},
+		);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		let source = instance.content().as_media().unwrap();
+		assert_eq!(source.path, new.path(1));
+		assert_eq!(source.sequence.as_ref(), Some(&new));
+		assert_eq!([source.info.width, source.info.height], [16, 8]);
+		assert_eq!(source.info.fps, Some(24.0), "keeps the rate it plays at");
+		assert_eq!(source.info.duration, Some(20.0 / 24.0));
+		assert_eq!(source.exr_layer, None, "the new render has no Depth pass");
+		assert_eq!(instance.start_time(), 2.0, "keeps its timing");
+		assert_eq!(project.asset(asset).unwrap().name, "shot_v002", "follows the footage");
+
+		project.restore(before);
+		let asset = project.asset(asset).unwrap();
+		assert_eq!(asset.name, "shot_v001");
+		assert_eq!(asset.sequence.as_ref(), Some(&old));
+		let source = project.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(source.as_media().unwrap().exr_layer.as_deref(), Some("Beauty.Depth"));
+	}
+
+	#[test]
+	fn renamed_assets_keep_their_name_on_replace() {
+		let mut project = Project::default();
+		let asset = project.import_media("/plates/a.png", None).unwrap();
+		project.asset_mut(asset).unwrap().name = "Sky".into();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: "/plates/b.png".into(),
+				info: nade_core::MediaInfo::still(4, 4),
+				sequence: None,
+				exr_passes: Vec::new(),
+			},
+		);
+		assert_eq!(project.asset(asset).unwrap().name, "Sky");
+		assert_eq!(
+			project.asset(asset).unwrap().source_path.as_deref(),
+			Some(Path::new("/plates/b.png"))
+		);
 	}
 
 	#[test]

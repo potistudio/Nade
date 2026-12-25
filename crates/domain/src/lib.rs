@@ -4,7 +4,7 @@ mod instance;
 mod node;
 mod project;
 
-pub use asset::{Asset, AssetType};
+pub use asset::{Asset, AssetType, Footage};
 pub use composition::Composition;
 pub use instance::{
 	Instance, InstanceContent, InstanceKey, MediaKind, MediaSource, TransformAnimation, TransformProperty,
