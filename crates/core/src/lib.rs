@@ -14,7 +14,7 @@ pub mod sample_rate;
 
 pub use affine::{Affine, BlendMode};
 pub use bitdepth::BitDepth;
-pub use media::{ImageSequence, MediaInfo, default_exr_pass, exr_layer_name, exr_pass_label};
+pub use media::{ImageSequence, MediaInfo, default_exr_pass, exr_layer_name, exr_pass_label, is_data_pass};
 pub use sample_rate::SampleRate;
 
 // =============================================================================

@@ -252,6 +252,157 @@ impl std::fmt::Display for Look {
 	}
 }
 
+/// How a footage item's pixel values become the working space's
+/// scene-linear Rec.709 light (After Effects' Interpret Footage).
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct InputColor {
+	pub space: InputColorSpace,
+	/// A view transform applied as the footage comes in: the picture enters
+	/// as that view shows it (display light, `0..=1`), ready to composite
+	/// as a finished picture. Non-Color footage and data passes ignore it.
+	pub view: Option<ColorView>,
+}
+
+impl InputColor {
+	/// The space and input view that apply to a picture: `float` when it was
+	/// decoded from floats (OpenEXR), `data` when it is a data pass (see
+	/// [`crate::is_data_pass`]), which is always Non-Color.
+	pub fn resolve(&self, float: bool, data: bool) -> (InputColorSpace, Option<ColorView>) {
+		let space = match self.space {
+			_ if data => InputColorSpace::NonColor,
+			InputColorSpace::Auto if float => InputColorSpace::LinearRec709,
+			InputColorSpace::Auto => InputColorSpace::Srgb,
+			space => space,
+		};
+		let view = self.view.filter(|_| space != InputColorSpace::NonColor);
+		(space, view)
+	}
+
+	/// Leaves every picture as it is decoded (the default).
+	pub fn is_default(&self) -> bool {
+		*self == Self::default()
+	}
+
+	/// A hashable stand-in for the settings, for caches keyed by them.
+	pub fn key(&self) -> InputColorKey {
+		InputColorKey {
+			space: self.space,
+			view: self
+				.view
+				.map(|view| (view.transform, view.look, view.exposure.to_bits())),
+		}
+	}
+}
+
+/// [`InputColor`] as a hashable key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct InputColorKey {
+	space: InputColorSpace,
+	view: Option<(ViewTransform, Look, u32)>,
+}
+
+/// Color space footage pixel values are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum InputColorSpace {
+	/// sRGB for 8-bit footage, Linear Rec.709 for OpenEXR.
+	#[default]
+	Auto,
+	Srgb,
+	/// sRGB curve with P3 (D65) primaries, as phones and Macs save.
+	DisplayP3,
+	LinearRec709,
+	LinearRec2020,
+	LinearDisplayP3,
+	/// ACES AP1 primaries, linear.
+	AcesCg,
+	/// ACES AP0 primaries, linear.
+	Aces2065,
+	/// Not color (depth, normals, masks): values are used as they are, and
+	/// no input view applies.
+	NonColor,
+}
+
+/// Linear → linear Rec.709 matrices, as Blender's OpenColorIO config
+/// converts (Bradford adaptation from the ACES white).
+const REC2020_TO_REC709: [[f32; 3]; 3] = [
+	[1.660_490_9, -0.587_641_2, -0.072_849_92],
+	[-0.124_550_4, 1.132_899_9, -0.008_349_307],
+	[-0.018_150_765, -0.100_578_94, 1.118_729_7],
+];
+const P3_TO_REC709: [[f32; 3]; 3] = [
+	[1.224_940_2, -0.224_940_21, 0.0],
+	[-0.042_056_933, 1.042_056_9, 0.0],
+	[-0.019_637_555, -0.078_636_05, 1.098_273_6],
+];
+const AP1_TO_REC709: [[f32; 3]; 3] = [
+	[1.705_051, -0.621_792_14, -0.083_258_93],
+	[-0.130_256_4, 1.140_804_8, -0.010_548_267],
+	[-0.024_003_355, -0.128_969, 1.152_972_3],
+];
+const AP0_TO_REC709: [[f32; 3]; 3] = [
+	[2.521_686, -1.134_131, -0.387_555_24],
+	[-0.276_479_87, 1.372_719, -0.096_239_13],
+	[-0.015_378_06, -0.152_975_37, 1.168_353_4],
+];
+
+impl InputColorSpace {
+	pub const ALL: [Self; 9] = [
+		Self::Auto,
+		Self::Srgb,
+		Self::DisplayP3,
+		Self::LinearRec709,
+		Self::LinearRec2020,
+		Self::LinearDisplayP3,
+		Self::AcesCg,
+		Self::Aces2065,
+		Self::NonColor,
+	];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Auto => "Auto",
+			Self::Srgb => "sRGB",
+			Self::DisplayP3 => "Display P3",
+			Self::LinearRec709 => "Linear Rec.709",
+			Self::LinearRec2020 => "Linear Rec.2020",
+			Self::LinearDisplayP3 => "Linear Display P3",
+			Self::AcesCg => "ACEScg",
+			Self::Aces2065 => "ACES2065-1",
+			Self::NonColor => "Non-Color",
+		}
+	}
+
+	/// Leaves pixel values as they are decoded (8-bit values read as
+	/// `0..=1`).
+	pub fn is_identity(self) -> bool {
+		matches!(self, Self::LinearRec709 | Self::NonColor)
+	}
+
+	/// Scene-linear Rec.709 light of a pixel value in this space (`Auto`
+	/// reads as Linear Rec.709; resolve it first, see
+	/// [`InputColor::resolve`]).
+	#[inline]
+	pub fn to_linear_rec709(self, rgb: [f32; 3]) -> [f32; 3] {
+		let apply = |m: &[[f32; 3]; 3], v: [f32; 3]| m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2]);
+		match self {
+			Self::Auto | Self::LinearRec709 | Self::NonColor => rgb,
+			Self::Srgb => rgb.map(srgb_to_linear),
+			Self::DisplayP3 => apply(&P3_TO_REC709, rgb.map(srgb_to_linear)),
+			Self::LinearRec2020 => apply(&REC2020_TO_REC709, rgb),
+			Self::LinearDisplayP3 => apply(&P3_TO_REC709, rgb),
+			Self::AcesCg => apply(&AP1_TO_REC709, rgb),
+			Self::Aces2065 => apply(&AP0_TO_REC709, rgb),
+		}
+	}
+}
+
+impl std::fmt::Display for InputColorSpace {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(self.label())
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -315,5 +466,38 @@ mod tests {
 		assert!((float[0] - 0.5).abs() < 1e-6);
 		assert!((float[1] - srgb_to_linear(0.5) * 0.5).abs() < 1e-6);
 		assert_eq!(premultiplied_linear([1.0, 1.0, 1.0, 0.5]), [0.5, 0.5, 0.5, 0.5]);
+	}
+
+	#[test]
+	fn input_spaces_resolve_by_picture_and_pass() {
+		let auto = InputColor::default();
+		assert_eq!(auto.resolve(false, false).0, InputColorSpace::Srgb);
+		assert_eq!(auto.resolve(true, false).0, InputColorSpace::LinearRec709);
+		let toned = InputColor {
+			space: InputColorSpace::AcesCg,
+			view: Some(ColorView {
+				transform: ViewTransform::AgX,
+				..ColorView::default()
+			}),
+		};
+		assert_eq!(toned.resolve(true, false), (InputColorSpace::AcesCg, toned.view));
+		assert_eq!(
+			toned.resolve(true, true),
+			(InputColorSpace::NonColor, None),
+			"data passes stay data"
+		);
+		assert_ne!(toned.key(), auto.key());
+	}
+
+	#[test]
+	fn input_spaces_convert_to_rec709() {
+		let white = InputColorSpace::AcesCg.to_linear_rec709([1.0; 3]);
+		assert!(white.iter().all(|value| (value - 1.0).abs() < 1e-3), "{white:?}");
+		let grey = InputColorSpace::DisplayP3.to_linear_rec709([0.5; 3]);
+		assert!((grey[0] - 0.214_036_85).abs() < 1e-4, "{grey:?}");
+		assert_eq!(
+			InputColorSpace::NonColor.to_linear_rec709([2.0, -1.0, 0.5]),
+			[2.0, -1.0, 0.5]
+		);
 	}
 }

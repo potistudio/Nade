@@ -171,6 +171,25 @@ pub fn exr_layer_name(base: &str, pass: &str) -> String {
 	format!("{base} · {}", exr_pass_label(pass))
 }
 
+/// Whether `pass` holds data rather than color (depth, normals, vectors,
+/// object indices, Cryptomatte): such passes are always read as Non-Color.
+pub fn is_data_pass(pass: &str) -> bool {
+	let name = pass.rsplit('.').next().unwrap_or(pass).to_ascii_lowercase();
+	const DATA: [&str; 10] = [
+		"depth",
+		"z",
+		"mist",
+		"normal",
+		"vector",
+		"position",
+		"uv",
+		"indexob",
+		"indexma",
+		"denoising normal",
+	];
+	DATA.contains(&name.as_str()) || name.starts_with("crypto") || name == "denoising depth"
+}
+
 /// Pass a layer shows unless told otherwise: plain `R`/`G`/`B`, else the
 /// first `Combined` pass, else the first pass.
 pub fn default_exr_pass(passes: &[String]) -> Option<&String> {
@@ -240,5 +259,21 @@ mod tests {
 		// 範囲外は端のフレームに丸める
 		assert_eq!(sequence.shown_number(-3), 1);
 		assert_eq!(sequence.shown_number(99), 6);
+	}
+
+	#[test]
+	fn data_passes_are_told_from_color() {
+		for pass in ["Beauty.Depth", "Birds.CryptoObject00", "ViewLayer.Normal", "Vector"] {
+			assert!(is_data_pass(pass), "{pass}");
+		}
+		for pass in [
+			"Beauty.Combined",
+			"Sky.Environment",
+			"",
+			"Beauty.Noisy Image",
+			"DiffCol",
+		] {
+			assert!(!is_data_pass(pass), "{pass}");
+		}
 	}
 }
