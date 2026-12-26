@@ -299,10 +299,8 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 				}
 				let absent = match nade_media::frames_on_disk(&sequence) {
 					Ok(frames) if frames.found => {
-						let on_disk = ImageSequence {
-							missing: frames.missing,
-							..sequence.clone()
-						};
+						// 範囲の外に描かれたフレームまで広がっている
+						let on_disk = frames.sequence;
 						if written_in(&sequence.directory) {
 							reread(asset, ImportSource::Sequence(on_disk.clone()));
 						}
@@ -364,7 +362,7 @@ pub fn replace(request: &Replacement) -> Result<Vec<(AssetId, Footage)>, String>
 				// 欠けは移動先のフォルダで数え直す
 				Location::Sequence(sequence) => match nade_media::frames_on_disk(sequence) {
 					Ok(frames) if frames.found => {
-						sequence.missing = frames.missing;
+						*sequence = frames.sequence;
 						true
 					}
 					_ => false,
@@ -409,7 +407,7 @@ fn is_on_disk(location: &Location) -> bool {
 fn picked_source(request: &Replacement) -> Result<ImportSource, String> {
 	match (&request.old, request.picked.as_slice()) {
 		(_, []) => Err("No file was picked".to_string()),
-		// 連番から 1 枚だけ選んだら、その名前の連番を今と同じフレーム範囲で読む
+		// 連番から 1 枚だけ選んだら、その名前の連番を今のフレーム範囲で読む（フォルダにあれば、その外のフレームまで）
 		(Location::Sequence(old), [frame]) => {
 			let padded = nade_media::sequence_of_frame(frame, old.first, old.last)
 				.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
@@ -427,22 +425,21 @@ fn picked_source(request: &Replacement) -> Result<ImportSource, String> {
 					continue;
 				}
 				let frames = nade_media::frames_on_disk(&candidate).map_err(|error| error.to_string())?;
-				let absent: i64 = frames.missing.iter().map(|[from, to]| to - from + 1).sum();
-				if best.as_ref().is_none_or(|(_, _, fewest)| absent < *fewest) {
-					best = Some((candidate, frames, absent));
+				let absent: i64 = frames.sequence.missing.iter().map(|[from, to]| to - from + 1).sum();
+				let present = if frames.found {
+					frames.sequence.frame_count() - absent
+				} else {
+					0
+				};
+				if best.as_ref().is_none_or(|(_, most)| present > *most) {
+					best = Some((frames, present));
 				}
 			}
-			let (mut sequence, frames, _) = best.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
+			let (frames, _) = best.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
 			if !frames.found {
-				return Err(format!(
-					"No frames {}–{} of “{}”",
-					old.first,
-					old.last,
-					sequence.pattern_name()
-				));
+				return Err(format!("No frames of “{}”", frames.sequence.pattern_name()));
 			}
-			sequence.missing = frames.missing;
-			Ok(ImportSource::Sequence(sequence))
+			Ok(ImportSource::Sequence(frames.sequence))
 		}
 		// 何枚も選んだら、取り込みと同じく選んだフレームが連番になる
 		(Location::Sequence(_), picked) => match nade_media::group_imports(picked.iter().cloned()).as_slice() {
@@ -718,9 +715,9 @@ mod tests {
 	}
 
 	/// One frame picked for a sequence reads that name over the frame range
-	/// the asset had.
+	/// the asset had, widened to the frames the folder holds past it.
 	#[test]
-	fn one_picked_frame_keeps_the_frame_range() {
+	fn one_picked_frame_reads_the_frame_range_and_what_the_folder_adds() {
 		let root = std::env::temp_dir().join(format!("nade-replace-sequence-{}", std::process::id()));
 		let v2 = ImageSequence::from_numbers(root.join("v2"), "g_".into(), ".png".into(), 4, [1, 3]).unwrap();
 		for number in [1, 3, 4] {
@@ -735,7 +732,11 @@ mod tests {
 		};
 		let replaced = replace(&request).unwrap();
 		let sequence = replaced[0].1.sequence.as_ref().unwrap();
-		assert_eq!((sequence.first, sequence.last), (1, 3), "frame 4 is past the range");
+		assert_eq!(
+			(sequence.first, sequence.last),
+			(1, 4),
+			"frame 4 is rendered past the range"
+		);
 		assert_eq!(sequence.prefix, "g_");
 		assert_eq!(sequence.missing, vec![[2, 2]]);
 	}

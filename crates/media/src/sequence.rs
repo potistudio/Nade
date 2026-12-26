@@ -232,13 +232,13 @@ fn sequence_of(group: &Group, frames: &[(PathBuf, String)]) -> Option<ImportSour
 /// Which frames of an imported sequence its folder holds now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FramesOnDisk {
-	/// Frames between the first and the last that are absent, as
-	/// [`ImageSequence::missing`] ranges: frames rendered since the import
-	/// fill their gap, and deleted ones open one. The first and last frames
-	/// bound the sequence and are taken as there.
-	pub missing: Vec<[i64; 2]>,
-	/// Any frame from the first to the last is there (none: the footage is
-	/// missing).
+	/// The sequence as its folder holds it: the range widened to frames
+	/// rendered past either end (never narrowed: frames that left the disk,
+	/// the first and last included, become missing), and its missing
+	/// frames: frames rendered since the import fill their gap, deleted ones
+	/// open one.
+	pub sequence: ImageSequence,
+	/// Any frame of the sequence is there (none: the footage is missing).
 	pub found: bool,
 }
 
@@ -265,26 +265,41 @@ pub fn frames_on_disk(sequence: &ImageSequence) -> std::io::Result<FramesOnDisk>
 			continue;
 		};
 		// 桁数が違う同じ番号（shot_1.png と shot_0001.png）は別の連番
-		if (sequence.first..=sequence.last).contains(&number) && sequence.file_name(number) == name {
+		if sequence.file_name(number) == name {
 			present.push(number);
 		}
 	}
 	let found = !present.is_empty();
 	present.sort_unstable();
 	present.dedup();
+	// 範囲の外に描かれたフレームまで広げる
+	let first = present
+		.first()
+		.map_or(sequence.first, |number| (*number).min(sequence.first));
+	let last = present
+		.last()
+		.map_or(sequence.last, |number| (*number).max(sequence.last));
 	// 範囲の両端も、ディスクに無ければ欠け
 	let mut missing = Vec::new();
-	let mut next = sequence.first;
+	let mut next = first;
 	for number in present {
 		if number > next {
 			missing.push([next, number - 1]);
 		}
 		next = number + 1;
 	}
-	if found && next <= sequence.last {
-		missing.push([next, sequence.last]);
+	if found && next <= last {
+		missing.push([next, last]);
 	}
-	Ok(FramesOnDisk { missing, found })
+	Ok(FramesOnDisk {
+		sequence: ImageSequence {
+			first,
+			last,
+			missing,
+			..sequence.clone()
+		},
+		found,
+	})
 }
 
 /// The sequence `frame` belongs to, over the frames from `first` to
@@ -428,11 +443,11 @@ mod tests {
 		for number in [1, 2, 6] {
 			std::fs::write(sequence.path(number), b"").unwrap();
 		}
-		// 範囲外・桁違い・別の名前は数えない
-		for name in ["f_007.png", "f_4.png", "g_004.png", "f_004.exr"] {
+		// 桁違い・別の名前は数えない
+		for name in ["f_4.png", "g_004.png", "f_004.exr"] {
 			std::fs::write(dir.join(name), b"").unwrap();
 		}
-		let missing = |sequence: &ImageSequence| frames_on_disk(sequence).unwrap().missing;
+		let missing = |sequence: &ImageSequence| frames_on_disk(sequence).unwrap().sequence.missing;
 		assert_eq!(missing(&sequence), vec![[3, 5]]);
 
 		// 描き上がったフレームは埋まり、消したフレームは欠ける
@@ -456,6 +471,16 @@ mod tests {
 		);
 		std::fs::write(sequence.path(1), b"").unwrap();
 		std::fs::write(sequence.path(6), b"").unwrap();
+
+		// 範囲の外に描かれたフレームまで広がる（欠けを挟んでも）
+		std::fs::write(sequence.path(9), b"").unwrap();
+		std::fs::write(sequence.path(0), b"").unwrap();
+		let grown = frames_on_disk(&sequence).unwrap().sequence;
+		assert_eq!((grown.first, grown.last), (0, 9));
+		assert_eq!(grown.missing, vec![[2, 3], [5, 5], [7, 8]]);
+		assert!(sequence.grows_into(&grown) && !grown.grows_into(&sequence));
+		std::fs::remove_file(sequence.path(9)).unwrap();
+		std::fs::remove_file(sequence.path(0)).unwrap();
 
 		// 1 枚も無ければ素材が見つからない
 		for number in [1, 4, 6] {
