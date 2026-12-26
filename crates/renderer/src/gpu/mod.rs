@@ -293,7 +293,8 @@ impl GpuBackend {
 			submission_index: Some(submission),
 			timeout: Some(TIMEOUT),
 		});
-		if waited.is_err() || mapped.try_recv() != Ok(true) {
+		// 同じデバイスを使う別のスレッドが完了を受け取り、これから知らせてくることがある
+		if waited.is_err() || mapped.recv_timeout(TIMEOUT) != Ok(true) {
 			self.timed_out = true;
 			return None;
 		}
