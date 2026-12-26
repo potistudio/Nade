@@ -204,7 +204,8 @@ pub fn is_data_pass(pass: &str) -> bool {
 }
 
 /// Pass a layer shows unless told otherwise: plain `R`/`G`/`B`, else the
-/// first `Combined` pass, else the first pass.
+/// first `Combined` pass, else the first pass that is not data, else the
+/// first pass. The decoder and the panels both go by it.
 pub fn default_exr_pass(passes: &[String]) -> Option<&String> {
 	let combined = |pass: &&String| {
 		pass.rsplit('.')
@@ -215,6 +216,7 @@ pub fn default_exr_pass(passes: &[String]) -> Option<&String> {
 		.iter()
 		.find(|pass| pass.is_empty())
 		.or_else(|| passes.iter().find(combined))
+		.or_else(|| passes.iter().find(|pass| !is_data_pass(pass)))
 		.or_else(|| passes.first())
 }
 
@@ -240,6 +242,8 @@ mod tests {
 		let passes = ["Beauty.Depth", "Beauty.Combined", "Sky.Combined"].map(String::from);
 		assert_eq!(default_exr_pass(&passes).map(String::as_str), Some("Beauty.Combined"));
 		assert_eq!(default_exr_pass(&passes[..1]).map(String::as_str), Some("Beauty.Depth"));
+		let passes = ["Beauty.Depth", "Beauty.Diffuse"].map(String::from);
+		assert_eq!(default_exr_pass(&passes).map(String::as_str), Some("Beauty.Diffuse"));
 		assert_eq!(default_exr_pass(&[]), None);
 	}
 

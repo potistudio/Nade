@@ -103,29 +103,16 @@ fn passes_of(meta: &MetaData) -> Vec<Pass> {
 	passes
 }
 
-/// Whether the pass is a view layer's `Combined` pass.
-fn is_combined(prefix: &str) -> bool {
-	prefix
-		.rsplit('.')
-		.next()
-		.is_some_and(|pass| pass.eq_ignore_ascii_case("Combined"))
-}
-
-/// The pass named `wanted`, or the one shown by default: plain `R`/`G`/`B`
-/// first, then the first `Combined` pass, then any other colour pass, then
-/// anything (in file order).
+/// The pass named `wanted`, or the one shown by default
+/// ([`nade_core::default_exr_pass`], as the panels show it).
 fn pass(meta: &MetaData, wanted: Option<&str>) -> Option<Pass> {
 	let passes = passes_of(meta);
-	if let Some(wanted) = wanted {
-		return passes.into_iter().find(|pass| pass.prefix == wanted);
-	}
-	let rank = |pass: &Pass| match (&pass.channels, pass.prefix.as_str()) {
-		(Channels::Color { .. }, "") => 0,
-		(Channels::Color { .. }, prefix) if is_combined(prefix) => 1,
-		(Channels::Color { .. }, _) => 2,
-		(Channels::Gray(_), _) => 3,
+	let prefixes: Vec<String> = passes.iter().map(|pass| pass.prefix.clone()).collect();
+	let wanted = match wanted {
+		Some(wanted) => wanted.to_string(),
+		None => nade_core::default_exr_pass(&prefixes)?.clone(),
 	};
-	passes.into_iter().min_by_key(rank)
+	passes.into_iter().find(|pass| pass.prefix == wanted)
 }
 
 /// Passes a multi-layer render can show (`Beauty.Combined`, `Beauty.Depth`,
