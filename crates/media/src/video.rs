@@ -1,18 +1,19 @@
 //! Frame-accurate video decoding through an `ffmpeg` pipe.
 //!
-//! A decoder keeps one `ffmpeg` process streaming raw RGBA frames from the
-//! last seek point. Requests for the next few frames (playback) are served by
+//! A decoder keeps one `ffmpeg` process streaming raw frames from the last
+//! seek point: the YUV planes the file holds where possible, RGBA otherwise. Requests for the next few frames (playback) are served by
 //! reading ahead on the pipe; anything else (scrubbing, jumping back) restarts
 //! the process with a fast input seek.
 
 use anyhow::{Context, Result};
+use nade_core::{Chroma, YuvFormat, YuvMatrix};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
-use crate::Picture;
 use crate::tools::ffmpeg_path;
+use crate::{Picture, YuvPicture, yuv};
 
 /// Frames we are willing to decode and drop instead of re-seeking.
 const MAX_READ_AHEAD_SECS: f32 = 1.5;
@@ -39,12 +40,15 @@ pub struct VideoDecoder {
 	frame_count: Option<i64>,
 	/// Output size of decoded frames.
 	size: (u32, u32),
+	/// Planes to ask for, instead of RGBA.
+	yuv: Option<YuvFormat>,
 	stream: Option<Stream>,
 	last: Option<(i64, Arc<Picture>)>,
 }
 
 impl VideoDecoder {
-	/// `size` is the output picture size; frames are scaled by FFmpeg.
+	/// Decodes to straight RGBA. `size` is the output picture size; frames
+	/// are scaled by FFmpeg.
 	pub fn new(path: impl Into<PathBuf>, fps: f32, duration: Option<f32>, size: (u32, u32)) -> Self {
 		let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
 		Self {
@@ -52,9 +56,17 @@ impl VideoDecoder {
 			fps,
 			frame_count: duration.map(|duration| ((duration * fps).round() as i64).max(1)),
 			size: (size.0.max(1), size.1.max(1)),
+			yuv: None,
 			stream: None,
 			last: None,
 		}
+	}
+
+	/// Decodes to planes of `format`, which is cheapest when it is the
+	/// file's own: FFmpeg converts anything else. Alpha is lost.
+	pub fn with_yuv(mut self, format: Option<YuvFormat>) -> Self {
+		self.yuv = format;
+		self
 	}
 
 	pub fn path(&self) -> &Path {
@@ -120,18 +132,24 @@ impl VideoDecoder {
 	fn read_until(&mut self, index: i64) -> Option<Picture> {
 		let (width, height) = self.size;
 		let stream = self.stream.as_mut()?;
-		let mut buffer = vec![0u8; width as usize * height as usize * 4];
+		let mut buffer = match self.yuv {
+			Some(format) => yuv::frame_buffer(width, height, format),
+			None => vec![0u8; width as usize * height as usize * 4],
+		};
+		let frame = frame_bytes(self.size, self.yuv);
 		while stream.next_index <= index {
-			if stream.stdout.read_exact(&mut buffer).is_err() {
+			if stream.stdout.read_exact(&mut buffer[..frame]).is_err() {
 				return None;
 			}
 			stream.next_index += 1;
 		}
-		image::RgbaImage::from_raw(width, height, buffer).map(Picture::Srgb8)
+		match self.yuv {
+			Some(format) => Some(Picture::Yuv(YuvPicture::new(width, height, format, buffer))),
+			None => image::RgbaImage::from_raw(width, height, buffer).map(Picture::Srgb8),
+		}
 	}
 
 	fn spawn(&self, index: i64) -> Result<Stream> {
-		let (width, height) = self.size;
 		// わずかに手前へシークし、目的のフレームが確実に先頭に来るようにする
 		let seek = ((index as f64 - 0.25) / f64::from(self.fps)).max(0.0);
 		let mut child = Command::new(ffmpeg_path())
@@ -140,10 +158,10 @@ impl VideoDecoder {
 			.arg("-i")
 			.arg(&self.path)
 			.args(["-an", "-sn", "-vf"])
-			.arg(format!("scale={width}:{height}:flags=bilinear"))
+			.arg(scale_filter(self.size, self.yuv))
 			.arg("-r")
 			.arg(format!("{}", self.fps))
-			.args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+			.args(["-f", "rawvideo", "-"])
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::null())
@@ -152,10 +170,43 @@ impl VideoDecoder {
 		let stdout = child.stdout.take().context("ffmpeg stdout")?;
 		Ok(Stream {
 			child,
-			stdout: BufReader::with_capacity(width as usize * height as usize * 4, stdout),
+			stdout: BufReader::with_capacity(frame_bytes(self.size, self.yuv), stdout),
 			next_index: index,
 		})
 	}
+}
+
+/// Bytes of one frame on the pipe.
+fn frame_bytes((width, height): (u32, u32), yuv: Option<YuvFormat>) -> usize {
+	match yuv {
+		Some(format) => yuv::frame_bytes(width, height, format),
+		None => width as usize * height as usize * 4,
+	}
+}
+
+/// Filters that give frames their size and exactly the format asked for,
+/// whatever the file holds. Nothing is converted that already fits.
+fn scale_filter((width, height): (u32, u32), yuv: Option<YuvFormat>) -> String {
+	let scale = format!("scale={width}:{height}:flags=bilinear");
+	let Some(format) = yuv else {
+		return format!("{scale},format=rgba");
+	};
+	let matrix = match format.matrix {
+		YuvMatrix::Bt601 => "bt601",
+		YuvMatrix::Bt709 => "bt709",
+		YuvMatrix::Bt2020 => "bt2020",
+	};
+	let range = if format.full_range { "pc" } else { "tv" };
+	let chroma = match format.chroma {
+		Chroma::C420 => "420",
+		Chroma::C422 => "422",
+		Chroma::C444 => "444",
+	};
+	let depth = match format.depth {
+		0..=8 => String::new(),
+		depth => format!("{depth}le"),
+	};
+	format!("{scale}:out_color_matrix={matrix}:out_range={range},format=yuv{chroma}p{depth}")
 }
 
 #[cfg(test)]

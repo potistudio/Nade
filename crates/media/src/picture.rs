@@ -4,6 +4,8 @@ use half::f16;
 use image::RgbaImage;
 use rayon::prelude::*;
 
+use crate::YuvPicture;
+
 /// A decoded still or frame.
 ///
 /// Premultiplied once read (see [`crate::MediaCache`]); straight when the
@@ -17,6 +19,8 @@ pub enum Picture {
 	Srgb8(RgbaImage),
 	/// Premultiplied scene-linear light.
 	Linear(LinearImage),
+	/// A video frame still in the YUV it was decoded to.
+	Yuv(YuvPicture),
 }
 
 impl Picture {
@@ -32,6 +36,7 @@ impl Picture {
 		match self {
 			Self::Srgb8(image) => image.dimensions(),
 			Self::Linear(image) => (image.width, image.height),
+			Self::Yuv(frame) => (frame.width(), frame.height()),
 		}
 	}
 
@@ -40,6 +45,7 @@ impl Picture {
 		match self {
 			Self::Srgb8(image) => image.as_raw().len(),
 			Self::Linear(image) => std::mem::size_of_val(image.pixels.as_slice()),
+			Self::Yuv(frame) => frame.bytes().len(),
 		}
 	}
 
@@ -51,6 +57,7 @@ impl Picture {
 				image.get_pixel(x, y).0,
 			),
 			Self::Linear(image) => image.texel(x, y),
+			Self::Yuv(frame) => frame.rgb().linear_pixel(x, y),
 		}
 	}
 
@@ -72,6 +79,7 @@ impl Picture {
 				Self::Srgb8(RgbaImage::from_raw(width, height, bytes).expect("one pixel per block"))
 			}
 			Self::Linear(image) => Self::Linear(image.half_size()),
+			Self::Yuv(frame) => frame.rgb().half_size(),
 		}
 	}
 }

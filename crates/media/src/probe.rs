@@ -1,7 +1,7 @@
 //! Reading stream facts from media files.
 
 use anyhow::{Context, Result, bail};
-use nade_core::MediaInfo;
+use nade_core::{Chroma, MediaInfo, YuvFormat, YuvMatrix};
 use std::path::Path;
 use std::process::Command;
 
@@ -32,7 +32,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 			"-v",
 			"error",
 			"-show_entries",
-			"stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,duration:stream_disposition=attached_pic:format=duration",
+			"stream=codec_type,codec_name,pix_fmt,color_space,color_range,width,height,avg_frame_rate,duration:stream_disposition=attached_pic:format=duration",
 			"-of",
 			"compact",
 		])
@@ -50,6 +50,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 	// HEVC のアルファは別レイヤーに入り、ストリームの画素形式には現れないことがある
 	if info.opaque && codec.as_deref() == Some("hevc") {
 		info.opaque = decodes_opaque(path);
+		info.yuv = info.yuv.filter(|_| info.opaque);
 	}
 	Ok(info)
 }
@@ -81,6 +82,50 @@ fn lacks_alpha(format: &str) -> bool {
 	.any(|family| format.starts_with(family))
 }
 
+/// Planes that hold pictures of FFmpeg's pixel format `format` as they are.
+/// `None` for formats better taken as RGB: those with alpha, RGB ones and
+/// rare ones.
+fn yuv_format(format: &str, matrix: Option<&str>, range: Option<&str>) -> Option<YuvFormat> {
+	let matrix = match matrix {
+		// 書かれていなければ FFmpeg は BT.601 とみなす
+		None | Some("unknown" | "N/A" | "smpte170m" | "bt470bg") => YuvMatrix::Bt601,
+		Some("bt709") => YuvMatrix::Bt709,
+		Some("bt2020nc") => YuvMatrix::Bt2020,
+		Some(_) => return None,
+	};
+	let name = format.trim_end_matches("le").trim_end_matches("be");
+	let (chroma, depth) = match name {
+		"nv12" | "nv21" => ("420", "8"),
+		"nv16" | "yuyv422" | "uyvy422" => ("422", "8"),
+		"nv24" => ("444", "8"),
+		_ => {
+			let planar = name.strip_prefix("yuvj").or(name.strip_prefix("yuv"));
+			match (planar, name.strip_prefix('p')) {
+				(Some(planar), _) => planar.split_once('p')?,
+				(None, Some(packed)) => (packed.get(..1)?, packed.get(1..)?),
+				(None, None) => return None,
+			}
+		}
+	};
+	Some(YuvFormat {
+		chroma: match chroma {
+			"420" | "0" => Chroma::C420,
+			"422" | "2" => Chroma::C422,
+			"444" | "4" => Chroma::C444,
+			_ => return None,
+		},
+		depth: match depth {
+			"" | "8" => 8,
+			"9" | "10" => 10,
+			"12" => 12,
+			"14" | "16" => 16,
+			_ => return None,
+		},
+		matrix,
+		full_range: name.starts_with("yuvj") || range == Some("pc"),
+	})
+}
+
 /// Parse `ffprobe -of compact` output: the facts and the video's codec.
 fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
 	let mut info = MediaInfo::default();
@@ -106,6 +151,9 @@ fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
 					info.height = get("height").and_then(|value| value.parse().ok()).unwrap_or(0);
 					info.fps = get("avg_frame_rate").and_then(parse_rate);
 					info.opaque = get("pix_fmt").is_some_and(lacks_alpha);
+					info.yuv = get("pix_fmt")
+						.filter(|_| info.opaque)
+						.and_then(|format| yuv_format(format, get("color_space"), get("color_range")));
 					codec = get("codec_name").map(str::to_owned);
 					stream_duration = get("duration").and_then(|value| value.parse().ok());
 				}
@@ -204,6 +252,41 @@ mod tests {
 		] {
 			assert!(!lacks_alpha(format), "{format}");
 		}
+	}
+
+	#[test]
+	fn planes_are_taken_where_they_hold_the_picture() {
+		let layout =
+			|format| yuv_format(format, Some("bt709"), Some("tv")).map(|yuv| (yuv.chroma, yuv.depth, yuv.full_range));
+		for (format, expected) in [
+			("yuv420p", (Chroma::C420, 8, false)),
+			("yuvj422p", (Chroma::C422, 8, true)),
+			("nv12", (Chroma::C420, 8, false)),
+			("p010le", (Chroma::C420, 10, false)),
+			("p416le", (Chroma::C444, 16, false)),
+			("yuv422p10le", (Chroma::C422, 10, false)),
+			("yuv444p12be", (Chroma::C444, 12, false)),
+		] {
+			assert_eq!(layout(format), Some(expected), "{format}");
+		}
+		for format in [
+			"yuva420p",
+			"gbrp",
+			"rgb24",
+			"gray",
+			"yuv440p",
+			"yuv411p",
+			"yuv444p10msble",
+			"pal8",
+			"",
+		] {
+			assert_eq!(layout(format), None, "{format}");
+		}
+		let matrix = |matrix| yuv_format("yuv420p", matrix, None).map(|yuv| yuv.matrix);
+		assert_eq!(matrix(None), Some(YuvMatrix::Bt601));
+		assert_eq!(matrix(Some("unknown")), Some(YuvMatrix::Bt601));
+		assert_eq!(matrix(Some("bt2020nc")), Some(YuvMatrix::Bt2020));
+		assert_eq!(matrix(Some("ictcp")), None);
 	}
 
 	#[test]

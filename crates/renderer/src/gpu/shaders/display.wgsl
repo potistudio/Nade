@@ -1,5 +1,5 @@
-// The finished frame through the view transform, flattened over black, as
-// 8-bit sRGB (see `nade_color`).
+// View transforms (see `nade_color`), and the finished frame through one,
+// flattened over black, as 8-bit sRGB.
 //
 // Parameters: [0] program, gain, log range; [1] table sizes and look;
 // [2] look numbers; [3..18] the five AgX matrices, by rows.
@@ -107,10 +107,9 @@ fn agx(light: vec3<f32>) -> vec3<f32> {
 	return linear_to_srgb(power(table(0u, base_size, coordinates), 2.4));
 }
 
-@fragment
-fn fs_display(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-	// Premultiplied, so light over black is the color itself.
-	let light = pixel_at(position).rgb * params.v[0].y;
+/// sRGB code values (`0..=1`) scene-linear light is shown as.
+fn display_code(linear: vec3<f32>) -> vec3<f32> {
+	let light = linear * params.v[0].y;
 	let program = params.v[0].x;
 	var code: vec3<f32>;
 	if (program == STANDARD) {
@@ -120,5 +119,12 @@ fn fs_display(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
 	} else {
 		code = agx(light);
 	}
-	return vec4<f32>(floor(clamp(code, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + 0.5) / 255.0, 1.0);
+	return clamp(code, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_display(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+	// Premultiplied, so light over black is the color itself.
+	let code = display_code(pixel_at(position).rgb);
+	return vec4<f32>(floor(code * 255.0 + 0.5) / 255.0, 1.0);
 }

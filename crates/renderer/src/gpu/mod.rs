@@ -7,6 +7,7 @@
 
 mod display;
 mod effects;
+mod footage;
 mod pipelines;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -203,6 +204,7 @@ impl GpuBackend {
 		if std::mem::take(&mut self.too_large) {
 			// 途中まで記録した分は捨てる
 			self.encoder = None;
+			self.uploads.abandon_frame();
 			self.pool.recycle(canvas);
 			self.end_frame();
 			return None;
@@ -356,10 +358,19 @@ impl Backend for GpuBackend {
 			self.too_large = true;
 			return;
 		}
-		let view = self.uploads.picture(&self.context, &mut self.pool, picture);
+		if let Picture::Yuv(frame) = &**picture
+			&& !self.fits(width, frame.packed_rows())
+		{
+			// 平面を並べたテクスチャが上限を超える大きさは、RGB にしてから渡す
+			return self.draw_picture(canvas, frame.rgb(), size, paint);
+		}
+		let view = match self.uploads.known(picture) {
+			Some(view) => view,
+			None => self.load_picture(picture),
+		};
 		let encoding = match **picture {
 			Picture::Srgb8(_) => SRGB8,
-			Picture::Linear(_) => LINEAR,
+			Picture::Linear(_) | Picture::Yuv(_) => LINEAR,
 		};
 		let ink = Ink {
 			entry: "fs_picture",

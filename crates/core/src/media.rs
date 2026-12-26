@@ -20,6 +20,87 @@ pub struct MediaInfo {
 	/// else, projects saved before this was probed included.
 	#[serde(default)]
 	pub opaque: bool,
+	/// How the video stores its pictures, where they can be taken as they
+	/// are (opaque, in a common YUV format).
+	#[serde(default)]
+	pub yuv: Option<YuvFormat>,
+}
+
+/// How the planes of a YUV video are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct YuvFormat {
+	pub chroma: Chroma,
+	/// Bits per sample: 8, 10, 12 or 16.
+	pub depth: u8,
+	pub matrix: YuvMatrix,
+	/// Codes span the whole range, instead of 16–235 (240 for color).
+	pub full_range: bool,
+}
+
+/// Resolution of the two color planes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Chroma {
+	/// Half the columns and rows.
+	C420,
+	/// Half the columns.
+	C422,
+	/// Every pixel.
+	C444,
+}
+
+/// Weights that made Y, U and V out of RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum YuvMatrix {
+	Bt601,
+	Bt709,
+	/// Non-constant luminance.
+	Bt2020,
+}
+
+impl Chroma {
+	/// Columns and rows of pixels per color sample.
+	pub fn step(self) -> [u32; 2] {
+		match self {
+			Self::C420 => [2, 2],
+			Self::C422 => [2, 1],
+			Self::C444 => [1, 1],
+		}
+	}
+}
+
+impl YuvFormat {
+	pub fn sample_bytes(&self) -> usize {
+		if self.depth > 8 { 2 } else { 1 }
+	}
+
+	/// Y, U and V codes → encoded RGB (`0..=1`): for each channel, what the
+	/// three codes are multiplied with and what is added.
+	pub fn to_rgb(&self) -> [[f32; 4]; 3] {
+		let (red, blue) = match self.matrix {
+			YuvMatrix::Bt601 => (0.299, 0.114),
+			YuvMatrix::Bt709 => (0.2126, 0.0722),
+			YuvMatrix::Bt2020 => (0.2627, 0.0593),
+		};
+		let green = 1.0 - red - blue;
+		// 8 ビットのコード値で決められた範囲を、深さに合わせて広げる
+		let codes = f64::from(1u32 << self.depth);
+		let unit = codes / 256.0;
+		let (black, luma, chroma) = if self.full_range {
+			(0.0, 1.0 / (codes - 1.0), 1.0 / (codes - 1.0))
+		} else {
+			(16.0 * unit, 1.0 / (219.0 * unit), 1.0 / (224.0 * unit))
+		};
+		let middle = codes / 2.0;
+		let row = |u: f64, v: f64| {
+			let (u, v) = (u * chroma, v * chroma);
+			[luma, u, v, -black * luma - middle * (u + v)].map(|value| value as f32)
+		};
+		[
+			row(0.0, 2.0 * (1.0 - red)),
+			row(-2.0 * blue * (1.0 - blue) / green, -2.0 * red * (1.0 - red) / green),
+			row(2.0 * (1.0 - blue), 0.0),
+		]
+	}
 }
 
 impl MediaInfo {

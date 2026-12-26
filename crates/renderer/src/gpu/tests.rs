@@ -2,12 +2,13 @@
 //! without looking.)
 
 use image::{Rgba, RgbaImage};
-use nade_core::color::{ColorView, Look, ViewTransform};
+use nade_core::color::{ColorView, InputColor, InputColorSpace, Look, ViewTransform};
 use nade_core::{Affine, BlendMode};
 use nade_domain::{EffectKind, LayerEffect};
 use nade_gpu::GpuContext;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{Compositor, LayerKind, Scene, SceneLayer};
 
@@ -219,4 +220,112 @@ fn oversized_frames_fall_back_to_the_cpu() {
 	let outer = scene(vec![SceneLayer::new(turned(), 1.0, BlendMode::Normal, nested)]);
 	assert_eq!(compositor.render(&outer), Compositor::on_cpu().render(&outer));
 	assert!(compositor.uses_gpu(), "it is no error");
+}
+
+/// A short clip with fine color detail, stored as `format`. `None` without
+/// FFmpeg.
+fn clip(format: &str, codec: &str, size: &str) -> Option<PathBuf> {
+	// 同時に走るテストが同じファイルを書かないように、1 本ごとに名前を変える
+	static CLIPS: AtomicU32 = AtomicU32::new(0);
+	let (process, number) = (std::process::id(), CLIPS.fetch_add(1, Ordering::Relaxed));
+	let path = std::env::temp_dir().join(format!("nade-gpu-clip-{process}-{number}.mkv"));
+	let status = std::process::Command::new(nade_media::ffmpeg_path())
+		.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+		.arg(format!(
+			"testsrc2=s={size}:r=10:d=1,scale=out_color_matrix=bt709,format={format}"
+		))
+		.args(["-c:v", codec])
+		.arg(&path)
+		.status()
+		.ok()?;
+	status.success().then_some(path)
+}
+
+fn video(path: &std::path::Path, color: InputColor) -> SceneLayer {
+	let kind = LayerKind::Video {
+		path: path.to_path_buf(),
+		key: 0,
+		info: nade_media::probe(path).unwrap(),
+		color,
+		source_time: 0.35,
+	};
+	SceneLayer::new(turned(), 1.0, BlendMode::Normal, kind)
+}
+
+#[test]
+fn video_formats_match() {
+	for (format, codec, size) in [
+		("yuv420p", "ffv1", "128x72"),
+		("yuv420p", "ffv1", "127x71"),
+		("yuv422p", "ffv1", "127x72"),
+		("yuvj420p", "mjpeg", "128x72"),
+		("yuv420p10le", "ffv1", "127x71"),
+		("yuv422p10le", "ffv1", "128x72"),
+		("yuv444p12le", "ffv1", "128x72"),
+	] {
+		let Some(path) = clip(format, codec, size) else { return };
+		assert!(nade_media::probe(&path).unwrap().yuv.is_some(), "{format}");
+		let scene = scene(vec![video(&path, InputColor::default())]);
+		let expected = Compositor::on_cpu().render(&scene);
+		assert_same(&scene, &expected, 2);
+	}
+}
+
+#[test]
+fn video_input_colors_match() {
+	let Some(path) = clip("yuv420p", "ffv1", "128x72") else {
+		return;
+	};
+	let spaces = InputColorSpace::ALL.map(|space| (space, None));
+	let views = ViewTransform::ALL.into_iter().flat_map(|transform| {
+		transform.looks().iter().map(move |look| {
+			let view = ColorView {
+				transform,
+				look: *look,
+				exposure: 0.7,
+			};
+			(InputColorSpace::DisplayP3, Some(view))
+		})
+	});
+	for (space, view) in spaces.into_iter().chain(views) {
+		let color = InputColor {
+			space,
+			view,
+			..InputColor::default()
+		};
+		let scene = scene(vec![video(&path, color)]);
+		let expected = Compositor::on_cpu().render(&scene);
+		if let Some((largest, mean, _)) = difference(&scene, &expected, 2) {
+			assert!(largest <= 2, "{space:?} {view:?}: off by {largest} (mean {mean:.3})");
+		}
+	}
+}
+
+/// A paused video stays on the GPU, but not one from a frame that was given
+/// up before it was drawn.
+#[test]
+fn paused_video_survives_abandoned_frames() {
+	let Some(context) = gpu() else { return };
+	let Some(path) = clip("yuv420p", "ffv1", "126x70") else {
+		return;
+	};
+	let mut compositor = Compositor::on_gpu(context);
+	let shown = scene(vec![video(&path, InputColor::default())]);
+	let expected = Compositor::on_cpu().render(&shown);
+	let mut wide = scene(Vec::new());
+	wide.width = 9000;
+	let nested = LayerKind::Nested {
+		scene: Box::new(wide),
+		size: [200.0, 4.0],
+	};
+	let mut given_up = shown.clone();
+	given_up
+		.layers
+		.push(SceneLayer::new(turned(), 1.0, BlendMode::Normal, nested));
+	for scene in [&given_up, &shown, &shown] {
+		let image = compositor.render(scene);
+		let worst = image.iter().zip(expected.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+		assert!(std::ptr::eq(scene, &given_up) || worst <= Some(2), "off by {worst:?}");
+	}
+	assert!(compositor.uses_gpu());
 }

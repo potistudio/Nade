@@ -21,6 +21,7 @@ mod revision;
 mod sequence;
 mod tools;
 mod video;
+mod yuv;
 
 pub use cache::{MediaCache, mip_level};
 pub use decode::{decode_still, decodes_as_float};
@@ -33,3 +34,4 @@ pub use sequence::{
 };
 pub use tools::{ffmpeg_path, ffprobe_path};
 pub use video::VideoDecoder;
+pub use yuv::YuvPicture;

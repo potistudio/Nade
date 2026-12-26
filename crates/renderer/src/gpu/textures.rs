@@ -1,6 +1,5 @@
 //! Textures kept between frames.
 
-use half::slice::HalfFloatSliceExt;
 use nade_gpu::GpuContext;
 use nade_media::Picture;
 use std::collections::HashMap;
@@ -10,7 +9,7 @@ use super::extent;
 
 /// Surfaces and float footage.
 pub(super) const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(super) const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Frames an unused texture is kept for.
 const IDLE_FRAMES: u64 = 8;
@@ -108,6 +107,8 @@ struct Upload {
 	picture: Weak<Picture>,
 	surface: GpuSurface,
 	last_used: u64,
+	/// The frame whose passes draw the picture, if it is not just copied.
+	drawn_in: Option<u64>,
 }
 
 /// Pictures copied to the GPU.
@@ -122,27 +123,50 @@ pub(super) struct Uploads {
 }
 
 impl Uploads {
-	/// Texture of a decoded picture, copied when it is first drawn.
-	pub fn picture(&mut self, context: &GpuContext, pool: &mut Pool, picture: &Arc<Picture>) -> wgpu::TextureView {
-		let upload = self.pictures.entry(Arc::as_ptr(picture) as usize).or_insert_with(|| {
-			let (width, height) = picture.dimensions();
-			let (format, bytes): (_, &[u8]) = match &**picture {
-				Picture::Srgb8(image) => (PICTURE_FORMAT, image.as_raw()),
-				Picture::Linear(image) => (
-					SURFACE_FORMAT,
-					bytemuck::cast_slice(image.pixels().as_flattened().reinterpret_cast()),
-				),
-			};
-			let surface = pool.upload(&context.device, format, width, height);
-			write(context, &surface, bytes);
-			Upload {
-				picture: Arc::downgrade(picture),
-				surface,
-				last_used: 0,
-			}
-		});
+	/// Texture of a picture that is on the GPU already.
+	pub fn known(&mut self, picture: &Arc<Picture>) -> Option<wgpu::TextureView> {
+		let upload = self.pictures.get_mut(&(Arc::as_ptr(picture) as usize))?;
 		upload.last_used = self.frame;
-		upload.surface.view.clone()
+		Some(upload.surface.view.clone())
+	}
+
+	/// Copies the pixels of a decoded picture to the GPU.
+	pub fn copy(
+		&mut self,
+		context: &GpuContext,
+		pool: &mut Pool,
+		picture: &Arc<Picture>,
+		format: wgpu::TextureFormat,
+		bytes: &[u8],
+	) -> wgpu::TextureView {
+		let (width, height) = picture.dimensions();
+		let surface = pool.upload(&context.device, format, width, height);
+		write(context, &surface, bytes);
+		self.keep(picture, surface, None)
+	}
+
+	/// Keeps the surface the passes of this frame draw `picture` on.
+	pub fn keep_drawn(&mut self, picture: &Arc<Picture>, surface: GpuSurface) -> wgpu::TextureView {
+		self.keep(picture, surface, Some(self.frame))
+	}
+
+	fn keep(&mut self, picture: &Arc<Picture>, surface: GpuSurface, drawn_in: Option<u64>) -> wgpu::TextureView {
+		let view = surface.view.clone();
+		let upload = Upload {
+			picture: Arc::downgrade(picture),
+			surface,
+			last_used: self.frame,
+			drawn_in,
+		};
+		self.pictures.insert(Arc::as_ptr(picture) as usize, upload);
+		view
+	}
+
+	/// The passes recorded for this frame never run: forgets what they were
+	/// to draw.
+	pub fn abandon_frame(&mut self) {
+		let frame = self.frame;
+		self.pictures.retain(|_, upload| upload.drawn_in != Some(frame));
 	}
 
 	/// Texture of pixels drawn in this frame only.

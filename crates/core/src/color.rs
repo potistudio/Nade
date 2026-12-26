@@ -452,6 +452,15 @@ impl InputColorSpace {
 			Self::Aces2065 => apply(&AP0_TO_REC709, rgb),
 		}
 	}
+
+	/// [`Self::to_linear_rec709`] as data: whether the sRGB curve is taken
+	/// off first, then the matrix (by rows).
+	pub fn rec709_program(self) -> (bool, [[f32; 3]; 3]) {
+		// 0 と 1 はカーブで動かないので、原色の行き先がそのまま行列の列になる
+		let columns = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| self.to_linear_rec709(axis));
+		let rows = [0, 1, 2].map(|row| columns.map(|column| column[row]));
+		(matches!(self, Self::Srgb | Self::DisplayP3), rows)
+	}
 }
 
 impl std::fmt::Display for InputColorSpace {

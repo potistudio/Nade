@@ -8,7 +8,7 @@ use super::Inputs;
 use super::textures::SURFACE_FORMAT;
 
 /// Rows of `Params` in `common.wgsl`.
-const PARAM_ROWS: usize = 24;
+const PARAM_ROWS: usize = 26;
 
 /// What a pass does with the pixels already on its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +43,7 @@ impl Pipelines {
 			include_str!("shaders/composite.wgsl"),
 			include_str!("shaders/effects.wgsl"),
 			include_str!("shaders/display.wgsl"),
+			include_str!("shaders/footage.wgsl"),
 		);
 		let shader = |label, source: &'static str| {
 			device.create_shader_module(wgpu::ShaderModuleDescriptor {

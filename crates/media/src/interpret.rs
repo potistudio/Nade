@@ -15,6 +15,9 @@ use crate::{LinearImage, Picture};
 /// footage stays 8-bit.
 pub(crate) fn interpret(mut picture: Picture, color: &InputColor, exr_layer: Option<&str>) -> Picture {
 	let (alpha, space, view) = resolve(&picture, color, exr_layer);
+	if let Picture::Yuv(frame) = &picture {
+		return Picture::Yuv(frame.read_as(space, view));
+	}
 	if keeps_color(&picture, space, view) {
 		apply_alpha(&mut picture, alpha);
 		return picture;
@@ -26,6 +29,7 @@ pub(crate) fn interpret(mut picture: Picture, color: &InputColor, exr_layer: Opt
 		let value = match &picture {
 			Picture::Srgb8(image) => image.get_pixel(x, y).0.map(|byte| f32::from(byte) / 255.0),
 			Picture::Linear(image) => image.texel(x, y),
+			Picture::Yuv(_) => unreachable!("read as it is above"),
 		};
 		convert(value, alpha, space, display.as_ref())
 	});
@@ -58,7 +62,7 @@ fn resolve(
 fn keeps_color(picture: &Picture, space: InputColorSpace, view: Option<ColorView>) -> bool {
 	view.is_none()
 		&& match picture {
-			Picture::Srgb8(_) => space == InputColorSpace::Srgb,
+			Picture::Srgb8(_) | Picture::Yuv(_) => space == InputColorSpace::Srgb,
 			Picture::Linear(_) => space.is_identity(),
 		}
 }
@@ -67,13 +71,14 @@ fn is_opaque(picture: &Picture) -> bool {
 	match picture {
 		Picture::Srgb8(image) => image.pixels().all(|pixel| pixel[3] == u8::MAX),
 		Picture::Linear(image) => image.pixels().iter().all(|pixel| pixel[3] == f16::ONE),
+		Picture::Yuv(_) => true,
 	}
 }
 
 /// Alpha stored as `alpha` → premultiplied, in place.
 fn apply_alpha(picture: &mut Picture, alpha: AlphaMode) {
 	match (picture, alpha) {
-		(_, AlphaMode::Premultiplied | AlphaMode::Auto) => {}
+		(_, AlphaMode::Premultiplied | AlphaMode::Auto) | (Picture::Yuv(_), _) => {}
 		(Picture::Srgb8(image), AlphaMode::Straight) => crate::decode::premultiply(image),
 		(Picture::Srgb8(image), AlphaMode::Ignore) => {
 			for pixel in image.pixels_mut() {
@@ -99,7 +104,7 @@ fn apply_alpha(picture: &mut Picture, alpha: AlphaMode) {
 /// One pixel value in `space`, its alpha stored as `alpha` → premultiplied
 /// working light, through the input view when there is one.
 #[inline]
-fn convert(
+pub(crate) fn convert(
 	[r, g, b, a]: [f32; 4],
 	alpha: AlphaMode,
 	space: InputColorSpace,

@@ -2,7 +2,7 @@
 //! decoders.
 
 use nade_core::color::{InputColor, InputColorKey};
-use nade_core::{ImageSequence, MediaInfo};
+use nade_core::{Chroma, ImageSequence, MediaInfo, YuvFormat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +41,8 @@ fn level_size(width: u32, height: u32, level: u32) -> (u32, u32) {
 struct VideoSlot {
 	decoder: VideoDecoder,
 	level: u32,
+	/// Planes the decoder was asked for.
+	yuv: Option<YuvFormat>,
 	/// Revision of the file the decoder reads.
 	revision: u64,
 	last_used: u64,
@@ -162,6 +164,14 @@ impl MediaCache {
 			return None;
 		}
 		let level = mip_level(scale);
+		// 縮めた絵は色差も同じ大きさで受け取る（元の色差の細かさが残る）
+		let yuv = info.yuv.map(|format| match level {
+			0 => format,
+			_ => YuvFormat {
+				chroma: Chroma::C444,
+				..format
+			},
+		});
 		let renders = self.renders;
 		let decoder = || {
 			let revision = crate::revision::note_read(path);
@@ -170,7 +180,8 @@ impl MediaCache {
 				info.fps.unwrap_or(30.0),
 				info.duration,
 				level_size(info.width, info.height, level),
-			);
+			)
+			.with_yuv(yuv);
 			(decoder, revision)
 		};
 		let slot = self.videos.entry((path.to_path_buf(), key)).or_insert_with(|| {
@@ -178,15 +189,17 @@ impl MediaCache {
 			VideoSlot {
 				decoder,
 				level,
+				yuv,
 				revision,
 				last_used: renders,
 				interpreted: None,
 			}
 		});
-		// 解像度が変わったか、ファイルが書き換わったら開き直す
-		if slot.level != level || slot.revision != crate::revision::revision(path) {
+		// 解像度や画素形式が変わったか、ファイルが書き換わったら開き直す
+		if slot.level != level || slot.yuv != yuv || slot.revision != crate::revision::revision(path) {
 			(slot.decoder, slot.revision) = decoder();
 			slot.level = level;
+			slot.yuv = yuv;
 			slot.interpreted = None;
 		}
 		slot.last_used = renders;
@@ -420,19 +433,23 @@ mod tests {
 		let mut cache = MediaCache::new();
 		let mut pixel = |path: &Path, info: &MediaInfo| {
 			let picture = cache.video_frame(path, 1, info, &color, 0.0, 1.0).unwrap();
-			let Picture::Srgb8(image) = &*picture else {
-				panic!("video frames are 8-bit sRGB");
+			let rgb = match &*picture {
+				Picture::Yuv(frame) => frame.rgb(),
+				_ => &picture,
+			};
+			let Picture::Srgb8(image) = &**rgb else {
+				panic!("video read as sRGB stays 8-bit");
 			};
 			image.get_pixel(32, 18).0
 		};
 
 		let solid_info = crate::probe(&solid).unwrap();
-		assert!(solid_info.opaque);
+		assert!(solid_info.opaque && solid_info.yuv.is_some());
 		let [red, .., alpha] = pixel(&solid, &solid_info);
 		assert!(red > 245 && alpha == 255, "red {red}, alpha {alpha}");
 
 		let clear_info = crate::probe(&clear).unwrap();
-		assert!(!clear_info.opaque);
+		assert!(!clear_info.opaque && clear_info.yuv.is_none());
 		// ファイルが差し替わり、事実があとから届いたとき: 止まっているフレームも読み直す
 		let stale = MediaInfo {
 			opaque: true,

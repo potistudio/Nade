@@ -1247,6 +1247,7 @@ mod tests {
 			has_video,
 			has_audio: true,
 			opaque: false,
+			yuv: None,
 		};
 		let layer = project
 			.composition_mut(&comp)
@@ -1293,6 +1294,7 @@ mod tests {
 			has_video: true,
 			has_audio: false,
 			opaque: false,
+			yuv: None,
 		};
 		project.asset_mut(asset).unwrap().media_info = Some(info(64, 10.0));
 		let media = |path: &str| MediaSource {

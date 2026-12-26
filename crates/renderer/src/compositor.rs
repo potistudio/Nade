@@ -474,6 +474,7 @@ pub(crate) fn draw_picture(canvas: &mut Surface, picture: &Picture, size: [f32; 
 				image.texel(x, y)
 			});
 		}
+		Picture::Yuv(frame) => draw_picture(canvas, frame.rgb(), size, paint),
 	}
 }
 
