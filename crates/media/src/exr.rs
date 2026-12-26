@@ -7,7 +7,12 @@
 //! plain `R`/`G`/`B`); one of them is shown and only its blocks are decoded.
 
 use anyhow::{Context, Result};
+use exr::block::chunk::TileCoordinates;
+use exr::block::{BlockIndex, UncompressedBlock};
+use exr::image::read::image::{LayersReader, ReadLayers};
+use exr::image::read::layers::{ChannelsReader, ReadChannels};
 use exr::meta::MetaData;
+use exr::meta::header::Header;
 use exr::prelude::*;
 use std::path::Path;
 
@@ -77,6 +82,24 @@ fn passes_of(meta: &MetaData) -> Vec<Pass> {
 			passes.push(Pass { part, prefix, channels });
 		}
 	}
+	// 別々のパートに同じ名前のチャンネル（どれも素の RGBA など）があれば、パートの名前で分ける
+	let names: Vec<String> = passes.iter().map(|pass| pass.prefix.clone()).collect();
+	for pass in &mut passes {
+		if names.iter().filter(|name| **name == pass.prefix).count() < 2 {
+			continue;
+		}
+		let part = meta.headers[pass.part]
+			.own_attributes
+			.layer_name
+			.as_ref()
+			.map(ToString::to_string)
+			.unwrap_or_else(|| format!("Part {}", pass.part + 1));
+		pass.prefix = if pass.prefix.is_empty() {
+			part
+		} else {
+			format!("{part}.{}", pass.prefix)
+		};
+	}
 	passes
 }
 
@@ -106,13 +129,15 @@ fn pass(meta: &MetaData, wanted: Option<&str>) -> Option<Pass> {
 }
 
 /// Passes a multi-layer render can show (`Beauty.Combined`, `Beauty.Depth`,
-/// …), in file order. Empty when the file holds a single picture.
+/// …), in file order. Empty when the file holds a single plain picture; a
+/// single named pass is listed, so that a data pass (a depth-only render)
+/// is read as one.
 pub fn passes(path: &Path) -> Result<Vec<String>> {
 	let passes = passes_of(&read_meta(path)?);
-	Ok(if passes.len() < 2 {
-		Vec::new()
-	} else {
-		passes.into_iter().map(|pass| pass.prefix).collect()
+	Ok(match passes.as_slice() {
+		[] => Vec::new(),
+		[only] if only.prefix.is_empty() => Vec::new(),
+		_ => passes.into_iter().map(|pass| pass.prefix).collect(),
 	})
 }
 
@@ -120,12 +145,56 @@ fn read_meta(path: &Path) -> Result<MetaData> {
 	MetaData::read_from_file(path, false).with_context(|| format!("reading OpenEXR header of {}", path.display()))
 }
 
-/// Size of the display window of the file.
+/// Size of the display window of the part shown by default.
 pub(crate) fn dimensions(path: &Path) -> Result<(u32, u32)> {
 	let meta = read_meta(path)?;
-	let header = meta.headers.first().context("OpenEXR file has no parts")?;
+	let part = pass(&meta, None).map_or(0, |pass| pass.part);
+	let header = meta.headers.get(part).context("OpenEXR file has no parts")?;
 	let size = header.shared_attributes.display_window.size;
 	Ok((size.width() as u32, size.height() as u32))
+}
+
+/// Reads the channels of one part (header) of the file, whichever others
+/// hold the same channel names.
+struct ReadPart<C> {
+	channels: C,
+	part: usize,
+}
+
+struct PartReader<R> {
+	reader: R,
+	part: usize,
+}
+
+impl<'s, C: ReadChannels<'s>> ReadLayers<'s> for ReadPart<C> {
+	type Layers = <C::Reader as ChannelsReader>::Channels;
+	type Reader = PartReader<C::Reader>;
+
+	fn create_layers_reader(&'s self, headers: &[Header]) -> exr::error::Result<Self::Reader> {
+		let header = headers
+			.get(self.part)
+			.ok_or_else(|| exr::error::Error::NotSupported("missing part".into()))?;
+		Ok(PartReader {
+			reader: self.channels.create_channels_reader(header)?,
+			part: self.part,
+		})
+	}
+}
+
+impl<R: ChannelsReader> LayersReader for PartReader<R> {
+	type Layers = R::Channels;
+
+	fn filter_block(&self, _: &MetaData, tile: TileCoordinates, block: BlockIndex) -> bool {
+		block.layer == self.part && self.reader.filter_block(tile)
+	}
+
+	fn read_block(&mut self, headers: &[Header], block: UncompressedBlock) -> exr::error::UnitResult {
+		self.reader.read_block(&headers[self.part], block)
+	}
+
+	fn into_layers(self) -> Self::Layers {
+		self.reader.into_channels()
+	}
 }
 
 /// Premultiplied scene-linear picture of the pass `wanted` (the default one when
@@ -150,6 +219,19 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 	};
 	// 読み込み先はディスプレイウィンドウの大きさで用意する（チャンネルの型はパスごとに異なる）
 	let (canvas_width, canvas_height) = (width as u32, height as u32);
+	// パスのパートだけを読む（同じチャンネル名のパートが他にあっても）
+	let part = pass.part;
+	macro_rules! read_part {
+		($reader:expr) => {
+			ReadPart {
+				channels: $reader,
+				part,
+			}
+			.all_attributes()
+			.from_file(path)
+			.map(|image| image.layer_data.pixels)
+		};
+	}
 
 	let picture = match &pass.channels {
 		Channels::Color { rgb: [r, g, b], alpha } => {
@@ -162,44 +244,31 @@ pub(crate) fn decode(path: &Path, wanted: Option<&str>) -> Result<Picture> {
 				.required(b.as_str());
 			// アルファの無いパスは不透明
 			match alpha {
-				Some(alpha) => reader
-					.required(alpha.as_str())
-					.collect_pixels(
-						move |_, _| LinearImage::new(canvas_width, canvas_height),
-						move |picture: &mut LinearImage, position, (r, g, b, a)| place(picture, position, [r, g, b, a]),
-					)
-					.first_valid_layer()
-					.all_attributes()
-					.from_file(path)
-					.map(|image| image.layer_data.channel_data.pixels),
-				None => reader
-					.collect_pixels(
-						move |_, _| LinearImage::new(canvas_width, canvas_height),
-						move |picture: &mut LinearImage, position, (r, g, b): (f32, f32, f32)| {
-							place(picture, position, [r, g, b, 1.0])
-						},
-					)
-					.first_valid_layer()
-					.all_attributes()
-					.from_file(path)
-					.map(|image| image.layer_data.channel_data.pixels),
+				Some(alpha) => read_part!(reader.required(alpha.as_str()).collect_pixels(
+					move |_, _| LinearImage::new(canvas_width, canvas_height),
+					move |picture: &mut LinearImage, position, (r, g, b, a)| place(picture, position, [r, g, b, a]),
+				)),
+				None => read_part!(reader.collect_pixels(
+					move |_, _| LinearImage::new(canvas_width, canvas_height),
+					move |picture: &mut LinearImage, position, (r, g, b): (f32, f32, f32)| {
+						place(picture, position, [r, g, b, 1.0])
+					},
+				)),
 			}
 		}
-		Channels::Gray(name) => read()
-			.no_deep_data()
-			.largest_resolution_level()
-			.specific_channels()
-			.required(name.as_str())
-			.collect_pixels(
-				move |_, _| LinearImage::new(canvas_width, canvas_height),
-				move |picture: &mut LinearImage, position, (value,): (f32,)| {
-					place(picture, position, [value, value, value, 1.0])
-				},
-			)
-			.first_valid_layer()
-			.all_attributes()
-			.from_file(path)
-			.map(|image| image.layer_data.channel_data.pixels),
+		Channels::Gray(name) => read_part!(
+			read()
+				.no_deep_data()
+				.largest_resolution_level()
+				.specific_channels()
+				.required(name.as_str())
+				.collect_pixels(
+					move |_, _| LinearImage::new(canvas_width, canvas_height),
+					move |picture: &mut LinearImage, position, (value,): (f32,)| {
+						place(picture, position, [value, value, value, 1.0])
+					},
+				)
+		),
 	};
 	picture
 		.map(Picture::Linear)
@@ -305,6 +374,36 @@ mod tests {
 		assert_eq!(pixel("Beauty.CryptoObject00"), [0.0, 1.0, 0.0, 0.0]);
 		assert_eq!(pixel("Sky.Environment"), [0.0, 0.0, 1.0, 1.0]);
 		assert!(decode(&path, Some("Birds.Combined")).is_err());
+	}
+
+	/// Parts holding plain channels each are told apart by their part
+	/// name, and a lone named pass is still listed.
+	#[test]
+	fn parts_with_the_same_channels_are_named_by_part() {
+		let path = temp("parts.exr");
+		let parts = vec![
+			part("left", &[("R", 1.0), ("G", 0.0), ("B", 0.0)]),
+			part("right", &[("R", 0.0), ("G", 1.0), ("B", 0.0)]),
+		];
+		Image::from_layers(ImageAttributes::new(IntegerBounds::from_dimensions((4, 2))), parts)
+			.write()
+			.to_file(&path)
+			.unwrap();
+		assert_eq!(passes(&path).unwrap(), ["left", "right"]);
+		assert_eq!(
+			decode(&path, Some("right")).unwrap().linear_pixel(0, 0),
+			[0.0, 1.0, 0.0, 1.0]
+		);
+
+		let depth = temp("depth.exr");
+		Image::from_layers(
+			ImageAttributes::new(IntegerBounds::from_dimensions((4, 2))),
+			vec![part("Beauty.Depth", &[("Beauty.Depth.Z", 3.0)])],
+		)
+		.write()
+		.to_file(&depth)
+		.unwrap();
+		assert_eq!(passes(&depth).unwrap(), ["Beauty.Depth"]);
 	}
 
 	#[test]
