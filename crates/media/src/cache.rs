@@ -44,8 +44,17 @@ struct VideoSlot {
 	/// Revision of the file the decoder reads.
 	revision: u64,
 	last_used: u64,
-	/// Last decoded frame and that frame read as the input color says.
-	interpreted: Option<(Arc<Picture>, InputColorKey, Arc<Picture>)>,
+	interpreted: Option<Interpreted>,
+}
+
+/// The last decoded video frame, read as the input color says.
+struct Interpreted {
+	/// The frame as it was decoded.
+	source: Arc<Picture>,
+	color: InputColorKey,
+	/// Whether the footage was known to have no alpha channel.
+	opaque: bool,
+	picture: Arc<Picture>,
 }
 
 /// Mip chain of a premultiplied still (`None` when the file failed to load),
@@ -184,20 +193,26 @@ impl MediaCache {
 		let frame = slot.decoder.frame_at(source_time)?;
 		// 止まっている間は同じフレームが返るので、解釈し直さない
 		let key = color.key();
-		if let Some((source, known, interpreted)) = &slot.interpreted
-			&& Arc::ptr_eq(source, &frame)
-			&& *known == key
+		if let Some(known) = &slot.interpreted
+			&& Arc::ptr_eq(&known.source, &frame)
+			&& known.color == key
+			&& known.opaque == info.opaque
 		{
-			return Some(Arc::clone(interpreted));
+			return Some(Arc::clone(&known.picture));
 		}
 		// 動画は乗算されていない α で届く。不透明ならそのまま使う
-		let interpreted = if crate::interpret::leaves_alone(&frame, color, None) {
+		let picture = if crate::interpret::leaves_alone(&frame, color, None, info.opaque) {
 			Arc::clone(&frame)
 		} else {
 			Arc::new(crate::interpret::interpret((*frame).clone(), color, None))
 		};
-		slot.interpreted = Some((frame, key, Arc::clone(&interpreted)));
-		Some(interpreted)
+		slot.interpreted = Some(Interpreted {
+			source: frame,
+			color: key,
+			opaque: info.opaque,
+			picture: Arc::clone(&picture),
+		});
+		Some(picture)
 	}
 
 	/// Call once per rendered frame: stops decoders that went unused.
@@ -367,7 +382,7 @@ mod tests {
 			duration: Some(2.0),
 			fps: Some(30.0),
 			has_video: true,
-			has_audio: false,
+			..MediaInfo::default()
 		};
 		let mut cache = MediaCache::new();
 		assert_eq!(
@@ -389,5 +404,45 @@ mod tests {
 			cache.finish_render();
 		}
 		assert!(cache.videos.is_empty());
+	}
+
+	/// Footage without an alpha channel is not searched for transparency;
+	/// footage with one still has it multiplied in.
+	#[test]
+	fn video_alpha_is_read_where_there_is_one() {
+		let (Some(clear), Some(solid)) = (
+			crate::video::tests::red_clip("yuva420p"),
+			crate::video::tests::red_clip("yuv420p"),
+		) else {
+			return;
+		};
+		let color = InputColor::default();
+		let mut cache = MediaCache::new();
+		let mut pixel = |path: &Path, info: &MediaInfo| {
+			let picture = cache.video_frame(path, 1, info, &color, 0.0, 1.0).unwrap();
+			let Picture::Srgb8(image) = &*picture else {
+				panic!("video frames are 8-bit sRGB");
+			};
+			image.get_pixel(32, 18).0
+		};
+
+		let solid_info = crate::probe(&solid).unwrap();
+		assert!(solid_info.opaque);
+		let [red, .., alpha] = pixel(&solid, &solid_info);
+		assert!(red > 245 && alpha == 255, "red {red}, alpha {alpha}");
+
+		let clear_info = crate::probe(&clear).unwrap();
+		assert!(!clear_info.opaque);
+		// ファイルが差し替わり、事実があとから届いたとき: 止まっているフレームも読み直す
+		let stale = MediaInfo {
+			opaque: true,
+			..clear_info
+		};
+		assert!(pixel(&clear, &stale)[0] > 245);
+		let [red, .., alpha] = pixel(&clear, &clear_info);
+		assert!(
+			red.abs_diff(127) <= 3 && alpha.abs_diff(127) <= 2,
+			"red {red}, alpha {alpha}"
+		);
 	}
 }

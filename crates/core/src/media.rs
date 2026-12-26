@@ -16,6 +16,10 @@ pub struct MediaInfo {
 	pub fps: Option<f32>,
 	pub has_video: bool,
 	pub has_audio: bool,
+	/// The video is known to have no alpha channel. `false` for anything
+	/// else, projects saved before this was probed included.
+	#[serde(default)]
+	pub opaque: bool,
 }
 
 impl MediaInfo {

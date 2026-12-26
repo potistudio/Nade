@@ -34,9 +34,11 @@ pub(crate) fn interpret(mut picture: Picture, color: &InputColor, exr_layer: Opt
 
 /// Whether [`interpret`] would give `picture` back as it is: it is in the
 /// working space already, its alpha premultiplied or every pixel opaque.
-pub(crate) fn leaves_alone(picture: &Picture, color: &InputColor, exr_layer: Option<&str>) -> bool {
+/// `opaque` tells that the footage has no alpha channel; without it every
+/// pixel is looked at.
+pub(crate) fn leaves_alone(picture: &Picture, color: &InputColor, exr_layer: Option<&str>, opaque: bool) -> bool {
 	let (alpha, space, view) = resolve(picture, color, exr_layer);
-	keeps_color(picture, space, view) && (alpha == AlphaMode::Premultiplied || is_opaque(picture))
+	keeps_color(picture, space, view) && (alpha == AlphaMode::Premultiplied || opaque || is_opaque(picture))
 }
 
 fn resolve(
@@ -204,19 +206,23 @@ mod tests {
 	fn opaque_or_premultiplied_pictures_are_left_alone() {
 		let straight = InputColor::default();
 		let opaque = Picture::Srgb8(image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 255])));
-		assert!(leaves_alone(&opaque, &straight, None));
+		assert!(leaves_alone(&opaque, &straight, None, false));
 		let half = Picture::Srgb8(image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 128])));
-		assert!(!leaves_alone(&half, &straight, None));
+		assert!(!leaves_alone(&half, &straight, None, false));
+		assert!(
+			leaves_alone(&half, &straight, None, true),
+			"known opaque footage is not looked at"
+		);
 		let premultiplied = InputColor {
 			alpha: AlphaMode::Premultiplied,
 			..InputColor::default()
 		};
-		assert!(leaves_alone(&half, &premultiplied, None));
+		assert!(leaves_alone(&half, &premultiplied, None, false));
 		let as_linear = InputColor {
 			space: InputColorSpace::LinearRec709,
 			..premultiplied
 		};
-		assert!(!leaves_alone(&opaque, &as_linear, None));
+		assert!(!leaves_alone(&opaque, &as_linear, None, true));
 	}
 
 	#[test]

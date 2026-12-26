@@ -191,6 +191,24 @@ pub(crate) mod tests {
 		status.success().then_some(path)
 	}
 
+	/// 64×36, 10fps, 0.5s of red in FFmpeg's pixel format `format`, half
+	/// transparent where that has an alpha channel.
+	pub(crate) fn red_clip(format: &str) -> Option<PathBuf> {
+		let dir = std::env::temp_dir().join(format!("nade-media-test-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).ok()?;
+		let path = dir.join(format!("red-{format}.mkv"));
+		let status = Command::new(ffmpeg_path())
+			.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+			.arg(format!(
+				"color=c=red@0.5:s=64x36:r=10:d=0.5,format=yuva420p,format={format}"
+			))
+			.args(["-c:v", "ffv1"])
+			.arg(&path)
+			.status()
+			.ok()?;
+		status.success().then_some(path)
+	}
+
 	fn red(picture: &Picture) -> u8 {
 		let Picture::Srgb8(image) = picture else {
 			panic!("video frames are 8-bit sRGB");

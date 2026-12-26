@@ -32,7 +32,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 			"-v",
 			"error",
 			"-show_entries",
-			"stream=codec_type,width,height,avg_frame_rate,duration:stream_disposition=attached_pic:format=duration",
+			"stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,duration:stream_disposition=attached_pic:format=duration",
 			"-of",
 			"compact",
 		])
@@ -46,12 +46,45 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 			String::from_utf8_lossy(&output.stderr).trim()
 		);
 	}
-	parse_compact(&String::from_utf8_lossy(&output.stdout))
+	let (mut info, codec) = parse_compact(&String::from_utf8_lossy(&output.stdout))?;
+	// HEVC のアルファは別レイヤーに入り、ストリームの画素形式には現れないことがある
+	if info.opaque && codec.as_deref() == Some("hevc") {
+		info.opaque = decodes_opaque(path);
+	}
+	Ok(info)
 }
 
-/// Parse `ffprobe -of compact` output.
-fn parse_compact(output: &str) -> Result<MediaInfo> {
+/// Whether the first picture of the video decodes to a format without alpha.
+fn decodes_opaque(path: &Path) -> bool {
+	let output = Command::new(ffprobe_path())
+		.args(["-v", "error", "-select_streams", "V:0", "-read_intervals", "%+#1"])
+		.args(["-show_entries", "frame=pix_fmt", "-of", "csv=print_section=0"])
+		.arg(path)
+		.output();
+	output.is_ok_and(|output| {
+		String::from_utf8_lossy(&output.stdout)
+			.lines()
+			.next()
+			.is_some_and(|format| lacks_alpha(format.trim().trim_end_matches(',')))
+	})
+}
+
+/// Whether pictures in FFmpeg's pixel format `format` have no alpha channel.
+/// `false` for formats not known here.
+fn lacks_alpha(format: &str) -> bool {
+	// アルファ付きは yuva…・gbrap…・ya… と名前が分かれている
+	[
+		"yuv4", "yuvj4", "nv", "p0", "p2", "p4", "y21", "yuyv", "uyvy", "gray", "gbrp", "rgb24", "bgr24", "rgb48",
+		"bgr48",
+	]
+	.iter()
+	.any(|family| format.starts_with(family))
+}
+
+/// Parse `ffprobe -of compact` output: the facts and the video's codec.
+fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
 	let mut info = MediaInfo::default();
+	let mut codec = None;
 	let mut stream_duration: Option<f32> = None;
 	let mut format_duration: Option<f32> = None;
 
@@ -72,6 +105,8 @@ fn parse_compact(output: &str) -> Result<MediaInfo> {
 					info.width = get("width").and_then(|value| value.parse().ok()).unwrap_or(0);
 					info.height = get("height").and_then(|value| value.parse().ok()).unwrap_or(0);
 					info.fps = get("avg_frame_rate").and_then(parse_rate);
+					info.opaque = get("pix_fmt").is_some_and(lacks_alpha);
+					codec = get("codec_name").map(str::to_owned);
 					stream_duration = get("duration").and_then(|value| value.parse().ok());
 				}
 				Some("audio") => {
@@ -97,7 +132,7 @@ fn parse_compact(output: &str) -> Result<MediaInfo> {
 		// 長さの分からない映像（単一フレームの動画等）は静止画として扱う
 		info.fps = None;
 	}
-	Ok(info)
+	Ok((info, codec))
 }
 
 /// `30000/1001` → 29.97
@@ -114,8 +149,8 @@ mod tests {
 
 	#[test]
 	fn parses_video_with_audio() {
-		let info = parse_compact(
-			"stream|codec_type=video|width=1280|height=720|avg_frame_rate=30000/1001|duration=10.010000|disposition:attached_pic=0\n\
+		let (info, codec) = parse_compact(
+			"stream|codec_type=video|codec_name=h264|pix_fmt=yuv420p|width=1280|height=720|avg_frame_rate=30000/1001|duration=10.010000|disposition:attached_pic=0\n\
 			 stream|codec_type=audio|width=N/A|height=N/A|avg_frame_rate=0/0|duration=10.050000|disposition:attached_pic=0\n\
 			 format|duration=10.050000\n",
 		)
@@ -124,11 +159,13 @@ mod tests {
 		assert_eq!((info.width, info.height), (1280, 720));
 		assert!((info.fps.unwrap() - 29.97).abs() < 0.01);
 		assert!((info.duration.unwrap() - 10.01).abs() < 1e-4);
+		assert!(info.opaque);
+		assert_eq!(codec.as_deref(), Some("h264"));
 	}
 
 	#[test]
 	fn ignores_cover_art_in_audio_files() {
-		let info = parse_compact(
+		let (info, _) = parse_compact(
 			"stream|codec_type=audio|duration=180.5|disposition:attached_pic=0\n\
 			 stream|codec_type=video|width=600|height=600|avg_frame_rate=0/0|duration=N/A|disposition:attached_pic=1\n\
 			 format|duration=180.500000\n",
@@ -136,6 +173,37 @@ mod tests {
 		.expect("valid output");
 		assert!(!info.has_video && info.has_audio);
 		assert_eq!(info.duration, Some(180.5));
+	}
+
+	#[test]
+	fn formats_with_alpha_are_not_opaque() {
+		for format in [
+			"yuv420p",
+			"yuvj420p",
+			"yuv422p10le",
+			"p010le",
+			"nv12",
+			"gbrp10le",
+			"gray",
+			"rgb24",
+		] {
+			assert!(lacks_alpha(format), "{format}");
+		}
+		for format in [
+			"yuva420p",
+			"yuva444p12le",
+			"gbrap",
+			"argb",
+			"rgba64le",
+			"bgra",
+			"pal8",
+			"ya8",
+			"ayuv64le",
+			"vuya",
+			"",
+		] {
+			assert!(!lacks_alpha(format), "{format}");
+		}
 	}
 
 	#[test]
