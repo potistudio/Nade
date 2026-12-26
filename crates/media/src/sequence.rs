@@ -29,7 +29,7 @@ impl ImportSource {
 	pub fn probe_path(&self) -> PathBuf {
 		match self {
 			Self::File(path) => path.clone(),
-			Self::Sequence(sequence) => sequence.path(sequence.first),
+			Self::Sequence(sequence) => sequence.path(sequence.shown_number(0)),
 		}
 	}
 
@@ -270,15 +270,20 @@ pub fn frames_on_disk(sequence: &ImageSequence) -> std::io::Result<FramesOnDisk>
 		}
 	}
 	let found = !present.is_empty();
-	present.push(sequence.first);
-	present.push(sequence.last);
 	present.sort_unstable();
 	present.dedup();
-	let missing = present
-		.windows(2)
-		.filter(|pair| pair[1] - pair[0] > 1)
-		.map(|pair| [pair[0] + 1, pair[1] - 1])
-		.collect();
+	// 範囲の両端も、ディスクに無ければ欠け
+	let mut missing = Vec::new();
+	let mut next = sequence.first;
+	for number in present {
+		if number > next {
+			missing.push([next, number - 1]);
+		}
+		next = number + 1;
+	}
+	if found && next <= sequence.last {
+		missing.push([next, sequence.last]);
+	}
 	Ok(FramesOnDisk { missing, found })
 }
 
@@ -435,6 +440,22 @@ mod tests {
 		std::fs::remove_file(sequence.path(2)).unwrap();
 		assert_eq!(missing(&sequence), vec![[2, 3], [5, 5]]);
 		assert!(frames_on_disk(&sequence).unwrap().found);
+
+		// 範囲の両端が消えても欠けとして数える
+		std::fs::remove_file(sequence.path(1)).unwrap();
+		std::fs::remove_file(sequence.path(6)).unwrap();
+		assert_eq!(missing(&sequence), vec![[1, 3], [5, 6]]);
+		let gone = ImageSequence {
+			missing: missing(&sequence),
+			..sequence.clone()
+		};
+		assert_eq!(
+			ImportSource::Sequence(gone).probe_path(),
+			sequence.path(4),
+			"read from a frame that is there"
+		);
+		std::fs::write(sequence.path(1), b"").unwrap();
+		std::fs::write(sequence.path(6), b"").unwrap();
 
 		// 1 枚も無ければ素材が見つからない
 		for number in [1, 4, 6] {

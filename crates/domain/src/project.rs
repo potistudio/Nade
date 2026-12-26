@@ -182,7 +182,7 @@ impl Project {
 		let name = sequence.base_name();
 		let id = self.create_asset_in(parent, name, AssetType::ImageSequence);
 		if let Some(asset) = self.asset_mut(id) {
-			asset.source_path = Some(sequence.path(sequence.first));
+			asset.source_path = Some(sequence.path(sequence.shown_number(0)));
 			asset.sequence = Some(sequence);
 		}
 		id

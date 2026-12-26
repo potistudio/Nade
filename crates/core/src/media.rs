@@ -121,10 +121,12 @@ impl ImageSequence {
 	}
 
 	/// Frame number shown at the 0-based `index` (clamped to the sequence):
-	/// a missing frame shows the frame before it.
+	/// a missing frame shows the frame before it, or the one after the gap
+	/// when the sequence starts missing.
 	pub fn shown_number(&self, index: i64) -> i64 {
 		let number = self.first + index.clamp(0, self.frame_count() - 1);
 		match self.missing.iter().find(|[from, to]| (*from..=*to).contains(&number)) {
+			Some([from, to]) if *from <= self.first => to + 1,
 			Some([from, _]) => from - 1,
 			None => number,
 		}
@@ -270,6 +272,13 @@ mod tests {
 		// 範囲外は端のフレームに丸める
 		assert_eq!(sequence.shown_number(-3), 1);
 		assert_eq!(sequence.shown_number(99), 6);
+		// 頭が欠けていれば、欠けの後の最初のフレーム
+		let late = ImageSequence {
+			missing: vec![[1, 2]],
+			..sequence
+		};
+		assert_eq!(late.shown_number(0), 3);
+		assert_eq!(late.shown_number(3), 4);
 	}
 
 	#[test]
