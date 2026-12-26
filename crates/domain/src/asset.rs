@@ -77,6 +77,16 @@ pub struct Footage {
 }
 
 impl Footage {
+	/// Whether `other` is read from the same place: the same file, or the
+	/// same frames of an image sequence (which frames are missing aside).
+	pub fn same_place(&self, other: &Footage) -> bool {
+		match (&self.sequence, &other.sequence) {
+			(Some(sequence), Some(other)) => sequence.same_frames(other),
+			(None, None) => self.path == other.path,
+			_ => false,
+		}
+	}
+
 	/// Name an asset imported from this footage gets: the sequence's name,
 	/// or the file name without its extension.
 	pub fn default_name(&self) -> String {

@@ -351,6 +351,29 @@ impl Project {
 		changed
 	}
 
+	/// The footage of `asset` was read again from disk (rendered over) and
+	/// probed as `footage`: the asset and its layers take its facts (size,
+	/// length, passes), where they still read it from the same place.
+	/// Returns whether anything changed. Like
+	/// [`Self::set_sequence_missing`], this is the disk, not an edit (see
+	/// [`ProjectSnapshot::reread_footage`]).
+	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) -> bool {
+		let mut changed = false;
+		for composition in self.compositions.values_mut() {
+			changed |= composition.reread_footage(asset, footage);
+		}
+		if let Some(target) = self.asset_mut(asset)
+			&& let Some(current) = target.footage()
+			&& current.same_place(footage)
+			&& (current.info != footage.info || current.exr_passes != footage.exr_passes)
+		{
+			target.media_info = Some(footage.info);
+			target.exr_passes = footage.exr_passes.clone();
+			changed = true;
+		}
+		changed
+	}
+
 	//==== History =============================================================
 	/// Copy of every composition and of what undo covers of each asset.
 	pub fn snapshot(&self) -> ProjectSnapshot {
@@ -611,6 +634,24 @@ impl ProjectSnapshot {
 			.filter(|sequence| sequence.same_frames(found))
 		{
 			sequence.missing = found.missing.clone();
+		}
+	}
+
+	/// [`Project::reread_footage`] for this step, so that undoing to it does
+	/// not bring back facts the footage no longer has.
+	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) {
+		for composition in self.compositions.values_mut() {
+			composition.reread_footage(asset, footage);
+		}
+		if let Some(current) = self
+			.assets
+			.iter_mut()
+			.find(|(id, _)| *id == asset)
+			.and_then(|(_, state)| state.footage.as_mut())
+			.filter(|current| current.same_place(footage))
+		{
+			current.info = footage.info;
+			current.exr_passes = footage.exr_passes.clone();
 		}
 	}
 }
@@ -1168,6 +1209,66 @@ mod tests {
 		);
 		assert!(instance.duration() > 0.0);
 		assert_eq!(instance.content().as_media().unwrap().kind, MediaKind::Audio);
+	}
+
+	#[test]
+	fn footage_rendered_over_brings_its_new_facts() {
+		let mut project = Project::default();
+		let asset = project.import_media("/footage/clip.mp4", None).unwrap();
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let info = |width: u32, duration: f32| nade_core::MediaInfo {
+			width,
+			height: 36,
+			duration: Some(duration),
+			fps: Some(24.0),
+			has_video: true,
+			has_audio: false,
+		};
+		project.asset_mut(asset).unwrap().media_info = Some(info(64, 10.0));
+		let media = |path: &str| MediaSource {
+			asset,
+			kind: MediaKind::Video,
+			path: path.into(),
+			info: info(64, 10.0),
+			sequence: None,
+			exr_layer: None,
+		};
+		let composition = project.composition_mut(&comp).unwrap();
+		let layer = composition.add_instance_at(NodeId::new(0), "clip", 0.0, 10.0);
+		layer.set_content(InstanceContent::Media(media("/footage/clip.mp4")));
+		let layer = layer.id();
+		// Replace Footage より前の素材を流すレイヤー（取り消しで戻ったもの）
+		let older = composition.add_instance_at(NodeId::new(1), "old", 0.0, 10.0);
+		older.set_content(InstanceContent::Media(media("/footage/old.mp4")));
+		let older = older.id();
+		let mut step = project.snapshot();
+
+		let rendered = Footage {
+			path: "/footage/clip.mp4".into(),
+			info: info(128, 4.0),
+			sequence: None,
+			exr_passes: Vec::new(),
+		};
+		assert!(project.reread_footage(asset, &rendered));
+		assert!(!project.reread_footage(asset, &rendered), "already known");
+		assert_eq!(project.asset(asset).unwrap().media_info.unwrap().width, 128);
+		let comp_ref = project.composition(&comp).unwrap();
+		let instance = comp_ref.get(layer).unwrap();
+		assert_eq!(instance.content().as_media().unwrap().info.width, 128);
+		assert!(instance.duration() <= 4.0 + 1e-4, "cut to the shorter render");
+		let other = comp_ref.get(older).unwrap();
+		assert_eq!(
+			other.content().as_media().unwrap().info.width,
+			64,
+			"other footage stays"
+		);
+
+		// 取り消しの先にも同じ事実が当たる
+		step.reread_footage(asset, &rendered);
+		project.restore(step);
+		assert_eq!(project.asset(asset).unwrap().media_info.unwrap().width, 128);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		assert_eq!(instance.content().as_media().unwrap().info.width, 128);
 	}
 
 	#[test]
