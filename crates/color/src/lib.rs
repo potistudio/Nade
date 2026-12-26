@@ -155,14 +155,19 @@ fn exact(transform: ViewTransform, look: Look) -> Option<Chain> {
 }
 
 /// The baked table of `transform` with `look`, built on first use.
+///
+/// The table is built on the rayon pool without holding the lock: a worker
+/// that helps the pool meanwhile may ask for a table itself.
 fn baked(transform: ViewTransform, look: Look) -> Option<Arc<Lut3d>> {
 	type Tables = HashMap<(ViewTransform, Look), Arc<Lut3d>>;
 	static BAKED: OnceLock<Mutex<Tables>> = OnceLock::new();
-	let mut baked = BAKED
-		.get_or_init(Default::default)
-		.lock()
-		.unwrap_or_else(|error| error.into_inner());
-	if let Some(table) = baked.get(&(transform, look)) {
+	let tables = || {
+		BAKED
+			.get_or_init(Default::default)
+			.lock()
+			.unwrap_or_else(|error| error.into_inner())
+	};
+	if let Some(table) = tables().get(&(transform, look)) {
 		return Some(Arc::clone(table));
 	}
 	let started = std::time::Instant::now();
@@ -171,9 +176,10 @@ fn baked(transform: ViewTransform, look: Look) -> Option<Arc<Lut3d>> {
 		exact(unshape(coordinates)).map(|value| value.clamp(0.0, 1.0))
 	});
 	tracing::debug!("color: baked {transform} / {look} in {:.0?}", started.elapsed());
-	let table = Arc::new(table);
-	baked.insert((transform, look), Arc::clone(&table));
-	Some(table)
+	// 同時に焼いた別のスレッドがあれば、先に入ったほうを使う
+	Some(Arc::clone(
+		tables().entry((transform, look)).or_insert_with(|| Arc::new(table)),
+	))
 }
 
 /// Blender's AgX and Filmic tables, read once.
