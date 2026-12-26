@@ -170,19 +170,30 @@ impl BlendMode {
 		match self {
 			Self::Normal => source,
 			Self::Add => backdrop + source,
-			Self::Screen => backdrop + source - backdrop * source,
+			Self::Screen => screen(backdrop, source),
 			Self::Multiply => backdrop * source,
 			Self::Overlay => {
 				if backdrop <= 0.5 {
 					2.0 * backdrop * source
 				} else {
-					1.0 - 2.0 * (1.0 - backdrop) * (1.0 - source)
+					screen(2.0 * backdrop - 1.0, source)
 				}
 			}
 			Self::Lighten => backdrop.max(source),
 			Self::Darken => backdrop.min(source),
 			Self::Difference => (backdrop - source).abs(),
 		}
+	}
+}
+
+/// Screen of two channels. Light past 1 takes the brighter one, as Nuke
+/// does: the formula holds for `0..=1` only and turns negative beyond it.
+#[inline]
+fn screen(backdrop: f32, source: f32) -> f32 {
+	if backdrop > 1.0 || source > 1.0 {
+		backdrop.max(source)
+	} else {
+		backdrop + source - backdrop * source
 	}
 }
 
@@ -222,6 +233,12 @@ mod tests {
 	fn blend_modes() {
 		assert_eq!(BlendMode::Multiply.channel(0.5, 0.5), 0.25);
 		assert_eq!(BlendMode::Screen.channel(0.5, 0.5), 0.75);
+		// 1 を超える光は明るいほう（負にして黒く抜かない）
+		assert_eq!(BlendMode::Screen.channel(3.0, 3.0), 3.0);
+		assert_eq!(BlendMode::Screen.channel(0.5, 4.0), 4.0);
+		assert_eq!(BlendMode::Overlay.channel(0.75, 0.5), 0.75);
+		assert_eq!(BlendMode::Overlay.channel(3.0, 3.0), 5.0);
+		assert!(BlendMode::Overlay.channel(4.0, 0.25) > 0.0);
 		assert_eq!(BlendMode::Add.channel(0.75, 0.5), 1.25);
 		assert_eq!(BlendMode::Difference.channel(0.25, 1.0), 0.75);
 	}
