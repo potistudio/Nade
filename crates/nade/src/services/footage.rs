@@ -111,11 +111,22 @@ pub enum Rescan {
 }
 
 /// 見直すアセットの置き場所
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Location {
 	/// 静止画・動画・音声のファイル
 	File(PathBuf),
 	Sequence(ImageSequence),
+}
+
+impl Location {
+	/// 同じ素材を指しているか（連番は欠けを除いて比べる）
+	pub fn same_place(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::File(a), Self::File(b)) => a == b,
+			(Self::Sequence(a), Self::Sequence(b)) => a.same_frames(b),
+			_ => false,
+		}
+	}
 }
 
 /// 見直した結果
@@ -123,10 +134,14 @@ pub enum Location {
 pub struct Rescanned {
 	/// 前に読んだファイルが変わった（そこから描いたフレームは古い）
 	pub files_changed: bool,
-	/// 調べた連番アセットごとの、今ディスクに無いフレーム（1 枚も無い連番は除く）
-	pub sequences: Vec<(AssetId, Vec<[i64; 2]>)>,
-	/// 調べたアセットごとの、素材がディスクに無いか
-	pub offline: Vec<(AssetId, bool)>,
+	/// 調べた連番アセットごとの、調べた連番（`missing` は今ディスクに無いフレーム。1 枚も無い連番は除く）
+	pub sequences: Vec<(AssetId, ImageSequence)>,
+	/// 調べたアセットごとの、調べた置き場所と、そこに素材が無いか
+	pub offline: Vec<(AssetId, Location, bool)>,
+	/// 見直しを頼んだときのプロジェクト（開き直す前の結果は当てない）
+	pub generation: u64,
+	/// 頼んだ順の番号（追い越された古い結果は当てない）
+	pub ticket: u64,
 }
 
 /// `scope` のファイルと、その中に入る `footage` の置き場所を調べ直す。
@@ -147,7 +162,10 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 	for (asset, location) in footage {
 		match location {
 			// ファイル 1 つなら調べるのは安いので毎回すべて
-			Location::File(path) => found.offline.push((asset, !path.exists())),
+			Location::File(path) => {
+				let absent = !path.exists();
+				found.offline.push((asset, Location::File(path), absent));
+			}
 			Location::Sequence(sequence) => {
 				// 書き込みのあったフォルダの連番だけ
 				let in_scope = match scope {
@@ -159,19 +177,26 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 				if !in_scope {
 					continue;
 				}
-				match nade_media::frames_on_disk(&sequence) {
+				let absent = match nade_media::frames_on_disk(&sequence) {
 					Ok(frames) if frames.found => {
-						found.sequences.push((asset, frames.missing));
-						found.offline.push((asset, false));
+						found.sequences.push((
+							asset,
+							ImageSequence {
+								missing: frames.missing,
+								..sequence.clone()
+							},
+						));
+						false
 					}
-					Ok(_) => found.offline.push((asset, true)),
+					Ok(_) => true,
 					Err(error) => {
 						if error.kind() != std::io::ErrorKind::NotFound {
 							tracing::warn!("footage: cannot list {}: {error}", sequence.directory.display());
 						}
-						found.offline.push((asset, true));
+						true
 					}
-				}
+				};
+				found.offline.push((asset, Location::Sequence(sequence), absent));
 			}
 		}
 	}

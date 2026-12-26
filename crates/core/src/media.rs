@@ -58,6 +58,17 @@ pub struct ImageSequence {
 }
 
 impl ImageSequence {
+	/// Whether `other` names the same frame files (its missing frames
+	/// aside): same folder, name around the number and frame range.
+	pub fn same_frames(&self, other: &Self) -> bool {
+		self.directory == other.directory
+			&& self.prefix == other.prefix
+			&& self.suffix == other.suffix
+			&& self.padding == other.padding
+			&& self.first == other.first
+			&& self.last == other.last
+	}
+
 	/// Frames from the first to the last number, missing ones included.
 	pub fn frame_count(&self) -> i64 {
 		(self.last - self.first + 1).max(1)

@@ -90,6 +90,12 @@ pub(super) struct App {
 	footage_rescan_pending: bool,
 	/// この update のあとで差し替えるファイルを尋ねる（インスペクターのボタン）
 	replace_footage_requested: bool,
+	/// 開いたプロジェクトの世代。開き直す前に頼んだ素材の見直しや差し替えの結果は捨てる
+	project_generation: u64,
+	/// 素材の見直しを頼んだ回数（結果の新旧を比べる番号）
+	footage_scans: u64,
+	/// アセットごとの、当てた見直しの番号（追い越された古い結果は当てない）
+	footage_seen: std::collections::HashMap<AssetId, u64>,
 
 	/// パネルシステム（レイアウト・リサイズ管理）
 	panel_system: PanelSystem<PanelContent>,
@@ -223,6 +229,9 @@ impl App {
 			inspecting_asset: false,
 			footage_rescan_pending: false,
 			replace_footage_requested: false,
+			project_generation: 0,
+			footage_scans: 0,
+			footage_seen: std::collections::HashMap::new(),
 			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
@@ -584,11 +593,15 @@ impl App {
 				self.apply_rescanned_footage(found);
 				Task::none()
 			}
-			Message::ReplacementPicked(asset, picked) => self.start_replacement(asset, picked),
-			Message::FootageReplaced(replaced) => {
+			// 別のプロジェクトを開いた後に届いた結果は捨てる
+			Message::ReplacementPicked(generation, asset, picked) if generation == self.project_generation => {
+				self.start_replacement(asset, picked)
+			}
+			Message::FootageReplaced(generation, replaced) if generation == self.project_generation => {
 				self.apply_replaced_footage(replaced);
 				Task::none()
 			}
+			Message::ReplacementPicked(..) | Message::FootageReplaced(..) => Task::none(),
 
 			Message::WindowResized(size) => {
 				self.window_size = size;
@@ -1106,6 +1119,8 @@ impl App {
 		}
 		self.project = project;
 		self.history.reset(&self.project);
+		self.project_generation += 1;
+		self.footage_seen.clear();
 		self.footage_rescan_pending = true;
 		self.clipboard.clear();
 		self.active_composition = None;
@@ -3547,32 +3562,41 @@ impl App {
 
 	/// Looks at footage on disk again in the background:
 	/// [`Message::FootageRescanned`] brings what changed.
-	fn rescan_footage(&self, scope: Rescan) -> Task<Message> {
-		use crate::services::footage::Location;
-		let footage: Vec<(AssetId, Location)> = self
+	fn rescan_footage(&mut self, scope: Rescan) -> Task<Message> {
+		let footage: Vec<_> = self
 			.project
 			.assets()
 			.into_iter()
-			.filter_map(|id| {
-				let asset = self.project.asset(id).filter(|asset| asset.kind().is_media())?;
-				let location = match &asset.sequence {
-					Some(sequence) => Location::Sequence(sequence.clone()),
-					None => Location::File(asset.source_path.clone()?),
-				};
-				Some((id, location))
-			})
+			.filter_map(|id| Some((id, self.footage_location(id)?)))
 			.collect();
 		if !self.has_footage() {
 			return Task::none();
 		}
+		self.footage_scans += 1;
+		let (generation, ticket) = (self.project_generation, self.footage_scans);
 		Task::perform(
 			async move {
-				tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, footage))
+				let found = tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, footage))
 					.await
-					.unwrap_or_default()
+					.unwrap_or_default();
+				crate::services::footage::Rescanned {
+					generation,
+					ticket,
+					..found
+				}
 			},
 			Message::FootageRescanned,
 		)
+	}
+
+	/// Where the media asset `id` reads its footage from now.
+	fn footage_location(&self, id: AssetId) -> Option<crate::services::footage::Location> {
+		use crate::services::footage::Location;
+		let asset = self.project.asset(id).filter(|asset| asset.kind().is_media())?;
+		Some(match &asset.sequence {
+			Some(sequence) => Location::Sequence(sequence.clone()),
+			None => Location::File(asset.source_path.clone()?),
+		})
 	}
 
 	/// Whether the project holds any media asset.
@@ -3589,9 +3613,32 @@ impl App {
 	/// again when anything it shows may have changed.
 	fn apply_rescanned_footage(&mut self, found: crate::services::footage::Rescanned) {
 		let mut changed = found.files_changed;
+		if found.generation != self.project_generation {
+			// 別のプロジェクトの結果。読み直したファイルの分だけ描き直す
+			if changed {
+				self.request_preview_refresh();
+			}
+			return;
+		}
+		// 後から頼んだ見直しの結果がもう当たっているアセットは飛ばす
+		let ticket = found.ticket;
+		let fresh: std::collections::HashSet<AssetId> = found
+			.offline
+			.iter()
+			.map(|(id, ..)| *id)
+			.filter(|id| self.footage_seen.get(id).is_none_or(|seen| *seen < ticket))
+			.collect();
+		for id in &fresh {
+			self.footage_seen.insert(*id, ticket);
+		}
 		// 新たに見つからなくなった素材だけを知らせる（開いたときも、消されたときも）
 		let mut lost = Vec::new();
-		for (id, offline) in found.offline {
+		for (id, location, offline) in found.offline {
+			// 見直している間に差し替えた素材は、新しい置き場所の見直しを待つ
+			let current = self.footage_location(id);
+			if !fresh.contains(&id) || !current.is_some_and(|current| current.same_place(&location)) {
+				continue;
+			}
 			if let Some(asset) = self.project.asset_mut(id)
 				&& asset.offline != offline
 			{
@@ -3607,12 +3654,14 @@ impl App {
 			[name] => self.show_toast(Icon::Close, format!("Footage “{name}” is missing")),
 			names => self.show_toast(Icon::Close, format!("{} footage items are missing", names.len())),
 		}
-		for (asset, missing) in found.sequences {
-			if self.project.set_sequence_missing(asset, &missing) {
-				self.history
-					.apply_to_steps(|step| step.set_sequence_missing(asset, &missing));
-				changed = true;
+		for (asset, sequence) in found.sequences {
+			if !fresh.contains(&asset) {
+				continue;
 			}
+			// 今の素材とも、取り消し・やり直し先の素材とも、同じ連番のところにだけ当たる
+			self.history
+				.apply_to_steps(|step| step.set_sequence_missing(asset, &sequence));
+			changed |= self.project.set_sequence_missing(asset, &sequence);
 		}
 		if changed {
 			self.request_preview_refresh();
@@ -3649,6 +3698,7 @@ impl App {
 			});
 		let sequence = asset.kind() == AssetType::ImageSequence;
 		let title = format!("Replace Footage “{}”", asset.name);
+		let generation = self.project_generation;
 		Task::perform(
 			async move {
 				let mut dialog = rfd::AsyncFileDialog::new()
@@ -3665,7 +3715,7 @@ impl App {
 				};
 				handles.into_iter().map(|handle| handle.path().to_path_buf()).collect()
 			},
-			move |picked| Message::ReplacementPicked(id, picked),
+			move |picked| Message::ReplacementPicked(generation, id, picked),
 		)
 	}
 
@@ -3697,13 +3747,14 @@ impl App {
 			picked,
 			others,
 		};
+		let generation = self.project_generation;
 		Task::perform(
 			async move {
 				tokio::task::spawn_blocking(move || crate::services::footage::replace(&request))
 					.await
 					.unwrap_or_else(|error| Err(error.to_string()))
 			},
-			Message::FootageReplaced,
+			move |replaced| Message::FootageReplaced(generation, replaced),
 		)
 	}
 

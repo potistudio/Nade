@@ -194,8 +194,12 @@ mod tests {
 		assert!(history.checkpoint(&project));
 
 		// レンダーし直して 2・3 が描き上がった（編集ではない）
-		assert!(project.set_sequence_missing(asset, &[]));
-		history.apply_to_steps(|step| step.set_sequence_missing(asset, &[]));
+		let found = nade_core::ImageSequence {
+			missing: Vec::new(),
+			..project.asset(asset).unwrap().sequence.clone().unwrap()
+		};
+		assert!(project.set_sequence_missing(asset, &found));
+		history.apply_to_steps(|step| step.set_sequence_missing(asset, &found));
 		assert!(!history.checkpoint(&project), "not an undo step");
 		let missing = |project: &Project| {
 			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();

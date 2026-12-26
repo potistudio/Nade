@@ -1,4 +1,4 @@
-use nade_core::{Affine, AssetId, CompositionId, MediaInfo, NodeId, color::ColorView, id::InstanceId};
+use nade_core::{Affine, AssetId, CompositionId, ImageSequence, MediaInfo, NodeId, color::ColorView, id::InstanceId};
 
 use crate::asset::Footage;
 use crate::instance::{Instance, InstanceContent, TransformProperty};
@@ -329,18 +329,21 @@ impl Composition {
 		self.instances.iter()
 	}
 
-	/// Gives every layer playing `asset`'s image sequence the frames now
-	/// absent on disk (see [`nade_core::ImageSequence::missing`]). Returns
+	/// Gives every layer playing `asset`'s image sequence `found` (the
+	/// same frame files, looked at on disk) the frames now absent there
+	/// (see [`nade_core::ImageSequence::missing`]). Layers of other footage
+	/// of the asset (before a Replace Footage) stay as they are. Returns
 	/// whether a layer changed.
-	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) -> bool {
+	pub fn set_sequence_missing(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
 		let mut changed = false;
 		for instance in &mut self.instances {
 			if let InstanceContent::Media(source) = instance.content_mut()
 				&& source.asset == asset
 				&& let Some(sequence) = &mut source.sequence
-				&& sequence.missing != missing
+				&& sequence.same_frames(found)
+				&& sequence.missing != found.missing
 			{
-				sequence.missing = missing.to_vec();
+				sequence.missing = found.missing.clone();
 				changed = true;
 			}
 		}

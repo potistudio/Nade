@@ -330,20 +330,23 @@ impl Project {
 		self.nodes.iter_mut().find(|node| node.id() == *id)
 	}
 
-	/// Takes the frames of `asset`'s image sequence now absent on disk into
-	/// the asset and every layer playing it. Returns whether anything
-	/// changed. This is what the disk holds, not an edit: the app gives
-	/// the undo history the same change (see [`ProjectSnapshot::set_sequence_missing`]).
-	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) -> bool {
+	/// Takes the frames of `asset`'s image sequence now absent on disk,
+	/// as `found` (the same frame files, looked at on disk) holds them, into
+	/// the asset and every layer playing it. Nothing changes when the asset
+	/// reads other footage by now. Returns whether anything changed. This is
+	/// what the disk holds, not an edit: the app gives the undo history the
+	/// same change (see [`ProjectSnapshot::set_sequence_missing`]).
+	pub fn set_sequence_missing(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
 		let mut changed = false;
 		if let Some(sequence) = self.asset_mut(asset).and_then(|asset| asset.sequence.as_mut())
-			&& sequence.missing != missing
+			&& sequence.same_frames(found)
+			&& sequence.missing != found.missing
 		{
-			sequence.missing = missing.to_vec();
+			sequence.missing = found.missing.clone();
 			changed = true;
 		}
 		for composition in self.compositions.values_mut() {
-			changed |= composition.set_sequence_missing(asset, missing);
+			changed |= composition.set_sequence_missing(asset, found);
 		}
 		changed
 	}
@@ -594,18 +597,20 @@ struct AssetState {
 
 impl ProjectSnapshot {
 	/// [`Project::set_sequence_missing`] for this step, so that undoing to
-	/// it does not bring back frames that left the disk.
-	pub fn set_sequence_missing(&mut self, asset: AssetId, missing: &[[i64; 2]]) {
+	/// it does not bring back frames that left the disk. A step whose asset
+	/// read other footage then keeps its own.
+	pub fn set_sequence_missing(&mut self, asset: AssetId, found: &ImageSequence) {
 		for composition in self.compositions.values_mut() {
-			composition.set_sequence_missing(asset, missing);
+			composition.set_sequence_missing(asset, found);
 		}
 		if let Some(sequence) = self
 			.assets
 			.iter_mut()
 			.find(|(id, _)| *id == asset)
 			.and_then(|(_, state)| state.footage.as_mut()?.sequence.as_mut())
+			.filter(|sequence| sequence.same_frames(found))
 		{
-			sequence.missing = missing.to_vec();
+			sequence.missing = found.missing.clone();
 		}
 	}
 }
@@ -1077,7 +1082,7 @@ mod tests {
 			asset,
 			sequence.path(1),
 			nade_core::MediaInfo::still(8, 4),
-			sequence,
+			sequence.clone(),
 			24.0,
 		);
 		let layer = project
@@ -1088,8 +1093,19 @@ mod tests {
 		let layer = layer.id();
 		let mut before = project.snapshot();
 
-		assert!(project.set_sequence_missing(asset, &[[5, 6]]));
-		assert!(!project.set_sequence_missing(asset, &[[5, 6]]), "nothing new");
+		let found = ImageSequence {
+			missing: vec![[5, 6]],
+			..sequence.clone()
+		};
+		assert!(project.set_sequence_missing(asset, &found));
+		assert!(!project.set_sequence_missing(asset, &found), "nothing new");
+		// 別の連番を見た結果は当てない（差し替えの前後で同じアセット）
+		let other = ImageSequence {
+			directory: "/renders/v002".into(),
+			missing: vec![[2, 3]],
+			..sequence
+		};
+		assert!(!project.set_sequence_missing(asset, &other));
 		let missing = |project: &Project| {
 			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
 			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
@@ -1101,7 +1117,8 @@ mod tests {
 		);
 
 		// 取り消し先にも同じ変更を入れておけば、戻しても欠けは戻らない
-		before.set_sequence_missing(asset, &[[5, 6]]);
+		before.set_sequence_missing(asset, &found);
+		before.set_sequence_missing(asset, &other);
 		project.restore(before);
 		assert_eq!(missing(&project), vec![[5, 6]]);
 	}
