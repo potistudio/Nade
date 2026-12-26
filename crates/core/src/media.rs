@@ -61,12 +61,22 @@ impl ImageSequence {
 	/// Whether `other` names the same frame files (its missing frames
 	/// aside): same folder, name around the number and frame range.
 	pub fn same_frames(&self, other: &Self) -> bool {
+		self.same_files(other) && self.first == other.first && self.last == other.last
+	}
+
+	/// Whether `other` is this sequence as the folder holds it now: the same
+	/// files, its range the same or wider (frames rendered past either end).
+	pub fn grows_into(&self, other: &Self) -> bool {
+		self.same_files(other) && other.first <= self.first && other.last >= self.last
+	}
+
+	/// Same folder, name around the number and padding: frames of one
+	/// sequence, whatever range is read of it.
+	fn same_files(&self, other: &Self) -> bool {
 		self.directory == other.directory
 			&& self.prefix == other.prefix
 			&& self.suffix == other.suffix
 			&& self.padding == other.padding
-			&& self.first == other.first
-			&& self.last == other.last
 	}
 
 	/// Frames from the first to the last number, missing ones included.

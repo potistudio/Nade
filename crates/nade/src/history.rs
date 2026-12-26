@@ -198,8 +198,8 @@ mod tests {
 			missing: Vec::new(),
 			..project.asset(asset).unwrap().sequence.clone().unwrap()
 		};
-		assert!(project.set_sequence_missing(asset, &found));
-		history.apply_to_steps(|step| step.set_sequence_missing(asset, &found));
+		assert!(project.set_sequence_on_disk(asset, &found));
+		history.apply_to_steps(|step| step.set_sequence_on_disk(asset, &found));
 		assert!(!history.checkpoint(&project), "not an undo step");
 		let missing = |project: &Project| {
 			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();

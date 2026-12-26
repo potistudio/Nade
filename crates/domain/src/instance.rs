@@ -903,6 +903,30 @@ impl Instance {
 		self.fit_to_source();
 	}
 
+	/// Takes `found`, the image sequence the layer plays as its folder holds
+	/// it now (see [`ImageSequence::grows_into`]): the frames absent there,
+	/// and frames rendered past either end. The layer keeps its length and
+	/// shows the same frames where it is: frames added before the first move
+	/// its in point by as many. Returns whether it changed.
+	pub fn take_sequence_on_disk(&mut self, found: &ImageSequence, composition_fps: f32) -> bool {
+		let InstanceContent::Media(source) = &mut self.content else {
+			return false;
+		};
+		let Some(sequence) = &source.sequence else {
+			return false;
+		};
+		if sequence == found || !sequence.grows_into(found) {
+			return false;
+		}
+		let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
+		let earlier = (sequence.first - found.first) as f32 / fps;
+		source.path = found.path(found.shown_number(0));
+		source.info.duration = Some(found.duration(fps));
+		source.sequence = Some(found.clone());
+		self.source_offset += earlier;
+		true
+	}
+
 	/// Has an image sequence layer play at `fps` (`composition_fps`: the
 	/// rate of its composition, for a layer that does not know its own). It
 	/// keeps showing the same frames, faster or slower: its trim scales with

@@ -3689,17 +3689,18 @@ impl App {
 			[name] => self.show_toast(Icon::Close, format!("Footage “{name}” is missing")),
 			names => self.show_toast(Icon::Close, format!("{} footage items are missing", names.len())),
 		}
+		// 範囲の外に描かれたフレームでレイヤーの素材の長さとイン点が変わるので、タイムラインも作り直す
+		let mut reshaped = false;
 		for (asset, sequence) in found.sequences {
 			if !fresh.contains(&asset) {
 				continue;
 			}
 			// 今の素材とも、取り消し・やり直し先の素材とも、同じ連番のところにだけ当たる
 			self.history
-				.apply_to_steps(|step| step.set_sequence_missing(asset, &sequence));
-			changed |= self.project.set_sequence_missing(asset, &sequence);
+				.apply_to_steps(|step| step.set_sequence_on_disk(asset, &sequence));
+			reshaped |= self.project.set_sequence_on_disk(asset, &sequence);
 		}
 		// 描き直された素材の大きさ・長さ・パスを、素材とレイヤーに当てる（取り消し先にも）
-		let mut reshaped = false;
 		for (asset, footage) in found.reread {
 			if !fresh.contains(&asset) {
 				continue;
@@ -3709,7 +3710,7 @@ impl App {
 		}
 		if reshaped {
 			self.forget_vanished_pass();
-			// 短くなった素材のレイヤーは切り詰められている
+			// 短くなった素材のレイヤーは切り詰められ、広がった連番はイン点が動いている
 			self.rebuild_timeline();
 			changed = true;
 		}

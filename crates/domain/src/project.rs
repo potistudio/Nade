@@ -330,23 +330,26 @@ impl Project {
 		self.nodes.iter_mut().find(|node| node.id() == *id)
 	}
 
-	/// Takes the frames of `asset`'s image sequence now absent on disk,
-	/// as `found` (the same frame files, looked at on disk) holds them, into
-	/// the asset and every layer playing it. Nothing changes when the asset
-	/// reads other footage by now. Returns whether anything changed. This is
-	/// what the disk holds, not an edit: the app gives the undo history the
-	/// same change (see [`ProjectSnapshot::set_sequence_missing`]).
-	pub fn set_sequence_missing(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
+	/// Takes `asset`'s image sequence as its folder holds it now, `found`:
+	/// the frames absent there and those rendered past either end (see
+	/// [`ImageSequence::grows_into`]), into the asset and every layer playing
+	/// it. Nothing changes when the asset reads other footage by now.
+	/// Returns whether anything changed. This is what the disk holds, not an
+	/// edit: the app gives the undo history the same change (see
+	/// [`ProjectSnapshot::set_sequence_on_disk`]).
+	pub fn set_sequence_on_disk(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
 		let mut changed = false;
-		if let Some(sequence) = self.asset_mut(asset).and_then(|asset| asset.sequence.as_mut())
-			&& sequence.same_frames(found)
-			&& sequence.missing != found.missing
+		if let Some(target) = self.asset_mut(asset)
+			&& let Some(sequence) = &mut target.sequence
+			&& sequence != found
+			&& sequence.grows_into(found)
 		{
-			sequence.missing = found.missing.clone();
+			*sequence = found.clone();
+			target.source_path = Some(found.path(found.shown_number(0)));
 			changed = true;
 		}
 		for composition in self.compositions.values_mut() {
-			changed |= composition.set_sequence_missing(asset, found);
+			changed |= composition.set_sequence_on_disk(asset, found);
 		}
 		changed
 	}
@@ -355,7 +358,7 @@ impl Project {
 	/// probed as `footage`: the asset and its layers take its facts (size,
 	/// length, passes), where they still read it from the same place.
 	/// Returns whether anything changed. Like
-	/// [`Self::set_sequence_missing`], this is the disk, not an edit (see
+	/// [`Self::set_sequence_on_disk`], this is the disk, not an edit (see
 	/// [`ProjectSnapshot::reread_footage`]).
 	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) -> bool {
 		let mut changed = false;
@@ -619,21 +622,26 @@ struct AssetState {
 }
 
 impl ProjectSnapshot {
-	/// [`Project::set_sequence_missing`] for this step, so that undoing to
-	/// it does not bring back frames that left the disk. A step whose asset
-	/// read other footage then keeps its own.
-	pub fn set_sequence_missing(&mut self, asset: AssetId, found: &ImageSequence) {
+	/// [`Project::set_sequence_on_disk`] for this step, so that undoing to
+	/// it does not bring back frames that left the disk, nor lose frames
+	/// rendered since. A step whose asset read other footage then keeps its
+	/// own.
+	pub fn set_sequence_on_disk(&mut self, asset: AssetId, found: &ImageSequence) {
 		for composition in self.compositions.values_mut() {
-			composition.set_sequence_missing(asset, found);
+			composition.set_sequence_on_disk(asset, found);
 		}
-		if let Some(sequence) = self
+		if let Some(footage) = self
 			.assets
 			.iter_mut()
 			.find(|(id, _)| *id == asset)
-			.and_then(|(_, state)| state.footage.as_mut()?.sequence.as_mut())
-			.filter(|sequence| sequence.same_frames(found))
+			.and_then(|(_, state)| state.footage.as_mut())
+			&& footage
+				.sequence
+				.as_ref()
+				.is_some_and(|sequence| sequence.grows_into(found))
 		{
-			sequence.missing = found.missing.clone();
+			footage.path = found.path(found.shown_number(0));
+			footage.sequence = Some(found.clone());
 		}
 	}
 
@@ -1138,15 +1146,15 @@ mod tests {
 			missing: vec![[5, 6]],
 			..sequence.clone()
 		};
-		assert!(project.set_sequence_missing(asset, &found));
-		assert!(!project.set_sequence_missing(asset, &found), "nothing new");
+		assert!(project.set_sequence_on_disk(asset, &found));
+		assert!(!project.set_sequence_on_disk(asset, &found), "nothing new");
 		// 別の連番を見た結果は当てない（差し替えの前後で同じアセット）
 		let other = ImageSequence {
 			directory: "/renders/v002".into(),
 			missing: vec![[2, 3]],
 			..sequence
 		};
-		assert!(!project.set_sequence_missing(asset, &other));
+		assert!(!project.set_sequence_on_disk(asset, &other));
 		let missing = |project: &Project| {
 			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
 			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
@@ -1158,10 +1166,70 @@ mod tests {
 		);
 
 		// 取り消し先にも同じ変更を入れておけば、戻しても欠けは戻らない
-		before.set_sequence_missing(asset, &found);
-		before.set_sequence_missing(asset, &other);
+		before.set_sequence_on_disk(asset, &found);
+		before.set_sequence_on_disk(asset, &other);
 		project.restore(before);
 		assert_eq!(missing(&project), vec![[5, 6]]);
+	}
+
+	/// Frames rendered past either end widen the sequence; layers keep
+	/// their length and show the same frames where they are.
+	#[test]
+	fn frames_rendered_past_the_ends_widen_the_sequence() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, 1..=10).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence.clone(),
+			24.0,
+		);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 2.0, 10.0 / 24.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let mut before = project.snapshot();
+
+		let found = ImageSequence {
+			first: 0,
+			last: 20,
+			missing: vec![[12, 13]],
+			..sequence.clone()
+		};
+		assert!(project.set_sequence_on_disk(asset, &found));
+		assert!(!project.set_sequence_on_disk(asset, &found), "nothing new");
+		// 狭い範囲を見た結果では縮まない
+		let narrower = ImageSequence {
+			first: 2,
+			..found.clone()
+		};
+		assert!(!project.set_sequence_on_disk(asset, &narrower));
+
+		let asset_ref = project.asset(asset).unwrap();
+		assert_eq!(asset_ref.sequence.as_ref(), Some(&found));
+		assert_eq!(asset_ref.source_path.as_deref(), Some(found.path(0).as_path()));
+		let check = |project: &Project| {
+			let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+			let media = instance.content().as_media().unwrap();
+			assert_eq!(media.sequence.as_ref(), Some(&found));
+			assert_eq!(media.info.duration, Some(21.0 / 24.0));
+			// 前に 1 フレーム増えたぶん、イン点が 1 フレーム進んで同じフレームを映す
+			assert!((instance.source_offset - 1.0 / 24.0).abs() < 1e-6);
+			assert!((instance.duration() - 10.0 / 24.0).abs() < 1e-6, "keeps its length");
+			assert_eq!(instance.start_time(), 2.0);
+		};
+		check(&project);
+
+		before.set_sequence_on_disk(asset, &found);
+		project.restore(before);
+		check(&project);
+		assert_eq!(project.asset(asset).unwrap().sequence.as_ref(), Some(&found));
 	}
 
 	/// Shorter footage cuts the layers playing it, and a video file without
