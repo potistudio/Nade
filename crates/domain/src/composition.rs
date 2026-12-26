@@ -1,7 +1,7 @@
-use nade_core::{Affine, AssetId, CompositionId, ImageSequence, MediaInfo, NodeId, color::ColorView, id::InstanceId};
+use nade_core::{Affine, AssetId, CompositionId, ImageSequence, NodeId, color::ColorView, id::InstanceId};
 
 use crate::asset::Footage;
-use crate::instance::{Instance, InstanceContent, MediaKind, TransformProperty};
+use crate::instance::{Instance, InstanceContent, TransformProperty};
 
 /// Composition is a container that manages multiple instances and controls them over time.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -358,76 +358,42 @@ impl Composition {
 	pub fn replace_footage(&mut self, asset: AssetId, footage: &Footage) {
 		let composition_fps = self.fps;
 		for instance in &mut self.instances {
-			let InstanceContent::Media(source) = instance.content_mut() else {
-				continue;
-			};
-			if source.asset != asset {
-				continue;
-			}
-			source.path = footage.path.clone();
-			if matches!(source.kind, MediaKind::Video | MediaKind::Audio) && footage.sequence.is_none() {
-				source.kind = if footage.info.has_video {
-					MediaKind::Video
-				} else {
-					MediaKind::Audio
-				};
-			}
-			source.info = match &footage.sequence {
-				Some(sequence) => {
-					let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
-					MediaInfo {
-						width: footage.info.width,
-						height: footage.info.height,
-						duration: Some(sequence.duration(fps)),
-						..source.info
-					}
-				}
-				None => footage.info,
-			};
-			source.sequence = footage.sequence.clone();
-			if source
-				.exr_layer
-				.as_ref()
-				.is_some_and(|pass| !footage.exr_passes.contains(pass))
+			if instance
+				.content()
+				.as_media()
+				.is_some_and(|source| source.asset == asset)
 			{
-				source.exr_layer = None;
+				instance.play_footage(footage, composition_fps);
 			}
-			instance.fit_to_source();
 		}
 	}
 
-	/// Has every layer playing `asset`'s image sequence play it at `fps`.
-	/// A layer keeps showing the same frames, faster or slower: its trim
-	/// scales with the rate, and one that played to the last frame still
-	/// does. It keeps where it starts.
+	/// Has every layer playing `asset`'s image sequence play it at `fps`
+	/// (see [`Instance::set_sequence_rate`]). A layer grown into the next one
+	/// on its track moves to a free track.
 	pub fn set_sequence_rate(&mut self, asset: AssetId, fps: f32) {
-		let new = fps.max(1.0);
+		let composition_fps = self.fps;
+		let mut grown = Vec::new();
 		for instance in &mut self.instances {
-			let InstanceContent::Media(source) = instance.content() else {
-				continue;
-			};
-			let (Some(sequence), true) = (&source.sequence, source.asset == asset) else {
-				continue;
-			};
-			let old = source.info.fps.unwrap_or(self.fps).max(1.0);
-			if (old - new).abs() < 1e-4 {
-				continue;
+			if instance
+				.content()
+				.as_media()
+				.is_some_and(|source| source.asset == asset)
+				&& instance.set_sequence_rate(fps, composition_fps)
+			{
+				grown.push(instance.id());
 			}
-			let (old_length, new_length) = (sequence.duration(old), sequence.duration(new));
-			// 半フレーム以内なら最後まで流していたとみなす
-			let to_the_end = instance.source_offset + instance.duration() >= old_length - 0.5 / old;
-			let scale = old / new;
-			let offset = instance.source_offset * scale;
-			let duration = if to_the_end {
-				(new_length - offset).max(1.0 / new)
-			} else {
-				instance.duration() * scale
+		}
+		for id in grown {
+			let Some(instance) = self.get(id) else {
+				continue;
 			};
-			instance.source_offset = offset;
-			instance.set_duration(duration);
-			if let InstanceContent::Media(source) = instance.content_mut() {
-				source.info.fps = Some(new);
-				source.info.duration = Some(new_length);
+			let (track, start, duration) = (instance.track_index(), instance.start_time(), instance.duration());
+			if !self.is_track_free(track, start, duration, Some(id)) {
+				let free = self.find_free_track(start, duration);
+				if let Some(instance) = self.get_mut(id) {
+					instance.set_track_index(free);
+				}
 			}
 		}
 	}

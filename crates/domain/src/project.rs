@@ -1300,6 +1300,39 @@ mod tests {
 		assert!((layer(&project, whole).duration() - 1.0).abs() < 1e-5);
 	}
 
+	/// A sequence slowed down into the next layer on its track moves to a
+	/// free track instead of overlapping it.
+	#[test]
+	fn slowed_sequences_do_not_overlap_the_next_layer() {
+		let mut project = Project::default();
+		let sequence = ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 4, [1, 48]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 48.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence,
+			48.0,
+		);
+		let composition = project.composition_mut(&comp).unwrap();
+		let mut first = Instance::new(InstanceId::new(0), NodeId::new(0), "f", 0.0, 1.0);
+		first.set_content(InstanceContent::Media(source));
+		let first = composition.insert_instance(first, Some(0));
+		let next = composition.insert_instance(
+			Instance::new(InstanceId::new(0), NodeId::new(1), "next", 1.0, 1.0),
+			Some(0),
+		);
+		assert_eq!(composition.get(next).unwrap().track_index(), 0);
+
+		project.set_frame_rate(asset, Some(24.0));
+		let composition = project.composition(&comp).unwrap();
+		let (first, next) = (composition.get(first).unwrap(), composition.get(next).unwrap());
+		assert!((first.duration() - 2.0).abs() < 1e-5);
+		assert_eq!(next.track_index(), 0, "the other layer stays");
+		assert_ne!(first.track_index(), 0, "the longer one moves");
+	}
+
 	#[test]
 	fn precompose_moves_layers_into_a_nested_comp() {
 		let mut project = Project::default();

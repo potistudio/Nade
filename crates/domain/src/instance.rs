@@ -865,6 +865,81 @@ impl Instance {
 			.flatten()
 	}
 
+	/// Has a media layer play `footage` (see [`crate::Composition::replace_footage`]);
+	/// `composition_fps` is the rate of the composition it is in. Other
+	/// layers stay as they are.
+	pub fn play_footage(&mut self, footage: &crate::Footage, composition_fps: f32) {
+		let InstanceContent::Media(source) = &mut self.content else {
+			return;
+		};
+		source.path = footage.path.clone();
+		if matches!(source.kind, MediaKind::Video | MediaKind::Audio) && footage.sequence.is_none() {
+			source.kind = if footage.info.has_video {
+				MediaKind::Video
+			} else {
+				MediaKind::Audio
+			};
+		}
+		source.info = match &footage.sequence {
+			Some(sequence) => {
+				let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
+				MediaInfo {
+					width: footage.info.width,
+					height: footage.info.height,
+					duration: Some(sequence.duration(fps)),
+					..source.info
+				}
+			}
+			None => footage.info,
+		};
+		source.sequence = footage.sequence.clone();
+		if source
+			.exr_layer
+			.as_ref()
+			.is_some_and(|pass| !footage.exr_passes.contains(pass))
+		{
+			source.exr_layer = None;
+		}
+		self.fit_to_source();
+	}
+
+	/// Has an image sequence layer play at `fps` (`composition_fps`: the
+	/// rate of its composition, for a layer that does not know its own). It
+	/// keeps showing the same frames, faster or slower: its trim scales with
+	/// the rate, and one that played to the last frame still does. It keeps
+	/// where it starts. Returns whether it got longer.
+	pub fn set_sequence_rate(&mut self, fps: f32, composition_fps: f32) -> bool {
+		let new = fps.max(1.0);
+		let InstanceContent::Media(source) = &self.content else {
+			return false;
+		};
+		let Some(sequence) = &source.sequence else {
+			return false;
+		};
+		let old = source.info.fps.unwrap_or(composition_fps).max(1.0);
+		if (old - new).abs() < 1e-4 {
+			return false;
+		}
+		let (old_length, new_length) = (sequence.duration(old), sequence.duration(new));
+		// 半フレーム以内なら最後まで流していたとみなす
+		let to_the_end = self.source_offset + self.duration >= old_length - 0.5 / old;
+		let scale = old / new;
+		let offset = self.source_offset * scale;
+		let duration = if to_the_end {
+			(new_length - offset).max(1.0 / new)
+		} else {
+			self.duration * scale
+		};
+		let grown = duration > self.duration;
+		self.source_offset = offset;
+		self.duration = duration;
+		if let InstanceContent::Media(source) = &mut self.content {
+			source.info.fps = Some(new);
+			source.info.duration = Some(new_length);
+		}
+		grown
+	}
+
 	/// Keeps the layer within its footage after the footage got shorter: the
 	/// in point and the length are cut to what the footage still holds.
 	pub fn fit_to_source(&mut self) {
