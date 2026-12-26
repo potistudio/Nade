@@ -1,7 +1,7 @@
 //! Typed messages and property groups of the panel.
 
 use iced::widget::text_editor;
-use nade_core::color::{InputColorSpace, Look, ViewTransform};
+use nade_core::color::{AlphaMode, InputColorSpace, Look, ViewTransform};
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
@@ -706,6 +706,8 @@ pub enum InspectorMessage {
 	/// View transform applied as the footage of a media layer's asset comes
 	/// in (`None`: kept as scene-linear light).
 	SetFootageView(Option<ViewTransform>),
+	/// How the footage of a media layer's asset stores its alpha.
+	SetFootageAlpha(AlphaMode),
 	/// Look of the footage's input view.
 	SetFootageLook(Look),
 	/// Exposure of the footage's input view, in stops.

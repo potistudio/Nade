@@ -8,7 +8,7 @@ use nade_constants::style::{
 	FONT_TINY, FONT_UI, SPACE_1, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
-use nade_core::color::{InputColor, InputColorSpace, ViewTransform};
+use nade_core::color::{AlphaMode, InputColor, InputColorSpace, ViewTransform};
 use nade_domain::{Asset, AssetType, MediaKind, MediaSource};
 
 use crate::InspectorMessage;
@@ -40,6 +40,30 @@ impl std::fmt::Display for InputViewChoice {
 			None => f.write_str("None"),
 		}
 	}
+}
+
+/// An entry of the footage "Alpha" picker; Auto says what it means for
+/// this footage (`auto`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AlphaChoice {
+	mode: AlphaMode,
+	auto: AlphaMode,
+}
+
+impl std::fmt::Display for AlphaChoice {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self.mode {
+			AlphaMode::Auto => write!(f, "Auto ({})", self.auto),
+			mode => f.write_str(mode.label()),
+		}
+	}
+}
+
+/// Whether the footage at `path` decodes as float pixels (OpenEXR), which
+/// decides what Auto alpha means.
+fn decodes_as_float(path: &std::path::Path) -> bool {
+	path.extension()
+		.is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
 }
 
 /// Facts of a media layer's footage, then how its asset is read.
@@ -86,6 +110,7 @@ pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>)
 		let data = source.exr_layer.as_deref().is_some_and(nade_core::is_data_pass);
 		rows = rows.push(input_color_rows(
 			color,
+			decodes_as_float(&source.path),
 			data.then_some("Data pass: read as Non-Color, without the view"),
 			view_unavailable,
 		));
@@ -251,7 +276,8 @@ pub(crate) fn asset_rows<'a>(
 				.any(|pass| nade_core::is_data_pass(pass))
 				.then_some("Data passes stay Non-Color"),
 		};
-		rows = rows.push(input_color_rows(asset.color, note, view_unavailable));
+		let float = asset.source_path.as_deref().is_some_and(decodes_as_float);
+		rows = rows.push(input_color_rows(asset.color, float, note, view_unavailable));
 	}
 	if asset.kind() == AssetType::ImageSequence {
 		rows = rows.push(rate_row(asset.frame_rate, None));
@@ -285,10 +311,12 @@ pub(crate) fn asset_rows<'a>(
 	rows.into()
 }
 
-/// Color space and input view of an asset (every layer made from it
-/// follows them), with `note` under the color space.
+/// Color space, alpha and input view of an asset (every layer made from it
+/// follows them), with `note` under the color space. `float`: the footage
+/// decodes as float pixels.
 fn input_color_rows<'a>(
 	color: InputColor,
+	float: bool,
 	note: Option<&'static str>,
 	view_unavailable: Option<String>,
 ) -> Element<'a, InspectorMessage> {
@@ -312,6 +340,20 @@ fn input_color_rows<'a>(
 		// データのパスは設定によらず色として扱わない
 		rows = rows.push(remark(text.to_string(), TEXT_MUTED_COLOR));
 	}
+	let auto = AlphaMode::auto_for(float);
+	let alphas: Vec<AlphaChoice> = AlphaMode::ALL.map(|mode| AlphaChoice { mode, auto }).to_vec();
+	rows = rows.push(labelled(
+		"Alpha",
+		picker(pick_list(
+			alphas,
+			Some(AlphaChoice {
+				mode: color.alpha,
+				auto,
+			}),
+			|choice: AlphaChoice| InspectorMessage::SetFootageAlpha(choice.mode),
+		))
+		.into(),
+	));
 	let views: Vec<InputViewChoice> = std::iter::once(InputViewChoice(None))
 		.chain(
 			ViewTransform::ALL

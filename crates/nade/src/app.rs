@@ -2758,6 +2758,7 @@ impl App {
 			| InspectorMessage::SetCompositionLook(_)
 			| InspectorMessage::SetCompositionExposure(_) => self.apply_composition_setting(msg),
 			InspectorMessage::SetFootageColorSpace(_)
+			| InspectorMessage::SetFootageAlpha(_)
 			| InspectorMessage::SetFootageView(_)
 			| InspectorMessage::SetFootageLook(_)
 			| InspectorMessage::SetFootageExposure(_) => self.apply_footage_color(msg),
@@ -3293,6 +3294,7 @@ impl App {
 		let color = &mut asset.color;
 		match msg {
 			InspectorMessage::SetFootageColorSpace(space) => color.space = space,
+			InspectorMessage::SetFootageAlpha(alpha) => color.alpha = alpha,
 			InspectorMessage::SetFootageView(transform) => {
 				// 別のビューに替えても Look と露出は残す（Look はそのビューに無ければ None 扱い）
 				let kept = color.view.unwrap_or_default();
