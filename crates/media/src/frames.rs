@@ -9,6 +9,7 @@ use nade_core::ImageSequence;
 use nade_core::color::{InputColor, InputColorKey};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::Picture;
@@ -23,9 +24,17 @@ const PREFETCH_FRAMES: i64 = 6;
 /// Largest step between two requests still treated as forward playback.
 const MAX_PLAY_STEP: i64 = 2;
 
-/// Full-size frame (`None` when it failed to load) and the revision of the
-/// file it was read from, filled once by whichever thread decodes it first.
-type Slot = Arc<OnceLock<(u64, Option<Arc<Picture>>)>>;
+/// One frame being decoded, shared with the thread decoding it ahead.
+#[derive(Default)]
+struct Decoding {
+	/// Full-size frame (`None` when it failed to load) and the revision of
+	/// the file it was read from.
+	done: OnceLock<(u64, Option<Arc<Picture>>)>,
+	/// A thread took on decoding it.
+	started: AtomicBool,
+}
+
+type Slot = Arc<Decoding>;
 /// Frame file, the OpenEXR layer read from it and how it is interpreted.
 type FrameKey = (PathBuf, Option<String>, InputColorKey);
 
@@ -38,7 +47,7 @@ struct Entry {
 
 impl Entry {
 	fn bytes(&self) -> usize {
-		let full = self.slot.get().and_then(|(_, picture)| picture.as_ref());
+		let full = self.slot.done.get().and_then(|(_, picture)| picture.as_ref());
 		full.into_iter()
 			.chain(&self.mips)
 			.map(|picture| picture.byte_size())
@@ -87,8 +96,13 @@ impl FrameCache {
 			exr_layer.map(str::to_owned),
 			color.key(),
 		);
-		let slot = self.touch(&file);
-		let full = slot.get_or_init(|| decode(&file, color)).1.clone()?;
+		let (revision, full) = read(&self.touch(&file), &file, color);
+		// 先読みが読んでいる間に書き換わっていたら、今のファイルを読む
+		let full = if revision == crate::revision::revision(&file.0) {
+			full
+		} else {
+			read(&self.touch(&file), &file, color).1
+		}?;
 		let picture = self.level(&file, full, mip_level(scale) as usize);
 		self.evict();
 		Some(picture)
@@ -105,6 +119,7 @@ impl FrameCache {
 		});
 		if entry
 			.slot
+			.done
 			.get()
 			.is_some_and(|(revision, _)| *revision != crate::revision::revision(&file.0))
 		{
@@ -128,10 +143,14 @@ impl FrameCache {
 			previous = number;
 			let file = (sequence.path(number), exr_layer.map(str::to_owned), color.key());
 			let slot = self.touch(&file);
-			if slot.get().is_none() {
+			// 読み始めたフレームはもう一度は投げない
+			if slot.done.get().is_none() && !slot.started.swap(true, Ordering::AcqRel) {
 				let color = *color;
 				rayon::spawn(move || {
-					slot.get_or_init(|| decode(&file, &color));
+					// 読みかけで止まっても、待っている描画が止まらないよう必ず埋める
+					let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&file, &color)))
+						.unwrap_or((0, None));
+					let _ = slot.done.set(decoded);
 				});
 			}
 		}
@@ -183,6 +202,21 @@ impl FrameCache {
 	}
 }
 
+/// The frame of `slot`: decoded already, waited for while a prefetch
+/// decodes it, or decoded here. Nothing is decoded while holding the slot,
+/// so a thread that helps the rayon pool meanwhile cannot wait on itself.
+fn read(slot: &Slot, file: &FrameKey, color: &InputColor) -> (u64, Option<Arc<Picture>>) {
+	if let Some(done) = slot.done.get() {
+		return done.clone();
+	}
+	// rayon のワーカーは待たずに自分で読む（待つと先読みを進める手が足りなくなる）
+	if slot.started.swap(true, Ordering::AcqRel) && rayon::current_thread_index().is_none() {
+		return slot.done.wait().clone();
+	}
+	let _ = slot.done.set(decode(file, color));
+	slot.done.get().cloned().unwrap_or((0, None))
+}
+
 fn decode((path, exr_layer, _): &FrameKey, color: &InputColor) -> (u64, Option<Arc<Picture>>) {
 	let exr_layer = exr_layer.as_deref();
 	let revision = crate::revision::note_read(path);
@@ -219,6 +253,35 @@ mod tests {
 			panic!("PNG frames stay sRGB");
 		};
 		image.get_pixel(0, 0).0[0]
+	}
+
+	/// Frames read through a color conversion decode on the rayon pool
+	/// while others are decoded ahead: playing forward must not stall.
+	#[test]
+	fn converted_frames_play_forward_without_stalling() {
+		let dir = std::env::temp_dir().join(format!("nade-media-frames-stall-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let sequence = ImageSequence::from_numbers(dir, "f_".into(), ".png".into(), 3, 1..=40).unwrap();
+		for number in 1..=40 {
+			image::RgbaImage::from_pixel(96, 64, image::Rgba([number as u8, 0, 0, 200]))
+				.save(sequence.path(number))
+				.unwrap();
+		}
+		let color = InputColor {
+			space: nade_core::color::InputColorSpace::AcesCg,
+			..InputColor::default()
+		};
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let mut cache = FrameCache::new();
+			for index in 0..40 {
+				assert!(cache.frame(&sequence, None, &color, 1, index, 1.0).is_some());
+			}
+			done.send(()).unwrap();
+		});
+		finished
+			.recv_timeout(std::time::Duration::from_secs(60))
+			.expect("playback stalled");
 	}
 
 	#[test]
@@ -270,7 +333,7 @@ mod tests {
 		cache.frame(&sequence, None, &InputColor::default(), 7, 1, 1.0);
 		// 2 の次に見えるのは 4（3 は欠けている）
 		let ahead = Arc::clone(&cache.entries[&(sequence.path(4), None, InputColorKey::default())].slot);
-		let picture = ahead.wait().1.clone().expect("prefetched frame decodes");
+		let picture = ahead.done.wait().1.clone().expect("prefetched frame decodes");
 		assert_eq!(red(&picture), 4);
 		assert!(
 			!cache
