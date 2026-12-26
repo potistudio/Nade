@@ -217,6 +217,17 @@ mod tests {
 	}
 
 	#[test]
+	fn glow_keeps_color_within_alpha_below_one() {
+		let mut surface = square();
+		glow(&mut surface, &ctx(), 0.2, 4.0, 3.0);
+		for pixel in &surface.pixels {
+			let peak = pixel[0].max(pixel[1]).max(pixel[2]);
+			// 1 を超える光（HDR）だけが αを超えてよい
+			assert!(peak <= pixel[3] + 1e-5 || pixel[3] >= 1.0, "{pixel:?}");
+		}
+	}
+
+	#[test]
 	fn find_edges_marks_borders() {
 		let mut surface = Surface::new(6, 1);
 		surface.pixels = vec![

@@ -156,9 +156,16 @@ pub fn sharpen(surface: &mut Surface, amount: f32) {
 			source.clamped(xi, yi + 1),
 		];
 		let mut out = center;
+		// 透けている画素は、αを超える光を新たに作らない（不透明なら HDR の光も強める）
+		let opaque = center[3] >= 1.0;
 		for channel in 0..3 {
 			let average = neighbours.iter().map(|pixel| pixel[channel]).sum::<f32>() / 4.0;
-			out[channel] = (center[channel] + (center[channel] - average) * k).max(0.0);
+			let ceiling = if opaque {
+				f32::INFINITY
+			} else {
+				center[channel].max(center[3])
+			};
+			out[channel] = (center[channel] + (center[channel] - average) * k).clamp(0.0, ceiling);
 		}
 		out
 	});
@@ -172,6 +179,20 @@ mod tests {
 		let mut surface = Surface::new(41, 41);
 		surface.pixels[20 * 41 + 20] = [1.0; 4];
 		surface
+	}
+
+	#[test]
+	fn sharpen_keeps_color_within_alpha() {
+		// 透明に挟まれた半透明の点は持ち上がっても、色がαを超えない
+		let mut surface = Surface::new(3, 1);
+		surface.pixels = vec![[0.0; 4], [0.5, 0.5, 0.5, 0.5], [0.0; 4]];
+		sharpen(&mut surface, 100.0);
+		assert_eq!(surface.get(1, 0), [0.5; 4]);
+		// 不透明な画素は 1 を超えて強まる
+		let mut surface = Surface::new(3, 1);
+		surface.pixels = vec![[0.0, 0.0, 0.0, 1.0], [2.0, 2.0, 2.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+		sharpen(&mut surface, 100.0);
+		assert!(surface.get(1, 0)[0] > 2.0);
 	}
 
 	#[test]
