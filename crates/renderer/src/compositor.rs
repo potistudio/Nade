@@ -226,28 +226,36 @@ pub(crate) struct Paint {
 }
 
 /// Blend a premultiplied linear source onto a premultiplied linear canvas
-/// pixel. Light past 1 is kept.
+/// pixel. Light past 1 is kept, negative light dropped. A source with no
+/// alpha but some color (a render's emission) adds its light.
 #[inline]
 pub(crate) fn composite(pixel: &mut [f32; 4], source: [f32; 4], blend: BlendMode) {
-	let sa = source[3].clamp(0.0, 1.0);
-	if sa <= 0.0 {
+	if is_empty(source) {
 		return;
 	}
+	let sa = source[3].clamp(0.0, 1.0);
 	let ba = pixel[3];
 	let keep = 1.0 - sa;
 	for channel in 0..3 {
-		let (cs, cb) = (source[channel], pixel[channel]);
+		let (cs, cb) = (source[channel].max(0.0), pixel[channel]);
 		pixel[channel] = match blend {
 			BlendMode::Normal => cs + cb * keep,
 			mode => {
-				// W3C compositing: 乗算済みのまま非 Normal を混ぜる
+				// W3C compositing: 乗算済みのまま非 Normal を混ぜる。α が 0 の光は
+				// α を 0 に近づけた極限で混ぜる（Screen や Add なら足される）
 				let straight_b = if ba > 0.0 { cb / ba } else { 0.0 };
-				let straight_s = cs / sa;
-				cs * (1.0 - ba) + cb * keep + sa * ba * mode.channel(straight_b, straight_s)
+				let sa_mix = sa.max(1e-12);
+				cs * (1.0 - ba) + cb * keep + sa_mix * ba * mode.channel(straight_b, cs / sa_mix)
 			}
 		};
 	}
 	pixel[3] = sa + ba * keep;
+}
+
+/// Whether a premultiplied pixel adds nothing: no alpha and no light.
+#[inline]
+fn is_empty(pixel: [f32; 4]) -> bool {
+	!pixel.iter().any(|value| *value > 0.0)
 }
 
 /// Blend a canvas-sized effect result onto the canvas.
@@ -262,13 +270,7 @@ pub(crate) fn composite_surface(canvas: &mut Surface, surface: &Surface, paint: 
 		.par_iter_mut()
 		.zip(surface.pixels.par_iter())
 		.for_each(|(pixel, color)| {
-			let alpha = color[3].clamp(0.0, 1.0);
-			if alpha <= 0.0 {
-				return;
-			}
-			// 負の光は捨て、1 を超える光は残す
-			let premultiplied = [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), alpha];
-			composite(pixel, premultiplied.map(|c| c * opacity), blend);
+			composite(pixel, color.map(|c| c * opacity), blend);
 		});
 }
 
@@ -340,11 +342,7 @@ fn raster(canvas: &mut Surface, mapping: &LayerMapping, paint: &Paint, shade: im
 			let py = y as f32 + 0.5;
 			for x in x0..x1 {
 				let (lx, ly) = mapping.to_local(x as f32 + 0.5, py);
-				let color = shade(lx, ly);
-				if color[3] <= 0.0 {
-					continue;
-				}
-				composite(&mut row[x as usize], color.map(|c| c * opacity), blend);
+				composite(&mut row[x as usize], shade(lx, ly).map(|c| c * opacity), blend);
 			}
 		});
 }
@@ -475,6 +473,22 @@ mod tests {
 				color,
 			},
 		)
+	}
+
+	/// Emission with no alpha adds its light; negative light is dropped.
+	#[test]
+	fn light_without_alpha_adds_and_negative_light_is_dropped() {
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [2.0, 0.0, 0.0, 0.0], BlendMode::Normal);
+		assert_eq!(pixel, [2.25, 0.25, 0.25, 1.0]);
+		composite(&mut pixel, [0.5, 0.0, 0.0, 0.0], BlendMode::Screen);
+		assert_eq!(pixel, [2.75, 0.25, 0.25, 1.0]);
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [-0.5, 0.25, 0.0, 0.5], BlendMode::Normal);
+		assert_eq!(pixel, [0.125, 0.375, 0.125, 1.0]);
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [0.0; 4], BlendMode::Multiply);
+		assert_eq!(pixel, [0.25, 0.25, 0.25, 1.0]);
 	}
 
 	#[test]
