@@ -58,24 +58,12 @@ impl ExportSettings {
 			.collect();
 		args.extend(audio_inputs(&audio));
 
-		let mut filters = Vec::new();
-		// yuv420p は偶数サイズが必要
-		if self.width % 2 == 1 || self.height % 2 == 1 {
-			filters.push("[0:v]pad=ceil(iw/2)*2:ceil(ih/2)*2[vout]".to_string());
-		}
+		let mut filters = vec![self.video_filter()];
 		if !audio.is_empty() {
 			filters.push(audio_mix_graph(&audio, 1, ""));
 		}
-		if !filters.is_empty() {
-			args.extend(["-filter_complex".to_string(), filters.join(";")]);
-		}
-
-		let video = if filters.iter().any(|filter| filter.ends_with("[vout]")) {
-			"[vout]"
-		} else {
-			"0:v"
-		};
-		args.extend(["-map".to_string(), video.to_string()]);
+		args.extend(["-filter_complex".to_string(), filters.join(";")]);
+		args.extend(["-map", "[vout]"].map(String::from));
 		if !audio.is_empty() {
 			// ffmpeg 9.1 の aac エンコーダーは、無音から立ち上がるモノラル音声を 192kbps で符号化すると
 			// 処理が終了しない。出力をステレオに固定してこの条件を回避する。
@@ -100,6 +88,25 @@ impl ExportSettings {
 		args.push(format!("{:.6}", self.duration));
 		args.push(self.path.to_string_lossy().into_owned());
 		args
+	}
+
+	/// Filter graph turning the RGBA frames into limited range BT.709
+	/// `[vout]`, tagged as such. Left to itself, FFmpeg converts with the
+	/// BT.601 matrix and tags nothing, so players show HD in other colors.
+	///
+	/// Only the matrix is applied: the frames keep their display encoded
+	/// values, which players decode with the BT.709 curve they are tagged with.
+	fn video_filter(&self) -> String {
+		// yuv420p は偶数サイズが必要
+		let pad = if self.width % 2 == 1 || self.height % 2 == 1 {
+			"pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+		} else {
+			""
+		};
+		format!(
+			"[0:v]{pad}scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,\
+			 setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]"
+		)
 	}
 }
 
@@ -295,10 +302,10 @@ mod tests {
 	}
 
 	#[test]
-	fn video_only_maps_the_pipe() {
+	fn video_only_maps_the_filtered_pipe() {
 		let args = settings(Vec::new()).ffmpeg_args();
-		assert!(args.windows(2).any(|pair| pair == ["-map", "0:v"]));
-		assert!(!args.contains(&"-filter_complex".to_string()));
+		assert!(args.windows(2).any(|pair| pair == ["-map", "[vout]"]));
+		assert!(!args.contains(&"[aout]".to_string()));
 		assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
 	}
 
@@ -370,5 +377,63 @@ mod tests {
 		assert!(std::fs::metadata(&settings.path).unwrap().len() > 0);
 		let info = nade_media::probe(&settings.path).unwrap();
 		assert_eq!((info.width, info.height), (66, 36));
+	}
+
+	/// The file holds BT.709 values, says so, and reads back as the colors
+	/// that were written.
+	#[test]
+	fn encodes_bt709_and_tags_it() {
+		let dir = std::env::temp_dir().join(format!("nade-encoder-bt709-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let mut settings = settings(Vec::new());
+		settings.path = dir.join("red.mp4");
+		let mut encoder = FfmpegEncoder::new(settings.clone());
+		if encoder.prepare().is_err() {
+			eprintln!("ffmpeg unavailable; skipping");
+			return;
+		}
+		let frame = FrameBuffer {
+			width: settings.width,
+			height: settings.height,
+			data: [255, 0, 0, 255].repeat((settings.width * settings.height) as usize),
+		};
+		for index in 0..30 {
+			encoder.encode_frame(&frame, index).unwrap();
+		}
+		encoder.finish().unwrap();
+
+		let probed = Command::new(nade_media::ffprobe_path())
+			.args(["-v", "error", "-of", "default=nw=1", "-show_entries"])
+			.arg("stream=color_range,color_space,color_transfer,color_primaries")
+			.arg(&settings.path)
+			.output()
+			.unwrap();
+		let tags = String::from_utf8_lossy(&probed.stdout).into_owned();
+		for tag in [
+			"color_range=tv",
+			"color_space=bt709",
+			"color_transfer=bt709",
+			"color_primaries=bt709",
+		] {
+			assert!(tags.contains(tag), "missing {tag}: {tags}");
+		}
+
+		let decoded = Command::new(nade_media::ffmpeg_path())
+			.args(["-v", "error", "-i"])
+			.arg(&settings.path)
+			.args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+			.output()
+			.unwrap()
+			.stdout;
+		let luma = (settings.width * settings.height) as usize;
+		// 赤は BT.709 で (63, 102, 240)、BT.601 なら (81, 90, 240)
+		let yuv = [decoded[0], decoded[luma], decoded[luma + luma / 4]];
+		for (value, expected) in yuv.into_iter().zip([63u8, 102, 240]) {
+			assert!(value.abs_diff(expected) <= 2, "{yuv:?}");
+		}
+
+		let mut decoder = nade_media::VideoDecoder::new(&settings.path, 30.0, Some(1.0), (64, 36));
+		let red = decoder.frame_at(0.5).expect("frame decodes").linear_pixel(32, 18);
+		assert!(red[0] > 0.97 && red[1] < 0.01 && red[2] < 0.01, "{red:?}");
 	}
 }
