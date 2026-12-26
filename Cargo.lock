@@ -3036,6 +3036,7 @@ dependencies = [
  "nade_core",
  "nade_curve_editor_panel",
  "nade_domain",
+ "nade_gpu",
  "nade_inspector_panel",
  "nade_media",
  "nade_panel_system",
@@ -3117,6 +3118,7 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "wgpu 27.0.1",
 ]
 
 [[package]]
@@ -3186,6 +3188,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nade_gpu"
+version = "0.0.1"
+dependencies = [
+ "pollster 0.4.0",
+ "tracing",
+ "wgpu 27.0.1",
+]
+
+[[package]]
 name = "nade_inspector_panel"
 version = "0.0.1"
 dependencies = [
@@ -3241,16 +3252,23 @@ name = "nade_renderer"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytemuck",
+ "bytes",
+ "half",
  "image",
  "nade_color",
  "nade_core",
  "nade_domain",
+ "nade_effect_model",
  "nade_effects",
  "nade_encoder",
+ "nade_gpu",
  "nade_media",
  "nade_text_render",
  "nade_typography",
  "rayon",
+ "tracing",
+ "wgpu 27.0.1",
 ]
 
 [[package]]
@@ -3299,6 +3317,7 @@ dependencies = [
  "iced",
  "nade_constants",
  "nade_core",
+ "nade_gpu",
  "nade_typography",
  "wgpu 27.0.1",
 ]

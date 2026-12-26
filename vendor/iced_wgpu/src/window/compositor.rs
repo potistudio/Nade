@@ -154,7 +154,9 @@ impl Compositor {
 
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
             max_bind_groups: 2,
-            max_non_sampler_bindings: 2048,
+            // Nade renders its frames on this device too, which takes a few
+            // bindings per layer and effect.
+            max_non_sampler_bindings: 65_536,
             ..limits
         });
 

@@ -55,6 +55,8 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 iced = { version = "0.14.0", features = ["advanced", "canvas", "svg"] }
 iced-squircle = "1.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
+# Must stay the version iced_wgpu uses: the viewer and the renderer share its device
+wgpu = "27.0.1"
 
 # Nade
 nade_audio = { path = "crates/audio" }
@@ -66,6 +68,7 @@ nade_domain = { path = "crates/domain" }
 nade_effect_model = { path = "crates/effect_model" }
 nade_effects = { path = "crates/effects" }
 nade_encoder = { path = "crates/encoder" }
+nade_gpu = { path = "crates/gpu" }
 nade_inspector_panel = { path = "crates/inspector_panel" }
 nade_media = { path = "crates/media" }
 nade_timeline_panel = { path = "crates/timeline_panel" }

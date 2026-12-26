@@ -1,0 +1,17 @@
+[package]
+name = "nade_gpu"
+description = "GPU device shared between the viewer and the renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pollster = "0.4.0"
+tracing.workspace = true
+wgpu.workspace = true
