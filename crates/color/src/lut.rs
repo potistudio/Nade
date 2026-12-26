@@ -11,6 +11,11 @@ pub(crate) struct Lut3d {
 }
 
 impl Lut3d {
+	/// Entries per axis, and the entries (red fastest, then green, blue).
+	pub(crate) fn entries(&self) -> (usize, &[[f32; 3]]) {
+		(self.size, &self.data)
+	}
+
 	/// Reads a `.cube` file (domain 0 to 1).
 	pub(crate) fn parse_cube(text: &str) -> Result<Self, String> {
 		let mut size = None;

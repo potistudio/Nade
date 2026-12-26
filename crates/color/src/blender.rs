@@ -12,9 +12,10 @@ use std::path::Path;
 use nade_core::color::Look;
 
 use crate::lut::{Lut1d, Lut3d};
+use crate::program::{AgxLook, AgxProgram, Table};
 use crate::punchy::{PUNCHY, PUNCHY_HI, PUNCHY_LO};
 
-type Matrix = [[f32; 3]; 3];
+pub type Matrix = [[f32; 3]; 3];
 
 /// Linear Rec.709 → Linear FilmLight E-Gamut.
 const REC709_TO_EGAMUT: Matrix = [
@@ -42,6 +43,9 @@ const AGX_INSET: Matrix = [
 ];
 /// "AgX - Greyscale" luminance weights (in AgX Log's inset primaries).
 const AGX_GREY: [f32; 3] = [0.258_923_54, 0.610_498_5, 0.130_577_93];
+
+/// Pivot of the contrast of AgX's looks: OpenColorIO's default, in AgX Log.
+const AGX_PIVOT: f32 = 0.4;
 
 /// Stops below / above 18% grey the AgX log encodings span (`lg2` allocation).
 const AGX_LOG: [f32; 2] = [-12.473_93, 12.526_069];
@@ -122,6 +126,21 @@ impl Agx {
 		self.form(coordinates)
 	}
 
+	/// The tables and numbers [`Self::display`] works with.
+	pub(crate) fn program(&self, look: Look) -> AgxProgram<'_> {
+		AgxProgram {
+			base: Table::of(&self.base),
+			luminance: Table::of(&self.luminance),
+			stops: AGX_LOG,
+			rec709_to_egamut: REC709_TO_EGAMUT,
+			egamut_to_rec2020: EGAMUT_TO_REC2020,
+			inset: AGX_INSET,
+			inset_inverse: self.inset_inverse,
+			rec2020_to_egamut: REC2020_TO_EGAMUT,
+			look: agx_look(look),
+		}
+	}
+
 	/// Coordinates of the forming table for scene-linear Rec.709 light:
 	/// log2 of its E-Gamut values.
 	#[inline]
@@ -155,29 +174,51 @@ impl Agx {
 
 /// An AgX look on AgX Log values.
 fn grade_agx(log: [f32; 3], look: Look) -> [f32; 3] {
-	let (contrast, saturation) = match look {
-		Look::Punchy => return log.map(punchy),
-		Look::Greyscale => {
+	match agx_look(look) {
+		AgxLook::None => log,
+		AgxLook::Curve { .. } => log.map(punchy),
+		AgxLook::Greyscale { weights } => {
 			let linear = log_decode(log, AGX_LOG);
-			let grey = AGX_GREY[0] * linear[0] + AGX_GREY[1] * linear[1] + AGX_GREY[2] * linear[2];
-			return log_encode([grey; 3], AGX_LOG);
+			let grey = weights[0] * linear[0] + weights[1] * linear[1] + weights[2] * linear[2];
+			log_encode([grey; 3], AGX_LOG)
 		}
+		AgxLook::Grade {
+			pivot,
+			contrast,
+			saturation,
+		} => grading_primary_log(log, pivot, contrast, saturation),
+	}
+}
+
+fn agx_look(look: Look) -> AgxLook {
+	let (contrast, saturation) = match look {
+		Look::None => return AgxLook::None,
+		Look::Punchy => {
+			return AgxLook::Curve {
+				values: &PUNCHY,
+				range: [PUNCHY_LO, PUNCHY_HI],
+			};
+		}
+		Look::Greyscale => return AgxLook::Greyscale { weights: AGX_GREY },
 		Look::VeryHighContrast => (1.57, 0.9),
 		Look::HighContrast => (1.4, 0.95),
 		Look::MediumHighContrast => (1.2, 1.0),
 		Look::MediumLowContrast => (0.9, 1.05),
 		Look::LowContrast => (0.8, 1.1),
 		Look::VeryLowContrast => (0.7, 1.15),
-		Look::BaseContrast | Look::MediumContrast | Look::None => (1.0, 1.0),
+		Look::BaseContrast | Look::MediumContrast => (1.0, 1.0),
 	};
-	grading_primary_log(log, contrast, saturation)
+	AgxLook::Grade {
+		pivot: AGX_PIVOT,
+		contrast,
+		saturation,
+	}
 }
 
 /// OpenColorIO's GradingPrimaryTransform, log style, with only contrast
-/// (around its default pivot, AgX Log 0.4) and saturation set.
-fn grading_primary_log(log: [f32; 3], contrast: f32, saturation: f32) -> [f32; 3] {
-	const PIVOT: f32 = 0.4;
-	let contrasted = log.map(|value| (value - PIVOT) * contrast + PIVOT);
+/// (around `pivot`) and saturation set.
+fn grading_primary_log(log: [f32; 3], pivot: f32, contrast: f32, saturation: f32) -> [f32; 3] {
+	let contrasted = log.map(|value| (value - pivot) * contrast + pivot);
 	let luma = 0.2126 * contrasted[0] + 0.7152 * contrasted[1] + 0.0722 * contrasted[2];
 	contrasted.map(|value| luma + (value - luma) * saturation)
 }
@@ -278,7 +319,7 @@ mod tests {
 	#[test]
 	fn grading_matches_opencolorio() {
 		// OpenColorIO の GradingPrimaryTransform (log, contrast 1.4, saturation 0.95)
-		let out = grading_primary_log([0.6, 0.4, 0.2], 1.4, 0.95);
+		let out = grading_primary_log([0.6, 0.4, 0.2], AGX_PIVOT, 1.4, 0.95);
 		for (value, expected) in out.into_iter().zip([0.667_965_6, 0.401_965_6, 0.135_965_6]) {
 			assert!((value - expected).abs() < 1e-6, "{out:?}");
 		}

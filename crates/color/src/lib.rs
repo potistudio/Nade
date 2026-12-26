@@ -16,7 +16,10 @@ mod analytic;
 mod blender;
 mod locate;
 mod lut;
+mod program;
 mod punchy;
+
+pub use program::{AgxLook, AgxProgram, DisplayProgram, Table};
 #[cfg(test)]
 mod reference;
 
@@ -93,6 +96,24 @@ impl DisplayTransform {
 	/// shown instead.
 	pub fn falls_back(&self) -> bool {
 		self.fallback
+	}
+
+	/// Linear gain the light is multiplied with first.
+	pub fn gain(&self) -> f32 {
+		self.gain
+	}
+
+	/// What [`Self::display`] computes after the gain, for running it
+	/// somewhere else (the GPU).
+	pub fn program(&self) -> DisplayProgram<'_> {
+		match &self.kind {
+			Kind::Standard => DisplayProgram::Standard,
+			Kind::Baked(table) => DisplayProgram::Baked {
+				table: Table::of(table),
+				stops: BAKED_STOPS,
+			},
+			Kind::Agx { agx, look } => DisplayProgram::Agx(Box::new(agx.program(*look))),
+		}
 	}
 
 	/// sRGB display code values (`0..=1`) of scene-linear Rec.709 light.
