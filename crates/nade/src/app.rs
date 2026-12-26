@@ -3291,7 +3291,13 @@ impl App {
 		};
 		let rate = rate.filter(|rate| rate.is_finite()).map(|rate| rate.clamp(1.0, 240.0));
 		self.project.set_frame_rate(asset, rate);
-		// レイヤーの長さが変わったのでタイムラインを作り直し、選択は戻す
+		self.rebuild_timeline();
+		self.request_preview_refresh();
+	}
+
+	/// Builds the timeline again after layers changed length outside it,
+	/// keeping the selected layer selected.
+	fn rebuild_timeline(&mut self) {
 		if let Some(composition) = self.active_composition {
 			let selected = self.project_pane.selected_id;
 			self.open_composition(composition);
@@ -3299,7 +3305,6 @@ impl App {
 				self.sync_timeline_selection_from_object(ObjectId::Instance { composition, instance });
 			}
 		}
-		self.request_preview_refresh();
 	}
 
 	fn apply_footage_color(&mut self, msg: InspectorMessage) {
@@ -3786,6 +3791,8 @@ impl App {
 		};
 		self.show_toast(Icon::Open, message);
 		self.footage_rescan_pending = true;
+		// 短い素材に替えたレイヤーは切り詰められている
+		self.rebuild_timeline();
 		self.request_preview_refresh();
 	}
 
