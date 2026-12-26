@@ -50,6 +50,8 @@ fn resolve(
 	let float = matches!(picture, Picture::Linear(_));
 	let data = exr_layer.is_some_and(nade_core::is_data_pass);
 	let (space, view) = color.resolve(float, data);
+	// Blender の表が見つからないビューは掛けない（インスペクターが「無しで読む」と知らせる）
+	let view = view.filter(|view| !DisplayTransform::new(view).falls_back());
 	(color.resolve_alpha(float, data), space, view)
 }
 
