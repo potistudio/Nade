@@ -3816,9 +3816,22 @@ impl App {
 		};
 		self.show_toast(Icon::Open, message);
 		self.footage_rescan_pending = true;
+		self.forget_vanished_pass();
 		// 短い素材に替えたレイヤーは切り詰められている
 		self.rebuild_timeline();
 		self.request_preview_refresh();
+	}
+
+	/// Drops the browser's pass selection when its asset no longer has that pass.
+	fn forget_vanished_pass(&mut self) {
+		if let Some((id, index)) = self.asset_browser.selected_pass
+			&& self
+				.project
+				.asset(id)
+				.is_none_or(|asset| index >= asset.exr_passes.len())
+		{
+			self.asset_browser.selected_pass = None;
+		}
 	}
 
 	fn pick_media_file() -> Task<Message> {
