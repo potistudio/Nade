@@ -5,7 +5,7 @@ use iced::widget::{button, column, pick_list, row, tooltip};
 use iced::{Alignment, Element, Length};
 use nade_constants::icons::{Icon, icon};
 use nade_constants::style::{
-	FONT_TINY, FONT_UI, SPACE_1, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
+	FONT_UI, SPACE_1, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR, TEXT_SECONDARY_COLOR, WARNING_COLOR,
 };
 use nade_constants::widgets::{self, button_body_center, mono_label, ui_label};
 use nade_core::color::{AlphaMode, InputColor, InputColorSpace, ViewTransform};
@@ -14,7 +14,7 @@ use nade_domain::{Asset, AssetType, MediaKind, MediaSource};
 use crate::InspectorMessage;
 use crate::draggable_number::number_field;
 use crate::target::{LayerTarget, PassChoice};
-use crate::view::{ROW_HEIGHT, labelled};
+use crate::view::{ROW_HEIGHT, labelled, note};
 
 pub(crate) fn fit_button<'a>() -> Element<'a, InspectorMessage> {
 	widgets::tip(
@@ -223,18 +223,9 @@ fn file_row<'a>(file: String, offline: bool) -> Element<'a, InspectorMessage> {
 	if !offline {
 		return file;
 	}
-	column![
-		file,
-		labelled(
-			"",
-			ui_label("Not found on disk", FONT_TINY + 1.0)
-				.color(WARNING_COLOR)
-				.width(Length::Fill)
-				.into(),
-		),
-	]
-	.spacing(SPACE_1)
-	.into()
+	column![file, note("Not found on disk".to_string(), WARNING_COLOR),]
+		.spacing(SPACE_1)
+		.into()
 }
 
 /// Facts of a media asset picked in the asset browser, then how it is read.
@@ -320,12 +311,7 @@ fn input_color_rows<'a>(
 	note: Option<&'static str>,
 	view_unavailable: Option<String>,
 ) -> Element<'a, InspectorMessage> {
-	let remark = |text: String, tint| -> Element<'a, InspectorMessage> {
-		labelled(
-			"",
-			ui_label(text, FONT_TINY + 1.0).color(tint).width(Length::Fill).into(),
-		)
-	};
+	let remark = |text: String, tint| -> Element<'a, InspectorMessage> { crate::view::note(text, tint) };
 	let mut rows = column![labelled(
 		"Color",
 		picker(pick_list(
