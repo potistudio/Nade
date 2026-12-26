@@ -259,6 +259,22 @@ pub fn replace(request: &Replacement) -> Result<Vec<(AssetId, Footage)>, String>
 	Ok(replaced)
 }
 
+/// File name of `path`.
+fn file_name(path: &Path) -> String {
+	path.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+		.unwrap_or_default()
+}
+
+/// Frame number of `frame`, a file of `sequence`.
+fn frame_number(sequence: &ImageSequence, frame: &Path) -> i64 {
+	file_name(frame)
+		.strip_prefix(sequence.prefix.as_str())
+		.and_then(|rest| rest.strip_suffix(sequence.suffix.as_str()))
+		.and_then(|digits| digits.parse().ok())
+		.unwrap_or(sequence.first)
+}
+
 fn is_on_disk(location: &Location) -> bool {
 	match location {
 		Location::File(path) => path.exists(),
@@ -272,9 +288,28 @@ fn picked_source(request: &Replacement) -> Result<ImportSource, String> {
 		(_, []) => Err("No file was picked".to_string()),
 		// 連番から 1 枚だけ選んだら、その名前の連番を今と同じフレーム範囲で読む
 		(Location::Sequence(old), [frame]) => {
-			let mut sequence = nade_media::sequence_of_frame(frame, old.first, old.last)
+			let padded = nade_media::sequence_of_frame(frame, old.first, old.last)
 				.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
-			let frames = nade_media::frames_on_disk(&sequence).map_err(|error| error.to_string())?;
+			// 0 で始まらない番号（f.11.png）は、桁埋めなしの連番かもしれない: ディスクで多く見つかるほう
+			let mut candidates = vec![padded.clone()];
+			if padded.padding > 1 {
+				candidates.push(ImageSequence {
+					padding: 1,
+					..padded.clone()
+				});
+			}
+			let mut best = None;
+			for candidate in candidates {
+				if candidate.file_name(frame_number(&candidate, frame)) != file_name(frame) {
+					continue;
+				}
+				let frames = nade_media::frames_on_disk(&candidate).map_err(|error| error.to_string())?;
+				let absent: i64 = frames.missing.iter().map(|[from, to]| to - from + 1).sum();
+				if best.as_ref().is_none_or(|(_, _, fewest)| absent < *fewest) {
+					best = Some((candidate, frames, absent));
+				}
+			}
+			let (mut sequence, frames, _) = best.ok_or_else(|| "Pick a frame of an image sequence".to_string())?;
 			if !frames.found {
 				return Err(format!(
 					"No frames {}–{} of “{}”",
@@ -460,6 +495,38 @@ mod tests {
 		assert_eq!((sequence.first, sequence.last), (1, 3), "frame 4 is past the range");
 		assert_eq!(sequence.prefix, "g_");
 		assert_eq!(sequence.missing, vec![[2, 2]]);
+	}
+
+	/// A frame of an unpadded sequence (`f.11.png` among `f.1`–`f.12`)
+	/// reads it unpadded, not as `f.01.png`.
+	#[test]
+	fn a_picked_frame_of_an_unpadded_sequence_reads_it_unpadded() {
+		let root = std::env::temp_dir().join(format!("nade-replace-unpadded-{}", std::process::id()));
+		let frames = ImageSequence::from_numbers(root.join("v2"), "f.".into(), ".png".into(), 1, 1..=12).unwrap();
+		for number in 1..=12 {
+			png(&frames.path(number), 2);
+		}
+		let request = Replacement {
+			asset: AssetId::new(1),
+			kind: AssetType::ImageSequence,
+			old: Location::Sequence(sequence(root.join("v1"))),
+			picked: vec![frames.path(11)],
+			others: Vec::new(),
+		};
+		let old = ImageSequence {
+			first: 1,
+			last: 12,
+			..sequence(root.join("v1"))
+		};
+		let request = Replacement {
+			old: Location::Sequence(old),
+			..request
+		};
+		let replaced = replace(&request).unwrap();
+		let sequence = replaced[0].1.sequence.as_ref().unwrap();
+		assert_eq!(sequence.padding, 1);
+		assert!(sequence.missing.is_empty());
+		assert_eq!(replaced[0].1.path, frames.path(1));
 	}
 
 	#[test]
