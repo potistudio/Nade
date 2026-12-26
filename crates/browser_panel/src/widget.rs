@@ -111,6 +111,7 @@ fn view_composition<'a>(composition: &'a Composition, state: &'a ProjectPaneStat
 			selected: state.selected_id == Some(object_id),
 			on_select: ProjectPaneMessage::Select(object_id),
 			on_open: ProjectPaneMessage::OpenItem(object_id),
+			on_context: Some(ProjectPaneMessage::Select(object_id)),
 		}
 		.view(),
 	];
@@ -160,6 +161,7 @@ fn view_instance<'a>(
 		selected: state.selected_id == Some(object_id),
 		on_select: ProjectPaneMessage::Select(object_id),
 		on_open: ProjectPaneMessage::OpenItem(object_id),
+		on_context: Some(ProjectPaneMessage::Select(object_id)),
 	}
 	.view()
 }

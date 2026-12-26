@@ -38,6 +38,9 @@ pub struct TreeRow<'a, Message> {
 	pub selected: bool,
 	pub on_select: Message,
 	pub on_open: Message,
+	/// Sent on a right-click, before the context menu opens (`None`: the
+	/// row ignores it).
+	pub on_context: Option<Message>,
 }
 
 impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
@@ -128,8 +131,10 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 			)
 		};
 
-		container(mouse_area(row).on_press(self.on_select).on_double_click(self.on_open))
-			.padding([0.0, SPACE_2 + 2.0])
-			.into()
+		let mut area = mouse_area(row).on_press(self.on_select).on_double_click(self.on_open);
+		if let Some(message) = self.on_context {
+			area = area.on_right_press(message);
+		}
+		container(area).padding([0.0, SPACE_2 + 2.0]).into()
 	}
 }

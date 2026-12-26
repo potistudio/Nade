@@ -456,7 +456,11 @@ impl App {
 	}
 
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
-		let pressed = matches!(message, Message::PanelSystem(PanelSystemMessage::FocusPointer));
+		// 右クリックも押下: 押したパネルの選択がメニューとインスペクターの対象になる
+		let pressed = matches!(
+			message,
+			Message::PanelSystem(PanelSystemMessage::FocusPointer) | Message::Menu(MenuMessage::OpenContext(_))
+		);
 		let mut task = self.update_message(message);
 		if std::mem::take(&mut self.footage_rescan_pending) {
 			task = Task::batch([task, self.rescan_footage(Rescan::Everything)]);
@@ -1377,6 +1381,9 @@ impl App {
 				}
 			}
 			MenuMessage::OpenContext(position) => {
+				// 右クリックしたパネルへフォーカスを移す（左クリックと同じ）
+				self.panel_system
+					.update(PanelSystemMessage::<PanelContent, AppPanelMessage>::FocusPointer);
 				// メニューの外での右クリックは閉じるだけ
 				if self.menu.take().is_none() {
 					self.menu = Some(OpenMenu {

@@ -8,6 +8,9 @@ pub enum AssetBrowserMessage {
 	Select(AssetId),
 	/// Select one pass (by index) of a multi-layer OpenEXR asset.
 	SelectPass(AssetId, usize),
+	/// Right-click on a row: select the asset (or its pass) the context menu
+	/// acts on, without arming a drag.
+	SelectForMenu(AssetId, Option<usize>),
 	ClearSelection,
 	OpenItem(AssetId),
 

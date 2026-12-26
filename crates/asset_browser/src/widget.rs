@@ -233,6 +233,7 @@ fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		selected: row.selected,
 		on_select: AssetBrowserMessage::Select(row.id),
 		on_open: AssetBrowserMessage::OpenItem(row.id),
+		on_context: Some(AssetBrowserMessage::SelectForMenu(row.id, None)),
 	}
 	.view()
 }
@@ -253,6 +254,7 @@ fn pass_row<'a>(row: PassRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		selected: row.selected,
 		on_select: select.clone(),
 		on_open: select,
+		on_context: Some(AssetBrowserMessage::SelectForMenu(row.asset, Some(row.index))),
 	}
 	.view()
 }

@@ -75,6 +75,10 @@ impl AssetBrowserState {
 				self.selected_id = Some(id);
 				self.selected_pass = Some((id, index));
 			}
+			AssetBrowserMessage::SelectForMenu(id, pass) => {
+				self.selected_id = Some(id);
+				self.selected_pass = pass.map(|index| (id, index));
+			}
 			AssetBrowserMessage::ClearSelection => {
 				self.selected_id = None;
 				self.selected_pass = None;
