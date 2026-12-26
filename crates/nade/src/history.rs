@@ -120,6 +120,14 @@ impl History {
 		self.undo.iter_mut().chain(self.redo.iter_mut()).for_each(change);
 	}
 
+	/// Takes the restored project as the current state: assets added after
+	/// the step keep their settings through a restore, so the step alone
+	/// would not match the project and the next checkpoint would record it
+	/// again.
+	fn settle(&mut self, project: &Project) {
+		self.current = project.snapshot();
+	}
+
 	/// Step back. Returns `false` when there is nothing to undo.
 	pub fn undo(&mut self, project: &mut Project) -> bool {
 		self.checkpoint(project);
@@ -129,6 +137,7 @@ impl History {
 		};
 		self.redo.push(std::mem::replace(&mut self.current, previous.clone()));
 		project.restore(previous);
+		self.settle(project);
 		true
 	}
 
@@ -144,6 +153,7 @@ impl History {
 		};
 		self.undo.push(std::mem::replace(&mut self.current, next.clone()));
 		project.restore(next);
+		self.settle(project);
 		true
 	}
 
@@ -195,6 +205,33 @@ mod tests {
 		assert!(missing(&project).is_empty());
 		assert!(history.redo(&mut project));
 		assert!(missing(&project).is_empty());
+	}
+
+	/// An asset imported after an edit survives undoing that edit, and the
+	/// steps before it stay reachable.
+	#[test]
+	fn undo_walks_past_an_import() {
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let mut history = History::new(&project);
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(0));
+		assert!(history.checkpoint(&project));
+		let plate = project.import_media("/footage/plate.png", None).unwrap();
+		assert!(history.checkpoint(&project));
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(1));
+		assert!(history.checkpoint(&project));
+
+		assert!(history.undo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().len(), 1);
+		assert!(history.undo(&mut project), "the import's step");
+		assert!(history.undo(&mut project), "the edit before the import");
+		assert!(project.composition(&comp).unwrap().is_empty());
+		assert!(project.asset(plate).is_some(), "the asset stays");
+		assert!(!history.undo(&mut project));
+		assert!(history.redo(&mut project));
+		assert!(history.redo(&mut project));
+		assert!(history.redo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().len(), 2);
 	}
 
 	#[test]
