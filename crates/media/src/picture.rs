@@ -153,7 +153,7 @@ impl LinearImage {
 	}
 
 	/// Row-major pixels.
-	pub(crate) fn pixels(&self) -> &[[f16; 4]] {
+	pub fn pixels(&self) -> &[[f16; 4]] {
 		&self.pixels
 	}
 

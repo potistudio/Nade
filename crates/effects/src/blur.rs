@@ -6,7 +6,7 @@ use crate::stack::EffectContext;
 use crate::surface::{Pixel, Surface, add4, scale4};
 
 /// Widths of three box blurs that approximate a Gaussian of `sigma`.
-fn box_sizes(sigma: f32) -> [usize; 3] {
+pub fn box_sizes(sigma: f32) -> [usize; 3] {
 	const PASSES: f32 = 3.0;
 	let ideal = (12.0 * sigma * sigma / PASSES + 1.0).sqrt();
 	let mut lower = ideal.floor() as i64;

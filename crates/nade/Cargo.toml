@@ -47,6 +47,7 @@ nade_constants.workspace = true
 nade_core.workspace = true
 nade_curve_editor_panel.workspace = true
 nade_domain.workspace = true
+nade_gpu.workspace = true
 nade_panel_system = { path = "../panel_system" }
 nade_timeline_panel.workspace = true
 nade_inspector_panel.workspace = true

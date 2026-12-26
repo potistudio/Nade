@@ -14,7 +14,8 @@ workspace = true
 [dependencies]
 nade_constants.workspace = true
 nade_core.workspace = true
+nade_gpu.workspace = true
 nade_typography.workspace = true
 iced = { workspace = true, features = ["wgpu"] }
 bytemuck = "1.25.2"
-wgpu = "27.0.1"
+wgpu.workspace = true

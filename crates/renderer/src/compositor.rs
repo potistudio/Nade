@@ -8,109 +8,209 @@
 use image::{ImageBuffer, Rgba, RgbaImage};
 use nade_color::DisplayTransform;
 use nade_core::color;
-use nade_core::{Affine, BlendMode};
+use nade_core::{Affine, BlendMode, FrameData, FrameImage};
+use nade_gpu::GpuContext;
 use nade_media::{MediaCache, Picture};
 use nade_text_render::GlyphMaskCache;
 use nade_typography::{CacheStats, TextLayoutCache};
 use rayon::prelude::*;
 
+use crate::backend::{Backend, CpuBackend};
+use crate::gpu::{GpuBackend, GpuSurface};
 use crate::scene::{LayerKind, Scene, SceneLayer};
 use nade_effects::{EffectContext, Surface};
 
 /// Stateful frame renderer. Keeps decoded footage, text layouts and glyph masks between
 /// frames, so use one per thread and feed it consecutive frames where possible.
 ///
+/// Draws on the GPU where there is one. Frames the GPU cannot take (larger
+/// than its textures, or after it failed) are drawn on the CPU.
+///
 /// The text caches are owned (not the process wide ones), so a render thread never contends
 /// with the UI for them during playback.
 #[derive(Default)]
 pub struct Compositor {
-	media: MediaCache,
-	text_layouts: TextLayoutCache,
-	glyph_masks: GlyphMaskCache,
+	sources: Sources,
+	gpu: Option<GpuBackend>,
 }
 
 impl Compositor {
+	/// On a GPU device of its own, or on the CPU without one. Opening the
+	/// device takes a moment. `NADE_CPU` in the environment keeps to the CPU.
 	pub fn new() -> Self {
+		if std::env::var_os("NADE_CPU").is_some() {
+			return Self::on_cpu();
+		}
+		GpuContext::open().map(Self::on_gpu).unwrap_or_default()
+	}
+
+	/// Draws on the CPU only.
+	pub fn on_cpu() -> Self {
 		Self::default()
+	}
+
+	/// Draws on the device of `context`.
+	pub fn on_gpu(context: GpuContext) -> Self {
+		Self {
+			gpu: Some(GpuBackend::new(context)),
+			..Self::default()
+		}
+	}
+
+	/// Moves to the device of `context`, keeping what is decoded.
+	pub fn use_gpu(&mut self, context: GpuContext) {
+		self.gpu = Some(GpuBackend::new(context));
+	}
+
+	/// Whether frames are drawn on the GPU.
+	pub fn uses_gpu(&self) -> bool {
+		self.gpu.is_some()
 	}
 
 	/// `(layout, glyph mask)` cache statistics of the text this compositor has drawn.
 	pub fn text_cache_stats(&self) -> (CacheStats, CacheStats) {
-		(self.text_layouts.stats(), self.glyph_masks.stats())
+		(self.sources.text_layouts.stats(), self.sources.glyph_masks.stats())
 	}
 
 	/// Render `scene` to an opaque 8-bit sRGB image (flattened over black,
 	/// through the scene's view transform).
 	pub fn render(&mut self, scene: &Scene) -> RgbaImage {
-		let canvas = self.render_premultiplied(scene);
-		self.media.finish_render();
+		let image = self
+			.draw_on_gpu(scene, GpuBackend::finish_image)
+			.unwrap_or_else(|| self.draw_on_cpu(scene));
+		self.sources.media.finish_render();
+		image
+	}
+
+	/// Like [`Self::render`], leaving the frame on the GPU it was drawn on.
+	pub fn render_frame(&mut self, scene: &Scene) -> FrameData {
+		let image = match self.draw_on_gpu(scene, GpuBackend::finish_texture) {
+			Some(texture) => FrameImage::Texture(texture),
+			None => FrameImage::Pixels(self.draw_on_cpu(scene).into_raw().into()),
+		};
+		self.sources.media.finish_render();
+		FrameData {
+			width: scene.width,
+			height: scene.height,
+			image,
+		}
+	}
+
+	fn draw_on_cpu(&mut self, scene: &Scene) -> RgbaImage {
+		let canvas = self.sources.render(&mut CpuBackend, scene);
 		encode_display(&canvas, &DisplayTransform::new(&scene.view))
 	}
 
+	/// `None` when the CPU has to draw the frame.
+	fn draw_on_gpu<T>(
+		&mut self,
+		scene: &Scene,
+		finish: impl FnOnce(&mut GpuBackend, GpuSurface, &DisplayTransform) -> Option<T>,
+	) -> Option<T> {
+		let gpu = self.gpu.as_mut()?;
+		if !gpu.fits(scene.width, scene.height) {
+			return None;
+		}
+		let canvas = self.sources.render(gpu, scene);
+		let frame = finish(gpu, canvas, &DisplayTransform::new(&scene.view));
+		if gpu.has_failed() {
+			tracing::error!("renderer: the GPU failed, drawing on the CPU from now on");
+			self.gpu = None;
+			return None;
+		}
+		frame
+	}
+}
+
+/// What layers show: decoded footage and laid out text.
+#[derive(Default)]
+struct Sources {
+	media: MediaCache,
+	text_layouts: TextLayoutCache,
+	glyph_masks: GlyphMaskCache,
+}
+
+impl Sources {
 	/// Render `scene` keeping its alpha (premultiplied scene-linear light).
-	fn render_premultiplied(&mut self, scene: &Scene) -> Surface {
+	fn render<B: Backend>(&mut self, backend: &mut B, scene: &Scene) -> B::Surface {
 		let fill = color::premultiplied_linear(scene.background);
-		let mut canvas = filled_surface(scene.width as usize, scene.height as usize, fill);
+		let mut canvas = backend.surface(scene.width as usize, scene.height as usize, fill);
 		for layer in &scene.layers {
-			self.draw_layer(&mut canvas, layer);
+			self.draw_layer(backend, &mut canvas, layer);
 		}
 		canvas
 	}
 
-	fn draw_layer(&mut self, canvas: &mut Surface, layer: &SceneLayer) {
+	fn draw_layer<B: Backend>(&mut self, backend: &mut B, canvas: &mut B::Surface, layer: &SceneLayer) {
 		let paint = Paint {
 			matrix: layer.matrix,
 			opacity: layer.opacity,
 			blend: layer.blend,
 		};
 		if layer.effects.is_empty() {
-			self.draw_content(canvas, layer, &paint);
+			self.draw_content(backend, canvas, layer, &paint);
 			return;
 		}
 
 		// エフェクトはレイヤー単体の絵に掛け、結果を不透明度・描画モードで合成する
-		let mut offscreen = Surface::new(canvas.width, canvas.height);
+		let [width, height] = B::size(canvas);
+		let mut offscreen = backend.surface(width, height, [0.0; 4]);
 		let flat = Paint {
 			opacity: 1.0,
 			blend: BlendMode::Normal,
 			..paint
 		};
-		self.draw_content(&mut offscreen, layer, &flat);
+		self.draw_content(backend, &mut offscreen, layer, &flat);
 		let ctx = EffectContext {
 			scale: layer.effect_scale,
 			time: layer.time,
-			width: canvas.width,
-			height: canvas.height,
+			width,
+			height,
 		};
-		nade_effects::apply_stack(&mut offscreen, &layer.effects, &ctx);
-		composite_surface(canvas, &offscreen, &paint);
+		backend.apply_effects(&mut offscreen, &layer.effects, &ctx);
+		backend.composite(canvas, &offscreen, paint.opacity, paint.blend);
+		backend.recycle(offscreen);
 	}
 
 	/// Draw what the layer shows (before effects) with `paint`.
-	fn draw_content(&mut self, canvas: &mut Surface, layer: &SceneLayer, paint: &Paint) {
-		let paint = *paint;
-		match &layer.kind {
-			LayerKind::Text(text) => crate::draw_text(
-				canvas,
-				text,
-				&paint,
-				&self.text_layouts,
-				&self.glyph_masks,
-				layer.effect_scale,
-				layer.time,
-			),
-			LayerKind::Solid { size, color } => draw_solid(canvas, &paint, *size, *color),
+	fn draw_content<B: Backend>(
+		&mut self,
+		backend: &mut B,
+		canvas: &mut B::Surface,
+		layer: &SceneLayer,
+		paint: &Paint,
+	) {
+		let scale = layer.matrix.max_scale();
+		let (picture, size) = match &layer.kind {
+			LayerKind::Text(text) => {
+				crate::draw_text(
+					backend,
+					canvas,
+					text,
+					paint,
+					&self.text_layouts,
+					&self.glyph_masks,
+					layer.effect_scale,
+					layer.time,
+				);
+				return;
+			}
+			LayerKind::Solid { size, color } => {
+				backend.draw_solid(canvas, *size, *color, paint);
+				return;
+			}
+			LayerKind::Nested { scene, size } => {
+				let nested = self.render(backend, scene);
+				backend.draw_surface(canvas, &nested, *size, paint);
+				backend.recycle(nested);
+				return;
+			}
 			LayerKind::Still {
 				path,
 				exr_layer,
 				color,
 				size,
-			} => {
-				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self.media.still(path, exr_layer.as_deref(), color, scale) {
-					draw_picture(canvas, &picture, *size, &paint);
-				}
-			}
+			} => (self.media.still(path, exr_layer.as_deref(), color, scale), *size),
 			LayerKind::Sequence {
 				sequence,
 				exr_layer,
@@ -118,40 +218,31 @@ impl Compositor {
 				key,
 				index,
 				size,
-			} => {
-				let scale = layer.matrix.max_scale();
-				if let Some(picture) =
-					self.media
-						.sequence_frame(sequence, exr_layer.as_deref(), color, *key, *index, scale)
-				{
-					draw_picture(canvas, &picture, *size, &paint);
-				}
-			}
+			} => (
+				self.media
+					.sequence_frame(sequence, exr_layer.as_deref(), color, *key, *index, scale),
+				*size,
+			),
 			LayerKind::Video {
 				path,
 				key,
 				info,
 				color,
 				source_time,
-			} => {
-				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self.media.video_frame(path, *key, info, color, *source_time, scale) {
-					let size = [info.width as f32, info.height as f32];
-					draw_picture(canvas, &picture, size, &paint);
-				}
-			}
-			LayerKind::Nested { scene, size } => {
-				let nested = self.render_premultiplied(scene);
-				let texels = (nested.width as u32, nested.height as u32);
-				draw_texels(canvas, texels, *size, &paint, |x, y| nested.get(x as usize, y as usize));
-			}
+			} => (
+				self.media.video_frame(path, *key, info, color, *source_time, scale),
+				[info.width as f32, info.height as f32],
+			),
+		};
+		if let Some(picture) = picture {
+			backend.draw_picture(canvas, &picture, size, paint);
 		}
 	}
 }
 
 /// Surface of one color. Doubling copies keep this cheap in debug builds,
 /// where a per-pixel fill of 1920x1080 is slow.
-fn filled_surface(width: usize, height: usize, pixel: [f32; 4]) -> Surface {
+pub(crate) fn filled_surface(width: usize, height: usize, pixel: [f32; 4]) -> Surface {
 	let len = width * height;
 	let mut pixels = vec![[0.0; 4]; len];
 	if len > 0 && pixel != [0.0; 4] {
@@ -259,12 +350,11 @@ fn is_empty(pixel: [f32; 4]) -> bool {
 }
 
 /// Blend a canvas-sized effect result onto the canvas.
-pub(crate) fn composite_surface(canvas: &mut Surface, surface: &Surface, paint: &Paint) {
-	let opacity = paint.opacity.clamp(0.0, 1.0);
+pub(crate) fn composite_surface(canvas: &mut Surface, surface: &Surface, opacity: f32, blend: BlendMode) {
+	let opacity = opacity.clamp(0.0, 1.0);
 	if opacity <= 0.0 {
 		return;
 	}
-	let blend = paint.blend;
 	canvas
 		.pixels
 		.par_iter_mut()
@@ -276,14 +366,14 @@ pub(crate) fn composite_surface(canvas: &mut Surface, surface: &Surface, paint: 
 
 /// Canvas → layer mapping of a `size`d layer centered on its origin.
 #[derive(Clone, Copy)]
-struct LayerMapping {
+pub(crate) struct LayerMapping {
 	forward: Affine,
-	inverse: Affine,
-	half: [f32; 2],
+	pub inverse: Affine,
+	pub half: [f32; 2],
 }
 
 impl LayerMapping {
-	fn new(matrix: Affine, size: [f32; 2]) -> Option<Self> {
+	pub fn new(matrix: Affine, size: [f32; 2]) -> Option<Self> {
 		if size[0] <= 0.0 || size[1] <= 0.0 {
 			return None;
 		}
@@ -302,7 +392,7 @@ impl LayerMapping {
 	}
 
 	/// Canvas rows / columns the layer can touch, clipped to the canvas.
-	fn screen_bounds(&self, canvas: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+	pub fn screen_bounds(&self, canvas: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
 		let [hx, hy] = self.half;
 		let corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map(|corner| self.forward.apply(corner));
 		let min_x = corners.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min) - 1.0;
@@ -389,7 +479,7 @@ pub(crate) fn draw_picture(canvas: &mut Surface, picture: &Picture, size: [f32; 
 
 /// Draw `texels` (premultiplied linear light of a `width` x `height` grid)
 /// stretched over `size` layer pixels, bilinear filtered.
-fn draw_texels(
+pub(crate) fn draw_texels(
 	canvas: &mut Surface,
 	(width, height): (u32, u32),
 	size: [f32; 2],
@@ -429,9 +519,13 @@ fn draw_texels(
 	});
 }
 
-/// Convenience for tests and tools: render one scene without keeping caches.
+/// Convenience for tests and tools: render one scene without keeping caches,
+/// on the CPU. Tests also hold the GPU to the same picture.
 pub fn render_scene(scene: &Scene) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
-	Compositor::new().render(scene)
+	let image = Compositor::on_cpu().render(scene);
+	#[cfg(test)]
+	crate::gpu::tests::assert_same(scene, &image, 2);
+	image
 }
 
 #[cfg(test)]

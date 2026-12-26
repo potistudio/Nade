@@ -11,6 +11,7 @@ mod surface;
 mod transition;
 pub mod wave;
 
+pub use blur::{box_sizes, sigma_for};
 pub use stack::{EffectContext, apply, apply_stack};
 pub use surface::{Pixel, Surface};
 pub use wave::WaveEffect;

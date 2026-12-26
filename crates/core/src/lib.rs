@@ -160,7 +160,17 @@ pub struct CompositionSummary<'a> {
 pub struct FrameData {
 	pub width: u32,
 	pub height: u32,
-	pub pixels: bytes::Bytes,
+	pub image: FrameImage,
+}
+
+/// Where a finished frame (opaque 8-bit sRGB) lives.
+#[derive(Debug, Clone)]
+pub enum FrameImage {
+	/// RGBA bytes in memory.
+	Pixels(bytes::Bytes),
+	/// An RGBA texture on the viewer's device. The renderer draws into it
+	/// again once every clone is gone.
+	Texture(std::sync::Arc<wgpu::Texture>),
 }
 
 // =============================================================================

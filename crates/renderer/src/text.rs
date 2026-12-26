@@ -2,13 +2,12 @@
 //! composited onto the canvas.
 
 use nade_core::BlendMode;
-use nade_core::color::srgb_premultiplied_to_linear;
-use nade_effects::{EffectContext, Surface};
-use nade_text_render::{GlyphMaskCache, TextLayer, render_text_coverage, render_text_layer_cached};
+use nade_effects::EffectContext;
+use nade_text_render::{GlyphMaskCache, render_text_coverage, render_text_layer_cached};
 use nade_typography::{EvaluatedText, FontCatalog, Rect, TextDocument, TextLayoutCache, TextPaintList, WHITE};
-use rayon::prelude::*;
 
-use crate::compositor::{self, Paint};
+use crate::backend::Backend;
+use crate::compositor::Paint;
 
 /// Layout box of `evaluated` in layer px (+Y down, around the layer origin). Used by the UI
 /// for selection gizmos and hit-testing; matches what [`draw_text`] lays out. Text animators
@@ -50,8 +49,13 @@ pub fn measure_text(font_path: &str, text: &str, font_size: f32, spacing: f32) -
 ///
 /// The layout comes from `layouts` and glyph outlines / masks from `masks`, so a layer that
 /// only moves, fades or changes its appearance is neither re-shaped nor re-rasterized.
-pub(crate) fn draw_text(
-	image: &mut Surface,
+#[expect(
+	clippy::too_many_arguments,
+	reason = "the caches and the frame's time come from the compositor"
+)]
+pub(crate) fn draw_text<B: Backend>(
+	backend: &mut B,
+	image: &mut B::Surface,
 	evaluated: &EvaluatedText,
 	paint: &Paint,
 	layouts: &TextLayoutCache,
@@ -68,114 +72,40 @@ pub(crate) fn draw_text(
 		return;
 	}
 	let layout = layouts.get_or_layout(evaluated, FontCatalog::global());
-	let canvas = [image.width as u32, image.height as u32];
+	let [width, height] = B::size(image);
+	let canvas = [width as u32, height as u32];
 	let list = TextPaintList::new(&layout, evaluated);
 	if list.is_single_plain() {
 		let Some(layer) = render_text_layer_cached(&layout, evaluated, &paint.matrix, canvas, Some(masks)) else {
 			return;
 		};
-		blend_onto(image, &layer, opacity, paint.blend);
+		backend.draw_text(image, &layer, opacity, paint.blend);
 		return;
 	}
 	let ctx = EffectContext {
 		scale: effect_scale,
 		time,
-		width: canvas[0] as usize,
-		height: canvas[1] as usize,
+		width,
+		height,
 	};
-	let mut group = Surface::new(ctx.width, ctx.height);
+	let mut group = backend.surface(width, height, [0.0; 4]);
 	for node in &list.nodes {
 		let matrix = paint.matrix.then_apply(node.transform);
 		let Some(layer) = render_text_coverage(&layout, evaluated, &node.coverage, &matrix, canvas, Some(masks)) else {
 			continue;
 		};
 		if node.effects.is_empty() {
-			blend_layer(&mut group, &layer, node.opacity, node.blend);
+			backend.draw_text(&mut group, &layer, node.opacity, node.blend);
 			continue;
 		}
-		let mut surface = Surface::new(ctx.width, ctx.height);
-		place(&mut surface, &layer);
-		nade_effects::apply_stack(&mut surface, &node.effects, &ctx);
-		blend_surface(&mut group, &surface, node.opacity, node.blend);
+		let mut surface = backend.surface(width, height, [0.0; 4]);
+		backend.draw_text(&mut surface, &layer, 1.0, BlendMode::Normal);
+		backend.apply_effects(&mut surface, &node.effects, &ctx);
+		backend.composite(&mut group, &surface, node.opacity, node.blend);
+		backend.recycle(surface);
 	}
-	compositor::composite_surface(image, &group, paint);
-}
-
-/// The text renderer paints in sRGB (as the colors were picked): this is its
-/// pixel at `(x, y)` in the compositor's linear light.
-#[inline]
-fn linear_pixel(layer: &TextLayer, x: i32, y: i32) -> [f32; 4] {
-	srgb_premultiplied_to_linear(layer.pixel(x, y))
-}
-
-/// Copies the offscreen into its place on a canvas sized surface.
-fn place(surface: &mut Surface, layer: &TextLayer) {
-	let width = surface.width;
-	surface
-		.pixels
-		.par_chunks_mut(width.max(1))
-		.enumerate()
-		.for_each(|(y, row)| {
-			for (x, pixel) in row.iter_mut().enumerate() {
-				*pixel = linear_pixel(layer, x as i32, y as i32);
-			}
-		});
-}
-
-/// Blends a node's offscreen into the group.
-fn blend_layer(group: &mut Surface, layer: &TextLayer, opacity: f32, blend: BlendMode) {
-	let opacity = opacity.clamp(0.0, 1.0);
-	let width = group.width;
-	group
-		.pixels
-		.par_chunks_mut(width.max(1))
-		.enumerate()
-		.for_each(|(y, row)| {
-			for (x, pixel) in row.iter_mut().enumerate() {
-				compositor::composite(
-					pixel,
-					linear_pixel(layer, x as i32, y as i32).map(|c| c * opacity),
-					blend,
-				);
-			}
-		});
-}
-
-/// Blends a node's (effected) surface into the group.
-fn blend_surface(group: &mut Surface, surface: &Surface, opacity: f32, blend: BlendMode) {
-	let opacity = opacity.clamp(0.0, 1.0);
-	group
-		.pixels
-		.par_iter_mut()
-		.zip(surface.pixels.par_iter())
-		.for_each(|(pixel, source)| {
-			let alpha = source[3].clamp(0.0, 1.0);
-			let source = [source[0].max(0.0), source[1].max(0.0), source[2].max(0.0), alpha];
-			compositor::composite(pixel, source.map(|c| c * opacity), blend);
-		});
-}
-
-/// Blends the offscreen onto the canvas with the layer opacity and blend mode.
-fn blend_onto(image: &mut Surface, layer: &TextLayer, opacity: f32, blend: BlendMode) {
-	if layer.left < 0 || layer.top < 0 || layer.width == 0 {
-		return;
-	}
-	let (x0, y0, width) = (layer.left as usize, layer.top as usize, layer.width as usize);
-	image
-		.pixels
-		.par_chunks_mut(image.width.max(1))
-		.skip(y0)
-		.take(layer.height as usize)
-		.zip(layer.pixels.par_chunks(width))
-		.for_each(|(row, source)| {
-			for (x, color) in source.iter().enumerate() {
-				if color[3] <= 0.0 {
-					continue;
-				}
-				let color = srgb_premultiplied_to_linear(*color);
-				compositor::composite(&mut row[x0 + x], color.map(|c| c * opacity), blend);
-			}
-		});
+	backend.composite(image, &group, opacity, paint.blend);
+	backend.recycle(group);
 }
 
 #[cfg(test)]
@@ -227,7 +157,7 @@ mod tests {
 			layer.set_content(InstanceContent::from_text_document(document));
 			layer.id()
 		};
-		let mut compositor = crate::Compositor::new();
+		let mut compositor = crate::Compositor::on_cpu();
 		let mut first = None;
 		for frame in 0..10 {
 			let layer = composition.get_mut(id).unwrap();

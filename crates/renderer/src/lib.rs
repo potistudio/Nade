@@ -2,8 +2,10 @@
 //!
 //! エフェクトベースのレンダリングシステムを提供します。
 
+mod backend;
 mod compositor;
 mod export;
+mod gpu;
 mod scene;
 mod text;
 
@@ -166,6 +168,7 @@ pub fn render_objects<'a>(
 			// 文字は合成と同じリニアのキャンバスに描く
 			let mut canvas = compositor::decode_srgb8(&img);
 			draw_text(
+				&mut backend::CpuBackend,
 				&mut canvas,
 				&document.evaluate(time),
 				&paint,

@@ -2,8 +2,9 @@ use crate::message::PreviewMessage;
 use iced::advanced::graphics::Viewport;
 use iced::widget::shader::{Pipeline, Primitive, Program};
 use iced::{Color, Rectangle, Vector, mouse};
-use nade_core::FrameData;
+use nade_core::{FrameData, FrameImage};
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use wgpu;
 
@@ -87,7 +88,11 @@ pub struct VideoPrimitive {
 
 #[derive(Debug)]
 pub struct VideoPipeline {
-	texture: Option<wgpu::Texture>,
+	/// What the bind group shows: the frame's own texture, or `upload`. Held
+	/// so the renderer does not draw into it meanwhile.
+	shown: Option<Arc<wgpu::Texture>>,
+	/// Texture frames from memory are copied to.
+	upload: Option<Arc<wgpu::Texture>>,
 	uniform_buffer: wgpu::Buffer,
 	bind_group: Option<wgpu::BindGroup>,
 	pipeline: wgpu::RenderPipeline,
@@ -97,7 +102,10 @@ pub struct VideoPipeline {
 }
 
 impl Pipeline for VideoPipeline {
-	fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+	fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+		// プレビューは同じデバイスで描き、読み戻さずにここで映す
+		nade_gpu::share(device, queue);
+
 		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("Video Bind Group Layout"),
 			entries: &[
@@ -183,7 +191,8 @@ impl Pipeline for VideoPipeline {
 		});
 
 		Self {
-			texture: None,
+			shown: None,
+			upload: None,
 			uniform_buffer,
 			bind_group: None,
 			pipeline,
@@ -191,6 +200,55 @@ impl Pipeline for VideoPipeline {
 			sampler,
 			last_ptr: 0,
 		}
+	}
+}
+
+impl VideoPipeline {
+	/// Texture holding a frame drawn on the CPU, copied when it is a new one.
+	fn upload(
+		&mut self,
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		[width, height]: [u32; 2],
+		pixels: &[u8],
+	) -> Arc<wgpu::Texture> {
+		let size = wgpu::Extent3d {
+			width,
+			height,
+			depth_or_array_layers: 1,
+		};
+		let texture = match self.upload.take() {
+			Some(texture) if texture.size() == size => texture,
+			_ => {
+				self.last_ptr = 0;
+				Arc::new(device.create_texture(&wgpu::TextureDescriptor {
+					label: Some("Video Frame Texture"),
+					size,
+					mip_level_count: 1,
+					sample_count: 1,
+					dimension: wgpu::TextureDimension::D2,
+					format: wgpu::TextureFormat::Rgba8Unorm,
+					usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+					view_formats: &[],
+				}))
+			}
+		};
+		let current_ptr = pixels.as_ptr() as usize;
+		if current_ptr != self.last_ptr {
+			queue.write_texture(
+				texture.as_image_copy(),
+				pixels,
+				wgpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(4 * width),
+					rows_per_image: Some(height),
+				},
+				size,
+			);
+			self.last_ptr = current_ptr;
+		}
+		self.upload = Some(Arc::clone(&texture));
+		texture
 	}
 }
 
@@ -220,83 +278,41 @@ impl Primitive for VideoPrimitive {
 
 		let Some(frame) = &self.frame else {
 			pipeline.bind_group = None;
+			pipeline.shown = None;
 			return;
 		};
-
-		let width = frame.width;
-		let height = frame.height;
-
-		let recreate = if let Some(tex) = &pipeline.texture {
-			tex.width() != width || tex.height() != height
-		} else {
-			true
+		let texture = match &frame.image {
+			FrameImage::Texture(texture) => Arc::clone(texture),
+			FrameImage::Pixels(pixels) => pipeline.upload(device, queue, [frame.width, frame.height], pixels),
 		};
-
-		if recreate {
-			let texture = device.create_texture(&wgpu::TextureDescriptor {
-				label: Some("Video Frame Texture"),
-				size: wgpu::Extent3d {
-					width,
-					height,
-					depth_or_array_layers: 1,
-				},
-				mip_level_count: 1,
-				sample_count: 1,
-				dimension: wgpu::TextureDimension::D2,
-				format: wgpu::TextureFormat::Rgba8Unorm,
-				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-				view_formats: &[],
-			});
-
-			let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-			let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-				label: Some("Video Bind Group"),
-				layout: &pipeline.layout,
-				entries: &[
-					wgpu::BindGroupEntry {
-						binding: 0,
-						resource: wgpu::BindingResource::TextureView(&view),
-					},
-					wgpu::BindGroupEntry {
-						binding: 1,
-						resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
-					},
-					wgpu::BindGroupEntry {
-						binding: 2,
-						resource: pipeline.uniform_buffer.as_entire_binding(),
-					},
-				],
-			});
-
-			pipeline.texture = Some(texture);
-			pipeline.bind_group = Some(bind_group);
-		}
-
-		let current_ptr = frame.pixels.as_ptr() as usize;
-		if (recreate || current_ptr != pipeline.last_ptr)
-			&& let Some(texture) = &pipeline.texture
+		if pipeline
+			.shown
+			.as_ref()
+			.is_some_and(|shown| Arc::ptr_eq(shown, &texture))
+			&& pipeline.bind_group.is_some()
 		{
-			queue.write_texture(
-				wgpu::TexelCopyTextureInfo {
-					texture,
-					mip_level: 0,
-					origin: wgpu::Origin3d::ZERO,
-					aspect: wgpu::TextureAspect::All,
-				},
-				&frame.pixels,
-				wgpu::TexelCopyBufferLayout {
-					offset: 0,
-					bytes_per_row: Some(4 * width),
-					rows_per_image: Some(height),
-				},
-				wgpu::Extent3d {
-					width,
-					height,
-					depth_or_array_layers: 1,
-				},
-			);
-			pipeline.last_ptr = current_ptr;
+			return;
 		}
+		let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+		pipeline.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("Video Bind Group"),
+			layout: &pipeline.layout,
+			entries: &[
+				wgpu::BindGroupEntry {
+					binding: 0,
+					resource: wgpu::BindingResource::TextureView(&view),
+				},
+				wgpu::BindGroupEntry {
+					binding: 1,
+					resource: wgpu::BindingResource::Sampler(&pipeline.sampler),
+				},
+				wgpu::BindGroupEntry {
+					binding: 2,
+					resource: pipeline.uniform_buffer.as_entire_binding(),
+				},
+			],
+		}));
+		pipeline.shown = Some(texture);
 	}
 
 	fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
