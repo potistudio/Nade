@@ -97,9 +97,12 @@ fn split_number(file_name: &str) -> Option<Numbered<'_>> {
 		return None;
 	}
 	let end = stem.rfind(|c: char| c.is_ascii_digit())? + 1;
+	// 数字の直前の文字は日本語などの複数バイトのこともある
 	let start = stem[..end]
-		.rfind(|c: char| !c.is_ascii_digit())
-		.map_or(0, |index| index + 1);
+		.char_indices()
+		.rev()
+		.find(|(_, c)| !c.is_ascii_digit())
+		.map_or(0, |(index, c)| index + c.len_utf8());
 	let digits = &stem[start..end];
 	(digits.len() <= MAX_DIGITS).then_some(Numbered {
 		prefix: &stem[..start],
@@ -326,6 +329,11 @@ mod tests {
 		assert_eq!(
 			(numbered.prefix, numbered.digits, numbered.suffix),
 			("", "0007", "_final.png")
+		);
+		let numbered = split_number("背景0001.png").unwrap();
+		assert_eq!(
+			(numbered.prefix, numbered.digits, numbered.suffix),
+			("背景", "0001", ".png")
 		);
 		assert!(split_number("title.png").is_none());
 		assert!(split_number("clip_0001.mov").is_none());
