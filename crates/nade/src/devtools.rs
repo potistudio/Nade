@@ -178,6 +178,16 @@ pub fn scene_messages() -> Vec<Message> {
 						value.parse().ok(),
 					)),
 				))],
+				// インスペクターの素材のアルファの解釈（auto / straight / premultiplied / ignore）
+				"alpha" => nade_core::color::AlphaMode::ALL
+					.into_iter()
+					.find(|mode| mode.label().eq_ignore_ascii_case(value))
+					.map(|mode| {
+						vec![Message::PanelSystem(PanelSystemMessage::AppMessage(
+							AppPanelMessage::Inspector(nade_inspector_panel::InspectorMessage::SetFootageAlpha(mode)),
+						))]
+					})
+					.unwrap_or_default(),
 				// ファイルダイアログを開かずに、インスペクターの素材をこのファイルへ差し替える
 				"replace" => vec![Message::DevReplace(PathBuf::from(value))],
 				"edit" => {
