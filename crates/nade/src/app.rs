@@ -1931,7 +1931,25 @@ impl App {
 			return;
 		};
 		let time = self.current_model.preview.time;
-		let copies = self.clipboard.clone();
+		let mut copies = self.clipboard.clone();
+		// コピーした後に差し替えた・レートを変えた素材は、今の素材で貼る
+		let Some(fps) = self.project.composition(&composition).map(|comp| comp.fps()) else {
+			return;
+		};
+		for copy in &mut copies {
+			let Some(asset) = copy
+				.content()
+				.as_media()
+				.and_then(|source| self.project.asset(source.asset))
+			else {
+				continue;
+			};
+			if let Some(footage) = asset.footage() {
+				copy.play_footage(&footage, fps);
+			}
+			// 連番は素材のレート（コンポのままなら、貼るコンポのレート）で流す
+			copy.set_sequence_rate(asset.frame_rate.unwrap_or(fps), fps);
+		}
 		let Some(comp) = self.project.composition_mut(&composition) else {
 			return;
 		};
