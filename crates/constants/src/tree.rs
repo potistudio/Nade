@@ -3,13 +3,14 @@
 
 use std::borrow::Cow;
 
+use iced::widget::text::Wrapping;
 use iced::widget::{Space, container, hover, mouse_area, row};
 use iced::{Alignment, Border, Color, Element, Length};
 
 use crate::icons::{Icon, icon, icon_transformed};
 use crate::style::{
 	BORDER_RADIUS, FONT_LABEL, FONT_TINY, ROW_HEIGHT, SPACE_2, SPACE_3, TEXT_MUTED_COLOR, TEXT_PRIMARY_COLOR,
-	TEXT_PRIMARY_COLOR_INVERTED, TREE_INDENT,
+	TEXT_PRIMARY_COLOR_INVERTED, TREE_INDENT, WARNING_COLOR,
 };
 use crate::widgets::{list_row, mono_label, ui_label};
 
@@ -26,14 +27,20 @@ pub struct TreeRow<'a, Message> {
 	pub disclosure: Option<Disclosure<Message>>,
 	pub icon: Icon,
 	pub icon_color: Color,
-	pub label: &'a str,
+	/// Borrowed when the caller already owns the text.
+	pub label: Cow<'a, str>,
 	/// Replaces the label while the name is edited in place (fills the row).
 	pub editor: Option<Element<'a, Message>>,
 	/// Trailing mono label; borrowed when the caller already owns the text.
 	pub meta: Option<Cow<'a, str>>,
+	/// The trailing label reports a problem (drawn in the warning color).
+	pub meta_warning: bool,
 	pub selected: bool,
 	pub on_select: Message,
 	pub on_open: Message,
+	/// Sent on a right-click, before the context menu opens (`None`: the
+	/// row ignores it).
+	pub on_context: Option<Message>,
 }
 
 impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
@@ -61,10 +68,17 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 
 		let name: Element<'a, Message> = match self.editor {
 			Some(editor) => editor,
-			None => row![
-				ui_label(self.label, FONT_LABEL).color(fg(TEXT_PRIMARY_COLOR)),
-				Space::new().width(Length::Fill),
-			]
+			// 行の高さは固定なので、長い名前は折り返さずに末尾を切る
+			None => container(
+				match self.label {
+					Cow::Borrowed(label) => ui_label(label, FONT_LABEL),
+					Cow::Owned(label) => ui_label(label, FONT_LABEL),
+				}
+				.color(fg(TEXT_PRIMARY_COLOR))
+				.wrapping(Wrapping::None),
+			)
+			.width(Length::Fill)
+			.clip(true)
 			.into(),
 		};
 		let mut content = row![
@@ -83,10 +97,11 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 				Cow::Borrowed(meta) => mono_label(meta, FONT_TINY),
 				Cow::Owned(meta) => mono_label(meta, FONT_TINY),
 			};
-			content = content.push(meta.color(if selected {
-				Color::from_rgba(1.0, 1.0, 1.0, 0.75)
-			} else {
-				TEXT_MUTED_COLOR
+			content = content.push(meta.color(match (selected, self.meta_warning) {
+				(true, false) => Color::from_rgba(1.0, 1.0, 1.0, 0.75),
+				(true, true) => TEXT_PRIMARY_COLOR_INVERTED,
+				(false, false) => TEXT_MUTED_COLOR,
+				(false, true) => WARNING_COLOR,
 			}));
 		}
 
@@ -116,8 +131,10 @@ impl<'a, Message: Clone + 'a> TreeRow<'a, Message> {
 			)
 		};
 
-		container(mouse_area(row).on_press(self.on_select).on_double_click(self.on_open))
-			.padding([0.0, SPACE_2 + 2.0])
-			.into()
+		let mut area = mouse_area(row).on_press(self.on_select).on_double_click(self.on_open);
+		if let Some(message) = self.on_context {
+			area = area.on_right_press(message);
+		}
+		container(area).padding([0.0, SPACE_2 + 2.0]).into()
 	}
 }

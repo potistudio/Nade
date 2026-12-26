@@ -1,6 +1,13 @@
 //! Draws [`Scene`]s: solids, footage and text over the composition background.
+//!
+//! Layers are composited in premultiplied scene-linear light on a float
+//! canvas, so light past 1 survives blending, effects and nesting. The
+//! finished frame goes through the composition's view transform (tone
+//! mapping, see [`nade_color`]) to 8-bit sRGB only at the very end.
 
 use image::{ImageBuffer, Rgba, RgbaImage};
+use nade_color::DisplayTransform;
+use nade_core::color;
 use nade_core::{Affine, BlendMode};
 use nade_media::{MediaCache, Picture};
 use nade_text_render::GlyphMaskCache;
@@ -32,71 +39,59 @@ impl Compositor {
 		(self.text_layouts.stats(), self.glyph_masks.stats())
 	}
 
-	/// Render `scene` to an opaque RGBA image (flattened over black).
+	/// Render `scene` to an opaque 8-bit sRGB image (flattened over black,
+	/// through the scene's view transform).
 	pub fn render(&mut self, scene: &Scene) -> RgbaImage {
-		let mut image = self.render_premultiplied(scene);
-		// 乗算済みなので、黒の上に置くには α を 255 にするだけでよい
-		let pixels: &mut [u8] = &mut image;
-		pixels.par_chunks_mut(4).for_each(|pixel| pixel[3] = 255);
+		let canvas = self.render_premultiplied(scene);
 		self.media.finish_render();
-		image
+		encode_display(&canvas, &DisplayTransform::new(&scene.view))
 	}
 
-	/// Render `scene` keeping its alpha (premultiplied RGBA).
-	fn render_premultiplied(&mut self, scene: &Scene) -> RgbaImage {
-		let background = scene.background;
-		let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-		let alpha = background[3].clamp(0.0, 1.0);
-		let fill = Rgba([
-			to_byte(background[0] * alpha),
-			to_byte(background[1] * alpha),
-			to_byte(background[2] * alpha),
-			to_byte(alpha),
-		]);
-		let mut image = crate::filled_buffer(scene.width, scene.height, fill);
+	/// Render `scene` keeping its alpha (premultiplied scene-linear light).
+	fn render_premultiplied(&mut self, scene: &Scene) -> Surface {
+		let fill = color::premultiplied_linear(scene.background);
+		let mut canvas = filled_surface(scene.width as usize, scene.height as usize, fill);
 		for layer in &scene.layers {
-			self.draw_layer(&mut image, layer);
+			self.draw_layer(&mut canvas, layer);
 		}
-		image
+		canvas
 	}
 
-	fn draw_layer(&mut self, image: &mut RgbaImage, layer: &SceneLayer) {
+	fn draw_layer(&mut self, canvas: &mut Surface, layer: &SceneLayer) {
 		let paint = Paint {
 			matrix: layer.matrix,
 			opacity: layer.opacity,
 			blend: layer.blend,
 		};
 		if layer.effects.is_empty() {
-			self.draw_content(image, layer, &paint);
+			self.draw_content(canvas, layer, &paint);
 			return;
 		}
 
 		// エフェクトはレイヤー単体の絵に掛け、結果を不透明度・描画モードで合成する
-		let (width, height) = image.dimensions();
-		let mut offscreen = crate::filled_buffer(width, height, Rgba([0, 0, 0, 0]));
+		let mut offscreen = Surface::new(canvas.width, canvas.height);
 		let flat = Paint {
 			opacity: 1.0,
 			blend: BlendMode::Normal,
 			..paint
 		};
 		self.draw_content(&mut offscreen, layer, &flat);
-		let mut surface = Surface::from_rgba8(width as usize, height as usize, &offscreen);
 		let ctx = EffectContext {
 			scale: layer.effect_scale,
 			time: layer.time,
-			width: width as usize,
-			height: height as usize,
+			width: canvas.width,
+			height: canvas.height,
 		};
-		nade_effects::apply_stack(&mut surface, &layer.effects, &ctx);
-		composite_surface(image, &surface, &paint);
+		nade_effects::apply_stack(&mut offscreen, &layer.effects, &ctx);
+		composite_surface(canvas, &offscreen, &paint);
 	}
 
 	/// Draw what the layer shows (before effects) with `paint`.
-	fn draw_content(&mut self, image: &mut RgbaImage, layer: &SceneLayer, paint: &Paint) {
+	fn draw_content(&mut self, canvas: &mut Surface, layer: &SceneLayer, paint: &Paint) {
 		let paint = *paint;
 		match &layer.kind {
 			LayerKind::Text(text) => crate::draw_text(
-				image,
+				canvas,
 				text,
 				&paint,
 				&self.text_layouts,
@@ -104,30 +99,121 @@ impl Compositor {
 				layer.effect_scale,
 				layer.time,
 			),
-			LayerKind::Solid { size, color } => draw_solid(image, &paint, *size, *color),
-			LayerKind::Still { path, size } => {
-				if let Some(picture) = self.media.still(path, layer.matrix.max_scale()) {
-					draw_picture(image, &picture, *size, &paint);
+			LayerKind::Solid { size, color } => draw_solid(canvas, &paint, *size, *color),
+			LayerKind::Still {
+				path,
+				exr_layer,
+				color,
+				size,
+			} => {
+				let scale = layer.matrix.max_scale();
+				if let Some(picture) = self.media.still(path, exr_layer.as_deref(), color, scale) {
+					draw_picture(canvas, &picture, *size, &paint);
+				}
+			}
+			LayerKind::Sequence {
+				sequence,
+				exr_layer,
+				color,
+				key,
+				index,
+				size,
+			} => {
+				let scale = layer.matrix.max_scale();
+				if let Some(picture) =
+					self.media
+						.sequence_frame(sequence, exr_layer.as_deref(), color, *key, *index, scale)
+				{
+					draw_picture(canvas, &picture, *size, &paint);
 				}
 			}
 			LayerKind::Video {
 				path,
 				key,
 				info,
+				color,
 				source_time,
 			} => {
 				let scale = layer.matrix.max_scale();
-				if let Some(picture) = self.media.video_frame(path, *key, info, *source_time, scale) {
+				if let Some(picture) = self.media.video_frame(path, *key, info, color, *source_time, scale) {
 					let size = [info.width as f32, info.height as f32];
-					draw_picture(image, &picture, size, &paint);
+					draw_picture(canvas, &picture, size, &paint);
 				}
 			}
 			LayerKind::Nested { scene, size } => {
-				let picture = self.render_premultiplied(scene);
-				draw_picture(image, &picture, *size, &paint);
+				let nested = self.render_premultiplied(scene);
+				let texels = (nested.width as u32, nested.height as u32);
+				draw_texels(canvas, texels, *size, &paint, |x, y| nested.get(x as usize, y as usize));
 			}
 		}
 	}
+}
+
+/// Surface of one color. Doubling copies keep this cheap in debug builds,
+/// where a per-pixel fill of 1920x1080 is slow.
+fn filled_surface(width: usize, height: usize, pixel: [f32; 4]) -> Surface {
+	let len = width * height;
+	let mut pixels = vec![[0.0; 4]; len];
+	if len > 0 && pixel != [0.0; 4] {
+		pixels[0] = pixel;
+		let mut filled = 1;
+		while filled < len {
+			let take = filled.min(len - filled);
+			pixels.copy_within(..take, filled);
+			filled += take;
+		}
+	}
+	Surface { width, height, pixels }
+}
+
+/// Linear canvas of a premultiplied 8-bit sRGB image.
+pub(crate) fn decode_srgb8(image: &RgbaImage) -> Surface {
+	let table = color::srgb8_to_linear_table();
+	let pixels = image
+		.as_raw()
+		.par_chunks_exact(4)
+		.map(|bytes| color::srgb8_premultiplied_to_linear(table, [bytes[0], bytes[1], bytes[2], bytes[3]]))
+		.collect();
+	Surface {
+		width: image.width() as usize,
+		height: image.height() as usize,
+		pixels,
+	}
+}
+
+/// The finished frame flattened over black, shown through `view`, as 8-bit
+/// sRGB.
+pub(crate) fn encode_display(canvas: &Surface, view: &DisplayTransform) -> RgbaImage {
+	if view.is_plain() {
+		return encode_srgb8(canvas);
+	}
+	let mut bytes = vec![0u8; canvas.pixels.len() * 4];
+	bytes
+		.par_chunks_exact_mut(4)
+		.zip(canvas.pixels.par_iter())
+		.for_each(|(out, pixel)| {
+			// 乗算済みなので、黒の上に置いた光は色の値そのもの
+			let [r, g, b] = view
+				.display([pixel[0], pixel[1], pixel[2]])
+				.map(|value| (value * 255.0 + 0.5) as u8);
+			out.copy_from_slice(&[r, g, b, 255]);
+		});
+	ImageBuffer::from_raw(canvas.width as u32, canvas.height as u32, bytes).expect("buffer matches the canvas")
+}
+
+/// The finished frame flattened over black, as 8-bit sRGB (the Standard
+/// view). Light past 1 is clipped here and only here.
+pub(crate) fn encode_srgb8(canvas: &Surface) -> RgbaImage {
+	let mut bytes = vec![0u8; canvas.pixels.len() * 4];
+	bytes
+		.par_chunks_exact_mut(4)
+		.zip(canvas.pixels.par_iter())
+		.for_each(|(out, pixel)| {
+			// 乗算済みなので、黒の上に置いた色は色の値そのもの
+			let [r, g, b, _] = color::linear_premultiplied_to_srgb8([pixel[0], pixel[1], pixel[2], 1.0]);
+			out.copy_from_slice(&[r, g, b, 255]);
+		});
+	ImageBuffer::from_raw(canvas.width as u32, canvas.height as u32, bytes).expect("buffer matches the canvas")
 }
 
 /// How a layer lands on the canvas.
@@ -139,59 +225,52 @@ pub(crate) struct Paint {
 	pub blend: BlendMode,
 }
 
-/// Blend a premultiplied source color (0..1) onto a premultiplied canvas pixel.
+/// Blend a premultiplied linear source onto a premultiplied linear canvas
+/// pixel. Light past 1 is kept, negative light dropped. A source with no
+/// alpha but some color (a render's emission) adds its light.
 #[inline]
-pub(crate) fn composite(pixel: &mut [u8], source: [f32; 4], blend: BlendMode) {
-	let sa = source[3].clamp(0.0, 1.0);
-	if sa <= 0.0 {
+pub(crate) fn composite(pixel: &mut [f32; 4], source: [f32; 4], blend: BlendMode) {
+	if is_empty(source) {
 		return;
 	}
-	let to_byte = |value: f32| (value * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-	let ba = f32::from(pixel[3]) / 255.0;
+	let sa = source[3].clamp(0.0, 1.0);
+	let ba = pixel[3];
 	let keep = 1.0 - sa;
 	for channel in 0..3 {
-		let cs = source[channel];
-		let cb = f32::from(pixel[channel]) / 255.0;
-		let out = match blend {
+		let (cs, cb) = (source[channel].max(0.0), pixel[channel]);
+		pixel[channel] = match blend {
 			BlendMode::Normal => cs + cb * keep,
 			mode => {
-				// W3C compositing: 乗算済みのまま非 Normal を混ぜる
-				let straight_b = if ba > 0.0 { (cb / ba).min(1.0) } else { 0.0 };
-				let straight_s = (cs / sa).min(1.0);
-				cs * (1.0 - ba) + cb * keep + sa * ba * mode.channel(straight_b, straight_s)
+				// W3C compositing: 乗算済みのまま非 Normal を混ぜる。α が 0 の光は
+				// α を 0 に近づけた極限で混ぜる（Screen や Add なら足される）
+				let straight_b = if ba > 0.0 { cb / ba } else { 0.0 };
+				let sa_mix = sa.max(1e-12);
+				cs * (1.0 - ba) + cb * keep + sa_mix * ba * mode.channel(straight_b, cs / sa_mix)
 			}
 		};
-		pixel[channel] = to_byte(out);
 	}
-	pixel[3] = to_byte(sa + ba * keep);
+	pixel[3] = sa + ba * keep;
+}
+
+/// Whether a premultiplied pixel adds nothing: no alpha and no light.
+#[inline]
+fn is_empty(pixel: [f32; 4]) -> bool {
+	!pixel.iter().any(|value| *value > 0.0)
 }
 
 /// Blend a canvas-sized effect result onto the canvas.
-pub(crate) fn composite_surface(image: &mut RgbaImage, surface: &Surface, paint: &Paint) {
+pub(crate) fn composite_surface(canvas: &mut Surface, surface: &Surface, paint: &Paint) {
 	let opacity = paint.opacity.clamp(0.0, 1.0);
 	if opacity <= 0.0 {
 		return;
 	}
 	let blend = paint.blend;
-	let width = image.width() as usize;
-	let pixels: &mut [u8] = image;
-	pixels
-		.par_chunks_mut(width * 4)
-		.zip(surface.pixels.par_chunks(surface.width.max(1)))
-		.for_each(|(row, source)| {
-			for (pixel, color) in row.as_chunks_mut::<4>().0.iter_mut().zip(source) {
-				let alpha = color[3].clamp(0.0, 1.0);
-				if alpha <= 0.0 {
-					continue;
-				}
-				let premultiplied = [
-					color[0].clamp(0.0, alpha),
-					color[1].clamp(0.0, alpha),
-					color[2].clamp(0.0, alpha),
-					alpha,
-				];
-				composite(pixel.as_mut_slice(), premultiplied.map(|c| c * opacity), blend);
-			}
+	canvas
+		.pixels
+		.par_iter_mut()
+		.zip(surface.pixels.par_iter())
+		.for_each(|(pixel, color)| {
+			composite(pixel, color.map(|c| c * opacity), blend);
 		});
 }
 
@@ -242,10 +321,10 @@ impl LayerMapping {
 }
 
 /// Rasterize a layer: `shade(local_x, local_y)` returns the premultiplied
-/// color (0..1) of the layer at a point, which is blended onto the canvas.
-fn raster(image: &mut RgbaImage, mapping: &LayerMapping, paint: &Paint, shade: impl Fn(f32, f32) -> [f32; 4] + Sync) {
-	let canvas = image.dimensions();
-	let Some((x0, y0, x1, y1)) = mapping.screen_bounds(canvas) else {
+/// linear color of the layer at a point, which is blended onto the canvas.
+fn raster(canvas: &mut Surface, mapping: &LayerMapping, paint: &Paint, shade: impl Fn(f32, f32) -> [f32; 4] + Sync) {
+	let size = (canvas.width as u32, canvas.height as u32);
+	let Some((x0, y0, x1, y1)) = mapping.screen_bounds(size) else {
 		return;
 	};
 	let opacity = paint.opacity.clamp(0.0, 1.0);
@@ -253,10 +332,9 @@ fn raster(image: &mut RgbaImage, mapping: &LayerMapping, paint: &Paint, shade: i
 		return;
 	}
 	let blend = paint.blend;
-	let stride = canvas.0 as usize * 4;
-	let pixels: &mut [u8] = image;
-	pixels
-		.par_chunks_mut(stride)
+	canvas
+		.pixels
+		.par_chunks_mut(canvas.width.max(1))
 		.enumerate()
 		.skip(y0 as usize)
 		.take((y1 - y0) as usize)
@@ -264,26 +342,21 @@ fn raster(image: &mut RgbaImage, mapping: &LayerMapping, paint: &Paint, shade: i
 			let py = y as f32 + 0.5;
 			for x in x0..x1 {
 				let (lx, ly) = mapping.to_local(x as f32 + 0.5, py);
-				let color = shade(lx, ly);
-				if color[3] <= 0.0 {
-					continue;
-				}
-				let offset = x as usize * 4;
-				composite(&mut row[offset..offset + 4], color.map(|c| c * opacity), blend);
+				composite(&mut row[x as usize], shade(lx, ly).map(|c| c * opacity), blend);
 			}
 		});
 }
 
-/// Anti-aliased (possibly rotated / skewed) solid rectangle.
-pub(crate) fn draw_solid(image: &mut RgbaImage, paint: &Paint, size: [f32; 2], color: [f32; 4]) {
+/// Anti-aliased (possibly rotated / skewed) solid rectangle. `color` is a
+/// straight sRGB color, as picked in the UI.
+pub(crate) fn draw_solid(canvas: &mut Surface, paint: &Paint, size: [f32; 2], color: [f32; 4]) {
 	let Some(mapping) = LayerMapping::new(paint.matrix, size) else {
 		return;
 	};
-	let alpha = color[3].clamp(0.0, 1.0);
-	let premultiplied = [color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha];
+	let premultiplied = color::premultiplied_linear(color);
 	// 端の被覆率をスクリーン画素単位で求めるため、ローカル距離にスケールを掛ける
 	let scale = paint.matrix.axis_scales();
-	raster(image, &mapping, paint, |lx, ly| {
+	raster(canvas, &mapping, paint, |lx, ly| {
 		let edge_x = (lx.min(size[0] - lx) * scale[0] + 0.5).clamp(0.0, 1.0);
 		let edge_y = (ly.min(size[1] - ly) * scale[1] + 0.5).clamp(0.0, 1.0);
 		let coverage = edge_x * edge_y;
@@ -292,30 +365,51 @@ pub(crate) fn draw_solid(image: &mut RgbaImage, paint: &Paint, size: [f32; 2], c
 }
 
 /// Draw a premultiplied picture stretched over `size` layer pixels with
-/// bilinear filtering (transparent outside, which also softens the edges).
-pub(crate) fn draw_picture(image: &mut RgbaImage, picture: &Picture, size: [f32; 2], paint: &Paint) {
+/// bilinear filtering in linear light (transparent outside, which also
+/// softens the edges).
+pub(crate) fn draw_picture(canvas: &mut Surface, picture: &Picture, size: [f32; 2], paint: &Paint) {
+	match picture {
+		Picture::Srgb8(image) => {
+			// 8bit の素材は読むときにリニアへ直す
+			let table = color::srgb8_to_linear_table();
+			let (width, data) = (image.width() as usize, image.as_raw());
+			draw_texels(canvas, image.dimensions(), size, paint, |x, y| {
+				let offset = (y as usize * width + x as usize) * 4;
+				let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+				color::srgb8_premultiplied_to_linear(table, bytes)
+			});
+		}
+		Picture::Linear(image) => {
+			draw_texels(canvas, (image.width(), image.height()), size, paint, |x, y| {
+				image.texel(x, y)
+			});
+		}
+	}
+}
+
+/// Draw `texels` (premultiplied linear light of a `width` x `height` grid)
+/// stretched over `size` layer pixels, bilinear filtered.
+fn draw_texels(
+	canvas: &mut Surface,
+	(width, height): (u32, u32),
+	size: [f32; 2],
+	paint: &Paint,
+	texel: impl Fn(u32, u32) -> [f32; 4] + Sync,
+) {
 	let Some(mapping) = LayerMapping::new(paint.matrix, size) else {
 		return;
 	};
-	let (width, height) = picture.dimensions();
 	if width == 0 || height == 0 {
 		return;
 	}
 	let to_texel = [width as f32 / size[0], height as f32 / size[1]];
-	let data: &[u8] = picture.as_raw();
 	let fetch = |x: i64, y: i64| -> [f32; 4] {
 		if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
 			return [0.0; 4];
 		}
-		let offset = (y as usize * width as usize + x as usize) * 4;
-		[
-			f32::from(data[offset]),
-			f32::from(data[offset + 1]),
-			f32::from(data[offset + 2]),
-			f32::from(data[offset + 3]),
-		]
+		texel(x as u32, y as u32)
 	};
-	raster(image, &mapping, paint, |lx, ly| {
+	raster(canvas, &mapping, paint, |lx, ly| {
 		let u = lx * to_texel[0] - 0.5;
 		let v = ly * to_texel[1] - 0.5;
 		if u < -1.0 || v < -1.0 || u > width as f32 || v > height as f32 {
@@ -329,7 +423,7 @@ pub(crate) fn draw_picture(image: &mut RgbaImage, picture: &Picture, size: [f32;
 		for channel in 0..4 {
 			let top = a[channel] + (b[channel] - a[channel]) * fx;
 			let bottom = c[channel] + (d[channel] - c[channel]) * fx;
-			out[channel] = (top + (bottom - top) * fy) / 255.0;
+			out[channel] = top + (bottom - top) * fy;
 		}
 		out
 	});
@@ -352,6 +446,7 @@ mod tests {
 			width: 100,
 			height: 100,
 			background: [0.0, 0.0, 0.0, 1.0],
+			view: Default::default(),
 			layers,
 		}
 	}
@@ -378,6 +473,22 @@ mod tests {
 				color,
 			},
 		)
+	}
+
+	/// Emission with no alpha adds its light; negative light is dropped.
+	#[test]
+	fn light_without_alpha_adds_and_negative_light_is_dropped() {
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [2.0, 0.0, 0.0, 0.0], BlendMode::Normal);
+		assert_eq!(pixel, [2.25, 0.25, 0.25, 1.0]);
+		composite(&mut pixel, [0.5, 0.0, 0.0, 0.0], BlendMode::Screen);
+		assert_eq!(pixel, [2.75, 0.25, 0.25, 1.0]);
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [-0.5, 0.25, 0.0, 0.5], BlendMode::Normal);
+		assert_eq!(pixel, [0.125, 0.375, 0.125, 1.0]);
+		let mut pixel = [0.25, 0.25, 0.25, 1.0];
+		composite(&mut pixel, [0.0; 4], BlendMode::Multiply);
+		assert_eq!(pixel, [0.25, 0.25, 0.25, 1.0]);
 	}
 
 	#[test]
@@ -408,7 +519,8 @@ mod tests {
 		};
 		let image = render_scene(&scene(vec![solid(transform, [1.0, 1.0, 1.0, 1.0])]));
 		let center = image.get_pixel(50, 50)[0];
-		assert!((126..=129).contains(&center), "half opacity, got {center}");
+		// 半分の不透明度はリニアで半分の光（sRGB 188）
+		assert!((186..=190).contains(&center), "half opacity, got {center}");
 		// 90° 回転で縦長になる
 		assert!(image.get_pixel(50, 35)[0] > 100);
 		assert_eq!(image.get_pixel(35, 50)[0], 0);
@@ -436,11 +548,13 @@ mod tests {
 		layer.blend = BlendMode::Multiply;
 		grey.layers.push(layer);
 		let pixel = render_scene(&grey).get_pixel(50, 50).0;
-		assert_eq!(pixel, [64, 128, 0, 255]);
+		// リニアで掛け合わせる: 0.2158 × 0.2158 ≒ 0.0466 → sRGB 60
+		assert_eq!(pixel, [60, 128, 0, 255]);
 
 		grey.layers[0].blend = BlendMode::Screen;
 		let pixel = render_scene(&grey).get_pixel(50, 50).0;
-		assert_eq!(pixel, [192, 255, 128, 255]);
+		// 0.2158 + 0.2158 - 0.0466 ≒ 0.385 → sRGB 166
+		assert_eq!(pixel, [166, 255, 128, 255]);
 	}
 
 	#[test]
@@ -450,7 +564,7 @@ mod tests {
 		layer.opacity = 0.5;
 		let image = render_scene(&scene(vec![layer]));
 		// 赤 → シアン、半透明で黒背景に乗る
-		assert_eq!(image.get_pixel(50, 50).0, [0, 128, 128, 255]);
+		assert_eq!(image.get_pixel(50, 50).0, [0, 188, 188, 255]);
 		assert_eq!(
 			image.get_pixel(5, 5).0,
 			[0, 0, 0, 255],
@@ -472,41 +586,95 @@ mod tests {
 
 	#[test]
 	fn composite_keeps_alpha_on_transparent_canvas() {
-		let mut pixel = [0u8; 4];
+		let mut pixel = [0.0; 4];
 		composite(&mut pixel, [0.5, 0.0, 0.0, 0.5], BlendMode::Screen);
-		assert_eq!(pixel, [128, 0, 0, 128]);
+		assert_eq!(pixel, [0.5, 0.0, 0.0, 0.5]);
 		composite(&mut pixel, [0.0, 0.0, 0.5, 0.5], BlendMode::Normal);
-		assert_eq!(pixel, [64, 0, 128, 192]);
+		assert_eq!(pixel, [0.25, 0.0, 0.5, 0.75]);
+	}
+
+	/// Light past 1 adds up and blends without clipping; only the final
+	/// encode clips it.
+	#[test]
+	fn light_past_one_survives_compositing() {
+		let mut pixel = [2.0, 0.5, 0.0, 1.0];
+		composite(&mut pixel, [3.0, 0.25, 0.0, 1.0], BlendMode::Add);
+		assert_eq!(pixel, [5.0, 0.75, 0.0, 1.0]);
+		composite(&mut pixel, [0.5, 0.5, 0.5, 0.5], BlendMode::Normal);
+		assert_eq!(pixel, [3.0, 0.875, 0.5, 1.0]);
+		let canvas = Surface {
+			width: 1,
+			height: 1,
+			pixels: vec![pixel],
+		};
+		assert_eq!(encode_srgb8(&canvas).get_pixel(0, 0).0[0], 255);
+	}
+
+	fn black(width: usize, height: usize) -> Surface {
+		filled_surface(width, height, [0.0, 0.0, 0.0, 1.0])
 	}
 
 	#[test]
 	fn pictures_draw_pixel_exact_at_identity() {
-		let mut picture = Picture::new(4, 2);
-		for (x, y, pixel) in picture.enumerate_pixels_mut() {
+		let mut image = RgbaImage::new(4, 2);
+		for (x, y, pixel) in image.enumerate_pixels_mut() {
 			*pixel = Rgba([(x * 60) as u8, (y * 200) as u8, 7, 255]);
 		}
-		let mut canvas = RgbaImage::from_pixel(4, 2, Rgba([0, 0, 0, 255]));
+		let mut canvas = black(4, 2);
 		let paint = Paint {
 			matrix: Affine::translate(2.0, 1.0),
 			opacity: 1.0,
 			blend: BlendMode::Normal,
 		};
-		draw_picture(&mut canvas, &picture, [4.0, 2.0], &paint);
-		assert_eq!(canvas, picture);
+		draw_picture(&mut canvas, &Picture::Srgb8(image.clone()), [4.0, 2.0], &paint);
+		assert_eq!(encode_srgb8(&canvas), image);
 	}
 
 	#[test]
 	fn scaled_pictures_cover_the_scaled_area() {
-		let picture = Picture::from_pixel(10, 10, Rgba([0, 255, 0, 255]));
+		let picture = Picture::Srgb8(RgbaImage::from_pixel(10, 10, Rgba([0, 255, 0, 255])));
 		let transform = Transform {
 			scale: [2.0, 2.0, 1.0],
 			..Transform::default()
 		};
-		let mut canvas = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 255]));
+		let mut canvas = black(100, 100);
 		draw_picture(&mut canvas, &picture, [10.0, 10.0], &paint(transform));
-		assert_eq!(canvas.get_pixel(41, 41).0, [0, 255, 0, 255]);
-		assert_eq!(canvas.get_pixel(58, 58).0, [0, 255, 0, 255]);
-		assert_eq!(canvas.get_pixel(38, 50).0, [0, 0, 0, 255]);
+		let image = encode_srgb8(&canvas);
+		assert_eq!(image.get_pixel(41, 41).0, [0, 255, 0, 255]);
+		assert_eq!(image.get_pixel(58, 58).0, [0, 255, 0, 255]);
+		assert_eq!(image.get_pixel(38, 50).0, [0, 0, 0, 255]);
+	}
+
+	/// Float footage keeps its light past 1 on the canvas.
+	#[test]
+	fn linear_pictures_draw_their_light() {
+		let picture = Picture::Linear(nade_media::LinearImage::from_pixel(2, 2, [6.0, 0.2158, 0.0, 1.0]));
+		let mut canvas = black(2, 2);
+		let paint = Paint {
+			matrix: Affine::translate(1.0, 1.0),
+			opacity: 1.0,
+			blend: BlendMode::Normal,
+		};
+		draw_picture(&mut canvas, &picture, [2.0, 2.0], &paint);
+		assert!((canvas.get(0, 0)[0] - 6.0).abs() < 1e-2, "{:?}", canvas.get(0, 0));
+		assert_eq!(encode_srgb8(&canvas).get_pixel(0, 0).0, [255, 128, 0, 255]);
+	}
+
+	/// The scene's view transform shapes the finished frame: exposure scales
+	/// the light, and a tone mapping rolls bright light off below white.
+	#[test]
+	fn scenes_show_through_their_view() {
+		use nade_core::color::{ColorView, ViewTransform};
+		let mut white = scene(Vec::new());
+		white.background = [1.0; 4];
+		white.view.exposure = -1.0;
+		assert_eq!(render_scene(&white).get_pixel(0, 0).0, [188, 188, 188, 255]);
+		white.view = ColorView {
+			transform: ViewTransform::PbrNeutral,
+			..ColorView::default()
+		};
+		let [r, g, b, _] = render_scene(&white).get_pixel(0, 0).0;
+		assert!(r == g && g == b && (200..255).contains(&r), "{r}");
 	}
 
 	#[test]
@@ -589,6 +757,74 @@ mod tests {
 		assert_eq!(sizes.len(), 2);
 		assert!(sizes.contains(&[64.0, 32.0]), "{sizes:?}");
 		assert!(sizes.contains(&[40.0, 20.0]), "{sizes:?}");
+	}
+
+	#[test]
+	fn image_sequences_play_one_frame_per_composition_frame() {
+		let dir = std::env::temp_dir().join(format!("nade-renderer-sequence-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let sequence =
+			nade_core::ImageSequence::from_numbers(dir, "s.".into(), ".png".into(), 4, [10, 11, 13]).unwrap();
+		for (number, color) in [(10, [255, 0, 0, 255]), (11, [0, 255, 0, 255]), (13, [0, 0, 255, 255])] {
+			image::RgbaImage::from_pixel(100, 100, Rgba(color))
+				.save(sequence.path(number))
+				.unwrap();
+		}
+		let mut composition = Composition::new(nade_core::CompositionId::new(0), "Test", 100, 100, 10.0);
+		let layer = composition.add_instance_at(NodeId::new(0), "Seq", 1.0, sequence.duration(10.0));
+		layer.set_content(InstanceContent::Media(nade_domain::MediaSource::image_sequence(
+			nade_core::AssetId::new(0),
+			sequence.path(10),
+			nade_core::MediaInfo::still(100, 100),
+			sequence,
+			10.0,
+		)));
+
+		let mut compositor = Compositor::new();
+		let mut pixel_at = |time: f32| {
+			let scene = Scene::from_composition(&composition, time, 1.0, |_| true, &());
+			compositor.render(&scene).get_pixel(50, 50).0
+		};
+		assert_eq!(pixel_at(1.0), [255, 0, 0, 255]);
+		assert_eq!(pixel_at(1.1), [0, 255, 0, 255]);
+		// 12 は欠けているので 11 のまま
+		assert_eq!(pixel_at(1.2), [0, 255, 0, 255]);
+		assert_eq!(pixel_at(1.39), [0, 0, 255, 255]);
+	}
+
+	/// Footage is read as its asset says: here 8-bit values taken as linear
+	/// light, so mid grey comes out brighter.
+	#[test]
+	fn footage_follows_its_asset_input_color() {
+		let dir = std::env::temp_dir().join(format!("nade-renderer-input-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("grey.png");
+		image::RgbaImage::from_pixel(10, 10, Rgba([128, 128, 128, 255]))
+			.save(&path)
+			.unwrap();
+		let mut project = nade_domain::Project::default();
+		let asset = project.import_media(&path, None).unwrap();
+		let main = project.create_composition("Main", 10, 10, 30.0);
+		let layer = project
+			.composition_mut(&main)
+			.unwrap()
+			.add_instance_named(NodeId::new(0), "Grey");
+		layer.set_content(InstanceContent::Media(nade_domain::MediaSource {
+			asset,
+			kind: nade_domain::MediaKind::Image,
+			path,
+			info: nade_core::MediaInfo::still(10, 10),
+			sequence: None,
+			exr_layer: None,
+		}));
+		let render = |project: &nade_domain::Project| {
+			let composition = project.composition(&main).unwrap();
+			let scene = Scene::from_composition(composition, 0.0, 1.0, |_| true, project);
+			Compositor::new().render(&scene).get_pixel(5, 5).0
+		};
+		assert_eq!(render(&project), [128, 128, 128, 255]);
+		project.asset_mut(asset).unwrap().color.space = nade_core::color::InputColorSpace::LinearRec709;
+		assert_eq!(render(&project), [188, 188, 188, 255]);
 	}
 
 	#[test]

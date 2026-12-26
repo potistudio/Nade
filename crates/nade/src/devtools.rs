@@ -5,12 +5,14 @@
 //! screenshots. `NADE_SCREENSHOT_SCENE` stages the UI first, e.g.
 //! `select=Title;workspace=graph;tool=t;time=1.5;loop=1;play=1;menu=2;tab=2:1;addtab=2`
 //! (`tab=AREA:INDEX` clicks a header tab, `addtab=AREA` opens the new-tab menu).
-//! Media can be staged too: `import=/path/clip.mp4;add=1;solid=1;export=/tmp/out.mp4`, and edits
+//! Media can be staged too: `import=/path/clip.mp4;add=1;solid=1;export=/tmp/out.mp4` (`import=a.png|b.png`
+//! imports files together, as when they are picked at once), and edits
 //! run with `edit=split` (`undo`, `redo`, `duplicate`, `copy`, `cut`, `paste`, `delete`, `precompose`, `work-start`, `work-end`, `move-in`,
 //! `move-out`, `trim-in`, `trim-out`, `ease`). Menus open with `menubar=edit` or
 //! `context=640,400` (window coordinates). Import feedback stages with
 //! `hover=/path/clip.mov` (files dragged over the window) and
-//! `importing=/path/clip.mov` (a placeholder row that never finishes).
+//! `importing=/path/clip.mov` (a placeholder row that never finishes). `pass=2` opens the selected
+//! multi-layer OpenEXR asset and selects its third pass, so `add=1` then places that pass.
 
 use std::path::PathBuf;
 
@@ -75,7 +77,7 @@ impl Capture {
 }
 
 /// Messages that stage the UI described by `NADE_SCREENSHOT_SCENE`.
-pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) -> Vec<Message> {
+pub fn scene_messages() -> Vec<Message> {
 	use nade_panel_system::PanelSystemMessage;
 
 	let Ok(scene) = std::env::var("NADE_SCREENSHOT_SCENE") else {
@@ -88,10 +90,8 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 		.flat_map(|(key, value)| -> Vec<Message> {
 			let value = value.trim();
 			match key.trim() {
-				"select" => select_layer(value)
-					.map(|message| Message::PanelSystem(PanelSystemMessage::AppMessage(message)))
-					.into_iter()
-					.collect(),
+				// 名前は届いた時点のプロジェクトで引く（open= で開いたあとのレイヤーも選べる）
+				"select" => vec![Message::DevSelect(value.to_string())],
 				"workspace" => Workspace::ALL
 					.into_iter()
 					.find(|workspace| workspace.label().eq_ignore_ascii_case(value))
@@ -147,10 +147,17 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 					})
 					.unwrap_or_default(),
 				"play" => vec![Message::Transport(crate::message::TransportMessage::TogglePlay)],
+				// `|` で区切った複数ファイルは、ファイルダイアログでの複数選択と同じくまとめて取り込む
 				"import" => {
-					let path = PathBuf::from(value);
-					let info = nade_media::probe(&path).map_err(|error| format!("{error:#}"));
-					vec![Message::MediaImported(vec![(path, info)])]
+					let sources = nade_media::group_imports(value.split('|').map(PathBuf::from));
+					let files = sources
+						.into_iter()
+						.map(|source| {
+							let info = nade_media::probe_source(&source).map_err(|error| format!("{error:#}"));
+							(source, info)
+						})
+						.collect();
+					vec![Message::MediaImported(files)]
 				}
 				"add" => vec![Message::PanelSystem(PanelSystemMessage::AppMessage(
 					AppPanelMessage::Assets(nade_asset_browser::AssetBrowserMessage::AddToTimeline),
@@ -158,9 +165,31 @@ pub fn scene_messages(select_layer: impl Fn(&str) -> Option<AppPanelMessage>) ->
 				"solid" => vec![Message::Shell(ShellMessage::NewSolid)],
 				"hover" => vec![Message::FileHovered(PathBuf::from(value))],
 				"importing" => vec![Message::DevStageImport(PathBuf::from(value))],
+				"pass" => value
+					.parse()
+					.map(|index| vec![Message::DevSelectPass(index)])
+					.unwrap_or_default(),
 				"export" => vec![Message::ExportTo(Some(PathBuf::from(value)))],
 				"save" => vec![Message::SaveProjectTo(Some(PathBuf::from(value)))],
 				"open" => vec![Message::ProjectChosen(Some(PathBuf::from(value)))],
+				// インスペクターの連番のレート（comp でコンポのレート）
+				"rate" => vec![Message::PanelSystem(PanelSystemMessage::AppMessage(
+					AppPanelMessage::Inspector(nade_inspector_panel::InspectorMessage::SetFootageRate(
+						value.parse().ok(),
+					)),
+				))],
+				// インスペクターの素材のアルファの解釈（auto / straight / premultiplied / ignore）
+				"alpha" => nade_core::color::AlphaMode::ALL
+					.into_iter()
+					.find(|mode| mode.label().eq_ignore_ascii_case(value))
+					.map(|mode| {
+						vec![Message::PanelSystem(PanelSystemMessage::AppMessage(
+							AppPanelMessage::Inspector(nade_inspector_panel::InspectorMessage::SetFootageAlpha(mode)),
+						))]
+					})
+					.unwrap_or_default(),
+				// ファイルダイアログを開かずに、インスペクターの素材をこのファイルへ差し替える
+				"replace" => vec![Message::DevReplace(PathBuf::from(value))],
 				"edit" => {
 					use crate::message::EditCommand;
 					let command = match value {

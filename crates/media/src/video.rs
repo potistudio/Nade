@@ -67,7 +67,7 @@ impl VideoDecoder {
 
 	/// Frame index shown at `time` seconds into the footage.
 	pub fn frame_index(&self, time: f32) -> i64 {
-		let index = (f64::from(time.max(0.0)) * f64::from(self.fps) + 1e-3).floor() as i64;
+		let index = nade_core::timecode::frame_index(time, self.fps);
 		match self.frame_count {
 			Some(count) => index.min(count - 1),
 			None => index,
@@ -127,7 +127,7 @@ impl VideoDecoder {
 			}
 			stream.next_index += 1;
 		}
-		Picture::from_raw(width, height, buffer)
+		image::RgbaImage::from_raw(width, height, buffer).map(Picture::Srgb8)
 	}
 
 	fn spawn(&self, index: i64) -> Result<Stream> {
@@ -192,7 +192,10 @@ pub(crate) mod tests {
 	}
 
 	fn red(picture: &Picture) -> u8 {
-		picture.get_pixel(32, 18)[0]
+		let Picture::Srgb8(image) = picture else {
+			panic!("video frames are 8-bit sRGB");
+		};
+		image.get_pixel(32, 18)[0]
 	}
 
 	#[test]

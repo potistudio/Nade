@@ -34,6 +34,25 @@ pub(crate) fn labelled<'a>(
 	keyed(Space::new().width(LEADING_WIDTH).into(), label, content)
 }
 
+/// A note under the control column, wrapping onto as many lines as it
+/// needs (a [`labelled`] row is one line high).
+pub(crate) fn note<'a>(text: String, color: iced::Color) -> Element<'a, InspectorMessage> {
+	row![
+		Space::new().width(LEADING_WIDTH),
+		Space::new().width(LABEL_WIDTH + LABEL_PAD),
+		ui_label(text, nade_constants::style::FONT_TINY + 1.0)
+			.color(color)
+			.width(Length::Fill),
+	]
+	.spacing(SPACE_1)
+	.padding(Padding {
+		top: SPACE_1,
+		bottom: SPACE_1,
+		..Padding::ZERO
+	})
+	.into()
+}
+
 /// [`labelled`] with a leading widget (the `[‹][◆][›]` key cluster) instead of an empty gap.
 pub(crate) fn keyed<'a>(
 	keys: Element<'a, InspectorMessage>,

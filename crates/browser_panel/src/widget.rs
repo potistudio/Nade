@@ -104,12 +104,14 @@ fn view_composition<'a>(composition: &'a Composition, state: &'a ProjectPaneStat
 			}),
 			icon: Icon::Comp,
 			icon_color: ACCENT_BRIGHT_COLOR,
-			label: composition.name(),
+			label: composition.name().into(),
 			editor: None,
 			meta: Some(format!("{}×{}", composition.width(), composition.height()).into()),
+			meta_warning: false,
 			selected: state.selected_id == Some(object_id),
 			on_select: ProjectPaneMessage::Select(object_id),
 			on_open: ProjectPaneMessage::OpenItem(object_id),
+			on_context: Some(ProjectPaneMessage::Select(object_id)),
 		}
 		.view(),
 	];
@@ -142,6 +144,7 @@ fn view_instance<'a>(
 			nade_domain::MediaKind::Image => Icon::Image,
 			nade_domain::MediaKind::Video => Icon::Video,
 			nade_domain::MediaKind::Audio => Icon::Audio,
+			nade_domain::MediaKind::ImageSequence => Icon::ImageSequence,
 		},
 		nade_domain::InstanceContent::Composition(_) => Icon::Comp,
 	};
@@ -151,12 +154,14 @@ fn view_instance<'a>(
 		disclosure: None,
 		icon: glyph,
 		icon_color: label_color(instance.track_index()),
-		label: instance.name(),
+		label: instance.name().into(),
 		editor: None,
 		meta: Some(format!("{}", instance.track_index() + 1).into()),
+		meta_warning: false,
 		selected: state.selected_id == Some(object_id),
 		on_select: ProjectPaneMessage::Select(object_id),
 		on_open: ProjectPaneMessage::OpenItem(object_id),
+		on_context: Some(ProjectPaneMessage::Select(object_id)),
 	}
 	.view()
 }

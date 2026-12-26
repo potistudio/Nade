@@ -16,6 +16,8 @@ pub enum OutlineRow<'a> {
 	Asset(AssetRow<'a>),
 	/// Placeholder for a file whose media is still being probed.
 	Importing(ImportingRow<'a>),
+	/// One pass of a multi-layer OpenEXR asset, listed under it.
+	Pass(PassRow<'a>),
 }
 
 impl<'a> OutlineRow<'a> {
@@ -23,15 +25,31 @@ impl<'a> OutlineRow<'a> {
 		match self {
 			Self::Asset(row) => row.label,
 			Self::Importing(row) => row.label,
+			Self::Pass(row) => row.pass,
 		}
 	}
 
 	pub fn asset(&self) -> Option<&AssetRow<'a>> {
 		match self {
 			Self::Asset(row) => Some(row),
-			Self::Importing(_) => None,
+			Self::Importing(_) | Self::Pass(_) => None,
 		}
 	}
+}
+
+/// A pass of a multi-layer OpenEXR asset. Not an asset itself: it can be
+/// dragged to the timeline, but not renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassRow<'a> {
+	pub asset: AssetId,
+	/// Position in the asset's `exr_passes`.
+	pub index: usize,
+	pub depth: usize,
+	/// Pass name as stored (`Beauty.Combined`).
+	pub pass: &'a str,
+	/// The pass a layer shows when the asset itself is placed.
+	pub default: bool,
+	pub selected: bool,
 }
 
 /// A row placeholder shown at the destination while a file is imported.
@@ -64,6 +82,10 @@ pub struct AssetRow<'a> {
 	pub selected: bool,
 	/// Draft text while this row's name is being edited in place.
 	pub rename: Option<&'a str>,
+	/// Frames absent from an image sequence.
+	pub missing_frames: i64,
+	/// The footage was not found on disk.
+	pub offline: bool,
 }
 
 /// Everything the asset browser needs to render one frame.
@@ -116,11 +138,11 @@ impl AssetBrowserState {
 		}
 
 		// フィルタで隠れた選択は「押せるのに何も起きない」ので無効扱いにする
-		let can_add_to_timeline = rows
-			.iter()
-			.filter_map(OutlineRow::asset)
-			.find(|row| row.selected)
-			.is_some_and(|row| row.kind.is_media());
+		let can_add_to_timeline = rows.iter().any(|row| match row {
+			OutlineRow::Asset(row) => row.selected && row.kind.is_media(),
+			OutlineRow::Pass(row) => row.selected,
+			OutlineRow::Importing(_) => false,
+		});
 
 		let drop_target = self.drop_hover.then(|| DropTarget {
 			folder: self
@@ -156,10 +178,13 @@ impl AssetBrowserState {
 			return;
 		}
 
-		let has_children =
-			!asset.children.is_empty() || self.importing.iter().any(|pending| pending.parent == Some(id));
-		// 検索中は一致を見せるためフォルダを開いた状態で表示する
-		let expanded = has_children && (only.is_some() || self.expanded_ids.contains(&id));
+		let has_children = !asset.children.is_empty()
+			|| !asset.exr_passes.is_empty()
+			|| self.importing.iter().any(|pending| pending.parent == Some(id));
+		// 検索中は一致を見せるためフォルダを開いた状態で表示する（パスの一覧は開いたときだけ）
+		let searching = only.is_some() && asset.exr_passes.is_empty();
+		let expanded = has_children && (searching || self.expanded_ids.contains(&id));
+		let selected_pass = self.selected_pass();
 
 		rows.push(OutlineRow::Asset(AssetRow {
 			id,
@@ -168,17 +193,30 @@ impl AssetBrowserState {
 			kind: asset.kind(),
 			has_children,
 			expanded,
-			selected: self.selected_id == Some(id),
+			selected: self.selected_id == Some(id) && selected_pass.is_none(),
 			rename: self
 				.rename
 				.as_ref()
 				.filter(|draft| draft.id == id)
 				.map(|draft| draft.text.as_str()),
+			missing_frames: asset.sequence.as_ref().map_or(0, |sequence| sequence.missing_count()),
+			offline: asset.offline,
 		}));
 
 		if !expanded {
 			return;
 		}
+		let default = nade_core::default_exr_pass(&asset.exr_passes);
+		rows.extend(asset.exr_passes.iter().enumerate().map(|(index, pass)| {
+			OutlineRow::Pass(PassRow {
+				asset: id,
+				index,
+				depth: depth + 1,
+				pass,
+				default: default == Some(pass),
+				selected: self.selected_id == Some(id) && selected_pass == Some(index),
+			})
+		}));
 		// 並べ替えは開いているフォルダの子だけ、表示のたびに行う
 		let mut children: Vec<&'a Asset> = asset
 			.children
@@ -243,6 +281,61 @@ mod tests {
 
 	fn asset_row<'v, 'a>(view: &'v AssetBrowserView<'a>, index: usize) -> &'v AssetRow<'a> {
 		view.rows[index].asset().expect("asset row")
+	}
+
+	#[test]
+	fn sequence_rows_count_missing_frames() {
+		let mut project = project();
+		let sequence =
+			nade_core::ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 5, 7])
+				.unwrap();
+		project.import_sequence(sequence, None);
+		project.create_asset("clip.mov", AssetType::Video);
+		let state = AssetBrowserState::default();
+
+		let view = state.view_model(&project);
+		let missing: Vec<i64> = view
+			.rows
+			.iter()
+			.filter_map(OutlineRow::asset)
+			.map(|row| row.missing_frames)
+			.collect();
+		assert_eq!(missing, [0, 3]);
+	}
+
+	/// A multi-layer OpenEXR asset opens to list its passes, the default one
+	/// marked; a selected pass can go to the timeline, the asset row is then
+	/// not selected.
+	#[test]
+	fn exr_assets_list_their_passes_when_open() {
+		let mut project = project();
+		let id = project.create_asset("render.exr", AssetType::Image);
+		project.asset_mut(id).unwrap().exr_passes =
+			vec!["Beauty.Depth".into(), "Beauty.Combined".into(), "Sky.Combined".into()];
+		let mut state = AssetBrowserState::default();
+
+		let view = state.view_model(&project);
+		assert_eq!(labels(&view), ["render.exr"]);
+		assert!(asset_row(&view, 0).has_children);
+
+		state.expanded_ids.insert(id);
+		state.apply(&project, crate::AssetBrowserMessage::SelectPass(id, 2));
+		let view = state.view_model(&project);
+		assert_eq!(
+			labels(&view),
+			["render.exr", "Beauty.Depth", "Beauty.Combined", "Sky.Combined"]
+		);
+		let passes: Vec<_> = view
+			.rows
+			.iter()
+			.filter_map(|row| match row {
+				OutlineRow::Pass(row) => Some((row.index, row.depth, row.default, row.selected)),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(passes, [(0, 1, false, false), (1, 1, true, false), (2, 1, false, true)]);
+		assert!(!asset_row(&view, 0).selected);
+		assert!(view.can_add_to_timeline);
 	}
 
 	/// A collapsed folder lists only itself, even though it has children.

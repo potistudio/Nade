@@ -66,9 +66,6 @@ pub fn glow(surface: &mut Surface, ctx: &EffectContext, threshold: f32, radius: 
 			// 加算で色がαを超えたらαを持ち上げる（乗算済みの整合性）
 			let peak = out[0].max(out[1]).max(out[2]);
 			out[3] = out[3].max(peak.min(1.0));
-			for channel in out.iter_mut().take(3) {
-				*channel = channel.min(1.0);
-			}
 			*pixel = out;
 		});
 }
@@ -217,6 +214,17 @@ mod tests {
 		let mut surface = square();
 		glow(&mut surface, &ctx(), 0.5, 6.0, 1.0);
 		assert!(surface.get(12, 7)[3] > 0.0, "glow spreads outside the layer");
+	}
+
+	#[test]
+	fn glow_keeps_color_within_alpha_below_one() {
+		let mut surface = square();
+		glow(&mut surface, &ctx(), 0.2, 4.0, 3.0);
+		for pixel in &surface.pixels {
+			let peak = pixel[0].max(pixel[1]).max(pixel[2]);
+			// 1 を超える光（HDR）だけが αを超えてよい
+			assert!(peak <= pixel[3] + 1e-5 || pixel[3] >= 1.0, "{pixel:?}");
+		}
 	}
 
 	#[test]

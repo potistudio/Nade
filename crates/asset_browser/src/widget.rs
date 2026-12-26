@@ -1,8 +1,8 @@
 use crate::{
-	AssetBrowserMessage, AssetBrowserView, AssetRow, DropTarget, ImportingRow, OutlineRow, SortDirection, SortKey,
-	SortOrder,
+	AssetBrowserMessage, AssetBrowserView, AssetRow, DropTarget, ImportingRow, OutlineRow, PassRow, SortDirection,
+	SortKey, SortOrder,
 };
-use iced::widget::text::LineHeight;
+use iced::widget::text::{self, LineHeight};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text_input, tooltip};
 use iced::{Alignment, Border, Color, Element, Length};
 use nade_constants::icons::{Icon, icon, icon_transformed};
@@ -75,6 +75,7 @@ impl<'a> AssetBrowserWidget<'a> {
 			let rows = rows.into_iter().map(|row| match row {
 				OutlineRow::Asset(row) => view_row(row),
 				OutlineRow::Importing(row) => importing_row(row, spinner_angle),
+				OutlineRow::Pass(row) => pass_row(row),
 			});
 			let list = scrollable(column(rows).spacing(1).width(Length::Fill))
 				.height(Length::Fill)
@@ -101,7 +102,7 @@ impl<'a> AssetBrowserWidget<'a> {
 /// The dragged row that follows the pointer while an asset is dragged out:
 /// the selected-row pill with the asset's glyph and name. Not interactive,
 /// so it can float over other panels without taking their input.
-pub fn drag_ghost<'a, Message: 'a>(label: &'a str, kind: AssetType) -> Element<'a, Message> {
+pub fn drag_ghost<'a, Message: 'a>(label: impl text::IntoFragment<'a>, kind: AssetType) -> Element<'a, Message> {
 	let (glyph, _) = kind_glyph(kind);
 	container(
 		row![
@@ -220,12 +221,40 @@ fn view_row<'a>(row: AssetRow<'a>) -> Element<'a, AssetBrowserMessage> {
 		}),
 		icon: glyph,
 		icon_color: color,
-		label: row.label,
+		label: row.label.into(),
 		editor: row.rename.map(|draft| rename_field(row.label, draft)),
-		meta: kind_meta(row.kind).map(Cow::Borrowed),
+		// 見つからない素材と連番の欠けは、種類の代わりに警告色で出す
+		meta: match (row.offline, row.missing_frames) {
+			(true, _) => Some(Cow::Borrowed("MISSING")),
+			(false, 0) => kind_meta(row.kind).map(Cow::Borrowed),
+			(false, missing) => Some(Cow::Owned(format!("{missing} MISSING"))),
+		},
+		meta_warning: row.offline || row.missing_frames > 0,
 		selected: row.selected,
 		on_select: AssetBrowserMessage::Select(row.id),
 		on_open: AssetBrowserMessage::OpenItem(row.id),
+		on_context: Some(AssetBrowserMessage::SelectForMenu(row.id, None)),
+	}
+	.view()
+}
+
+/// A pass of a multi-layer OpenEXR asset, one level under it. The default
+/// pass (placed when the asset itself is dragged) is tagged.
+fn pass_row<'a>(row: PassRow<'a>) -> Element<'a, AssetBrowserMessage> {
+	let select = AssetBrowserMessage::SelectPass(row.asset, row.index);
+	TreeRow {
+		depth: row.depth,
+		disclosure: None,
+		icon: Icon::PanelLayers,
+		icon_color: TEXT_SECONDARY_COLOR,
+		label: Cow::Owned(nade_core::exr_pass_label(row.pass)),
+		editor: None,
+		meta: row.default.then_some(Cow::Borrowed("DEFAULT")),
+		meta_warning: false,
+		selected: row.selected,
+		on_select: select.clone(),
+		on_open: select,
+		on_context: Some(AssetBrowserMessage::SelectForMenu(row.asset, Some(row.index))),
 	}
 	.view()
 }
@@ -321,6 +350,7 @@ fn kind_glyph(kind: AssetType) -> (Icon, Color) {
 		AssetType::Folder => (Icon::Folder, ACCENT_BRIGHT_COLOR),
 		AssetType::Composition => (Icon::Comp, ACCENT_BRIGHT_COLOR),
 		AssetType::Image => (Icon::Image, SUCCESS_COLOR),
+		AssetType::ImageSequence => (Icon::ImageSequence, SUCCESS_COLOR),
 		AssetType::Video => (Icon::Video, LABEL_COLORS[1]),
 		AssetType::Audio => (Icon::Audio, WARNING_COLOR),
 	}
@@ -331,6 +361,7 @@ fn kind_meta(kind: AssetType) -> Option<&'static str> {
 		AssetType::Folder => None,
 		AssetType::Composition => Some("COMP"),
 		AssetType::Image => Some("IMG"),
+		AssetType::ImageSequence => Some("SEQ"),
 		AssetType::Video => Some("VID"),
 		AssetType::Audio => Some("AUD"),
 	}

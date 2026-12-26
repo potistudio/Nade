@@ -260,6 +260,21 @@ pub fn apply_layer_edit(obj: &mut Instance, msg: InspectorMessage, ctx: &EditCon
 			}
 		}
 		InspectorMessage::SetBlendMode(mode) => obj.blend_mode = mode,
+		InspectorMessage::SetExrLayer(pass) => {
+			let old = match obj.content_mut() {
+				InstanceContent::Media(source) => source.exr_layer.replace(pass.clone()),
+				_ => return outcome,
+			};
+			// 自動で付けたパス名のままなら、名前も新しいパスに合わせる
+			let old_suffix = format!(" · {}", nade_core::exr_pass_label(old.as_deref().unwrap_or_default()));
+			if old.is_some()
+				&& let Some(base) = obj.name.strip_suffix(&old_suffix)
+			{
+				let name = nade_core::exr_layer_name(base, &pass);
+				obj.name = name.clone();
+				outcome.renamed = Some(name);
+			}
+		}
 		InspectorMessage::AddEffect(kind) => {
 			outcome.added_effect = Some(with_effect_stack(obj, ctx, |stack, _| stack.add(kind)));
 			outcome.toast = Some((Icon::Sparkle, format!("Added {}", kind.name())));
@@ -1504,6 +1519,40 @@ mod tests {
 			assert!(obj.animation.curve(*property).key_at(1.0).is_some());
 		}
 		assert!(outcome.toast.is_some());
+	}
+
+	/// Switching the OpenEXR pass keeps an automatic name in step, but leaves
+	/// a name the user typed alone.
+	#[test]
+	fn set_exr_layer_switches_the_pass_and_its_name() {
+		let mut obj = layer();
+		let source = nade_domain::MediaSource {
+			asset: nade_core::AssetId::new(0),
+			kind: nade_domain::MediaKind::Image,
+			path: "/renders/shot.exr".into(),
+			info: nade_core::MediaInfo::default(),
+			sequence: None,
+			exr_layer: Some("Beauty.Combined".into()),
+		};
+		obj.set_content(InstanceContent::Media(source));
+		obj.name = nade_core::exr_layer_name("shot", "Beauty.Combined");
+
+		let outcome = apply_layer_edit(&mut obj, InspectorMessage::SetExrLayer("Beauty.Depth".into()), &ctx());
+		assert_eq!(
+			obj.content().as_media().unwrap().exr_layer.as_deref(),
+			Some("Beauty.Depth")
+		);
+		assert_eq!(obj.name, "shot · Beauty › Depth");
+		assert_eq!(outcome.renamed.as_deref(), Some("shot · Beauty › Depth"));
+
+		obj.name = "Hero depth".into();
+		let outcome = apply_layer_edit(&mut obj, InspectorMessage::SetExrLayer("Sky.Combined".into()), &ctx());
+		assert_eq!(
+			obj.content().as_media().unwrap().exr_layer.as_deref(),
+			Some("Sky.Combined")
+		);
+		assert_eq!(obj.name, "Hero depth");
+		assert_eq!(outcome.renamed, None);
 	}
 
 	/// Renames land on the instance and are reported for the timeline.

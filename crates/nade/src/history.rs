@@ -112,6 +112,22 @@ impl History {
 		self.redo.clear();
 	}
 
+	/// Gives the current state and every undo and redo step the same
+	/// change: one that is not an edit (frames that appeared on disk), so
+	/// stepping back or forth neither undoes it nor records it as a step.
+	pub fn apply_to_steps(&mut self, mut change: impl FnMut(&mut ProjectSnapshot)) {
+		change(&mut self.current);
+		self.undo.iter_mut().chain(self.redo.iter_mut()).for_each(change);
+	}
+
+	/// Takes the restored project as the current state: assets added after
+	/// the step keep their settings through a restore, so the step alone
+	/// would not match the project and the next checkpoint would record it
+	/// again.
+	fn settle(&mut self, project: &Project) {
+		self.current = project.snapshot();
+	}
+
 	/// Step back. Returns `false` when there is nothing to undo.
 	pub fn undo(&mut self, project: &mut Project) -> bool {
 		self.checkpoint(project);
@@ -121,6 +137,7 @@ impl History {
 		};
 		self.redo.push(std::mem::replace(&mut self.current, previous.clone()));
 		project.restore(previous);
+		self.settle(project);
 		true
 	}
 
@@ -136,6 +153,7 @@ impl History {
 		};
 		self.undo.push(std::mem::replace(&mut self.current, next.clone()));
 		project.restore(next);
+		self.settle(project);
 		true
 	}
 
@@ -149,6 +167,76 @@ impl History {
 mod tests {
 	use super::*;
 	use nade_core::NodeId;
+
+	#[test]
+	fn changes_applied_to_every_step_survive_undo_and_redo() {
+		let mut project = Project::default();
+		let sequence =
+			nade_core::ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 3, [1, 4]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "f", 0.0, 1.0);
+		layer.set_content(nade_domain::InstanceContent::Media(
+			nade_domain::MediaSource::image_sequence(
+				asset,
+				sequence.path(1),
+				nade_core::MediaInfo::still(4, 4),
+				sequence,
+				24.0,
+			),
+		));
+		let layer = layer.id();
+		let mut history = History::new(&project);
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(1));
+		assert!(history.checkpoint(&project));
+
+		// レンダーし直して 2・3 が描き上がった（編集ではない）
+		let found = nade_core::ImageSequence {
+			missing: Vec::new(),
+			..project.asset(asset).unwrap().sequence.clone().unwrap()
+		};
+		assert!(project.set_sequence_on_disk(asset, &found));
+		history.apply_to_steps(|step| step.set_sequence_on_disk(asset, &found));
+		assert!(!history.checkpoint(&project), "not an undo step");
+		let missing = |project: &Project| {
+			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
+			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
+		};
+		assert!(history.undo(&mut project));
+		assert!(missing(&project).is_empty());
+		assert!(history.redo(&mut project));
+		assert!(missing(&project).is_empty());
+	}
+
+	/// An asset imported after an edit survives undoing that edit, and the
+	/// steps before it stay reachable.
+	#[test]
+	fn undo_walks_past_an_import() {
+		let mut project = Project::default();
+		let comp = project.create_composition("Main", 640, 360, 30.0);
+		let mut history = History::new(&project);
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(0));
+		assert!(history.checkpoint(&project));
+		let plate = project.import_media("/footage/plate.png", None).unwrap();
+		assert!(history.checkpoint(&project));
+		project.composition_mut(&comp).unwrap().add_instance(NodeId::new(1));
+		assert!(history.checkpoint(&project));
+
+		assert!(history.undo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().len(), 1);
+		assert!(history.undo(&mut project), "the import's step");
+		assert!(history.undo(&mut project), "the edit before the import");
+		assert!(project.composition(&comp).unwrap().is_empty());
+		assert!(project.asset(plate).is_some(), "the asset stays");
+		assert!(!history.undo(&mut project));
+		assert!(history.redo(&mut project));
+		assert!(history.redo(&mut project));
+		assert!(history.redo(&mut project));
+		assert_eq!(project.composition(&comp).unwrap().len(), 2);
+	}
 
 	#[test]
 	fn undo_and_redo_walk_the_steps() {

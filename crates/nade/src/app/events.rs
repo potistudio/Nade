@@ -47,6 +47,7 @@ pub(super) fn on_window_event(
 			Some(Message::Menu(MenuMessage::OpenContext(last_cursor())))
 		}
 		iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+		iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
 		iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
 		iced::Event::Window(iced::window::Event::FileHovered(path)) => Some(Message::FileHovered(path)),
 		iced::Event::Window(iced::window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),

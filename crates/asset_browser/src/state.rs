@@ -9,6 +9,9 @@ use std::time::Instant;
 pub struct AssetBrowserState {
 	pub expanded_ids: HashSet<AssetId>,
 	pub selected_id: Option<AssetId>,
+	/// Selected pass row of a multi-layer OpenEXR asset; only counts while
+	/// that asset is `selected_id` (see [`Self::selected_pass`]).
+	pub selected_pass: Option<(AssetId, usize)>,
 	/// Case-insensitive name filter from the search field.
 	pub filter: String,
 	/// Sibling order of the outline (display only; the project keeps its own).
@@ -64,10 +67,25 @@ impl AssetBrowserState {
 					self.expanded_ids.insert(id);
 				}
 			}
-			AssetBrowserMessage::Select(id) => self.selected_id = Some(id),
-			AssetBrowserMessage::ClearSelection => self.selected_id = None,
+			AssetBrowserMessage::Select(id) => {
+				self.selected_id = Some(id);
+				self.selected_pass = None;
+			}
+			AssetBrowserMessage::SelectPass(id, index) => {
+				self.selected_id = Some(id);
+				self.selected_pass = Some((id, index));
+			}
+			AssetBrowserMessage::SelectForMenu(id, pass) => {
+				self.selected_id = Some(id);
+				self.selected_pass = pass.map(|index| (id, index));
+			}
+			AssetBrowserMessage::ClearSelection => {
+				self.selected_id = None;
+				self.selected_pass = None;
+			}
 			AssetBrowserMessage::OpenItem(id) => {
 				self.selected_id = Some(id);
+				self.selected_pass = None;
 				if let Some(asset) = project.asset(id)
 					&& asset.kind() == AssetType::Folder
 				{
@@ -131,6 +149,21 @@ impl AssetBrowserState {
 	/// Returns `None` when the file is not a supported media type.
 	pub fn begin_import(&mut self, project: &Project, path: &Path, now: Instant) -> Option<ImportTicket> {
 		let kind = AssetType::from_path(path)?;
+		let name = path
+			.file_stem()
+			.map(|stem| stem.to_string_lossy().into_owned())
+			.unwrap_or_default();
+		Some(self.begin_import_named(project, name, kind, now))
+	}
+
+	/// Shows a placeholder row named `name` until [`Self::finish_import`].
+	pub fn begin_import_named(
+		&mut self,
+		project: &Project,
+		name: String,
+		kind: AssetType,
+		now: Instant,
+	) -> ImportTicket {
 		let parent = self.import_parent(project);
 		// 取り込み先が閉じていると進行中の行が見えないので開いておく
 		if let Some(parent) = parent {
@@ -140,15 +173,12 @@ impl AssetBrowserState {
 		self.next_ticket += 1;
 		self.importing.push(PendingImport {
 			ticket,
-			name: path
-				.file_stem()
-				.map(|stem| stem.to_string_lossy().into_owned())
-				.unwrap_or_default(),
+			name,
 			kind,
 			parent,
 			started: now,
 		});
-		Some(ticket)
+		ticket
 	}
 
 	/// Removes the placeholder of a finished probe. `None` means the import
@@ -158,9 +188,20 @@ impl AssetBrowserState {
 		Some(self.importing.remove(index))
 	}
 
+	/// Index of the selected pass row, when the selection is one.
+	pub fn selected_pass(&self) -> Option<usize> {
+		self.selected_pass
+			.filter(|(asset, _)| Some(*asset) == self.selected_id)
+			.map(|(_, index)| index)
+	}
+
 	/// The selection, when it is on screen and can be renamed in place.
 	pub fn renamable_id(&self, project: &Project) -> Option<AssetId> {
 		let id = self.selected_id?;
+		// パスの行はアセットではないので名前を変えられない
+		if self.selected_pass().is_some() {
+			return None;
+		}
 		// 折りたたみや検索で隠れた行は編集欄を出せない
 		self.view_model(project)
 			.rows
@@ -331,6 +372,28 @@ mod tests {
 		);
 		assert!(rename_to(&mut state, "   ").is_empty());
 		assert!(rename_to(&mut state, "clip.mov").is_empty());
+	}
+
+	/// Pass rows select their asset and the pass; they cannot be renamed,
+	/// and selecting the asset itself (or anything else) drops the pass.
+	#[test]
+	fn pass_rows_select_a_pass_of_their_asset() {
+		let mut project = project();
+		let id = project.create_asset("render.exr", AssetType::Image);
+		project.asset_mut(id).unwrap().exr_passes = vec!["Beauty.Combined".into(), "Beauty.Depth".into()];
+		let mut state = AssetBrowserState::default();
+
+		state.apply(&project, AssetBrowserMessage::SelectPass(id, 1));
+		assert_eq!((state.selected_id, state.selected_pass()), (Some(id), Some(1)));
+		assert!(state.apply(&project, AssetBrowserMessage::StartRename).is_empty());
+
+		state.apply(&project, AssetBrowserMessage::Select(id));
+		assert_eq!(state.selected_pass(), None);
+
+		state.apply(&project, AssetBrowserMessage::SelectPass(id, 0));
+		let other = project.create_asset("clip.mov", AssetType::Video);
+		state.selected_id = Some(other);
+		assert_eq!(state.selected_pass(), None);
 	}
 
 	/// Imports land in the selected folder, or next to the selected item.

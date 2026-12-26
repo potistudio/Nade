@@ -1,5 +1,5 @@
-//! Color Correction effects. They work on straight (unpremultiplied) color
-//! and keep the layer's alpha.
+//! Color Correction effects. They work on straight (unpremultiplied)
+//! scene-linear color, keep the layer's alpha, and do not clip light past 1.
 
 use crate::surface::{Surface, lerp, luma, premultiply, smoothstep, unpremultiply};
 
@@ -79,19 +79,23 @@ pub fn hue_saturation(surface: &mut Surface, hue: f32, saturation: f32, lightnes
 	let saturation = 1.0 + saturation / 100.0;
 	let lightness = lightness / 100.0;
 	grade(surface, |color| {
-		let [h, s, l] = rgb_to_hsl(color);
+		// HSL は 0..=1 の色のもの。1 を超える光は最も明るいチャンネルで割ってから回し、掛け戻す
+		let peak = color.into_iter().fold(1.0f32, f32::max);
+		let [h, s, l] = rgb_to_hsl(color.map(|c| c / peak));
 		let color = hsl_to_rgb([h + shift, (s * saturation).clamp(0.0, 1.0), l]);
 		color.map(|c| {
-			if lightness >= 0.0 {
+			let c = if lightness >= 0.0 {
 				c + (1.0 - c) * lightness
 			} else {
 				c * (1.0 + lightness)
-			}
+			};
+			c * peak
 		})
 	});
 }
 
-/// Levels (0..255 ranges like AE in 8 bpc).
+/// Levels (0..255 ranges like AE in 8 bpc; light past the input white
+/// keeps rising instead of clipping).
 pub fn levels(surface: &mut Surface, input: [f32; 2], gamma: f32, output: [f32; 2]) {
 	let [in_black, in_white] = input.map(|value| value / 255.0);
 	let [out_black, out_white] = output.map(|value| value / 255.0);
@@ -99,37 +103,19 @@ pub fn levels(surface: &mut Surface, input: [f32; 2], gamma: f32, output: [f32; 
 	let inv_gamma = 1.0 / gamma.max(0.01);
 	grade(surface, |color| {
 		color.map(|c| {
-			let t = ((c - in_black) / span).clamp(0.0, 1.0).powf(inv_gamma);
+			let t = ((c - in_black) / span).max(0.0).powf(inv_gamma);
 			lerp(out_black, out_white, t)
 		})
 	});
 }
 
-fn to_linear(c: f32) -> f32 {
-	if c <= 0.04045 {
-		c / 12.92
-	} else {
-		((c + 0.055) / 1.055).powf(2.4)
-	}
-}
-
-fn to_srgb(c: f32) -> f32 {
-	if c <= 0.0031308 {
-		c * 12.92
-	} else {
-		1.055 * c.powf(1.0 / 2.4) - 0.055
-	}
-}
-
-/// Exposure: stops and offset in linear light, then gamma.
+/// Exposure: stops and offset on the linear light, then gamma. Negative
+/// stops bring light past 1 (depth, bright renders) back into view.
 pub fn exposure(surface: &mut Surface, stops: f32, offset: f32, gamma: f32) {
 	let gain = 2.0_f32.powf(stops);
 	let inv_gamma = 1.0 / gamma.max(0.01);
 	grade(surface, |color| {
-		color.map(|c| {
-			let linear = (to_linear(c) * gain + offset).max(0.0);
-			to_srgb(linear).clamp(0.0, 1.0).powf(inv_gamma)
-		})
+		color.map(|c| (c * gain + offset).max(0.0).powf(inv_gamma))
 	});
 }
 
@@ -157,7 +143,7 @@ pub fn black_and_white(surface: &mut Surface, weights: [f32; 6]) {
 		} else {
 			(blues, if r >= g { magentas } else { cyans })
 		};
-		let gray = (min + (mid - min) * secondary + (max - mid) * primary).clamp(0.0, 1.0);
+		let gray = (min + (mid - min) * secondary + (max - mid) * primary).max(0.0);
 		[gray; 3]
 	});
 }
@@ -196,8 +182,11 @@ pub fn vignette(surface: &mut Surface, amount: f32, midpoint: f32, feather: f32)
 		let color = color.map(|c| {
 			if amount >= 0.0 {
 				c * (1.0 - v * amount)
-			} else {
+			} else if c < 1.0 {
 				c + (1.0 - c) * v * -amount
+			} else {
+				// 白より明るい光は暗くしない
+				c
 			}
 		});
 		premultiply(color, alpha)
@@ -236,6 +225,23 @@ mod tests {
 		assert!(r < 0.01 && g > 0.99 && b < 0.01);
 	}
 
+	/// Light past 1 keeps its color: nothing changes at the defaults, and
+	/// the hue still turns.
+	#[test]
+	fn hue_saturation_keeps_light_past_one() {
+		let mut surface = single([4.0, 1.0, 0.5]);
+		hue_saturation(&mut surface, 0.0, 0.0, 0.0);
+		let [r, g, b] = rgb(&surface);
+		assert!(
+			(r - 4.0).abs() < 1e-2 && (g - 1.0).abs() < 1e-2 && (b - 0.5).abs() < 1e-2,
+			"{r} {g} {b}"
+		);
+		let mut surface = single([4.0, 0.0, 0.0]);
+		hue_saturation(&mut surface, 120.0, 0.0, 0.0);
+		let [r, g, b] = rgb(&surface);
+		assert!(r < 0.05 && (g - 4.0).abs() < 1e-2 && b < 0.05, "{r} {g} {b}");
+	}
+
 	#[test]
 	fn invert_and_threshold() {
 		let mut surface = single([0.25, 0.5, 1.0]);
@@ -260,6 +266,16 @@ mod tests {
 		exposure(&mut surface, 0.0, 0.0, 1.0);
 		let [r, g, b] = rgb(&surface);
 		assert!((r - 0.3).abs() < 1e-4 && (g - 0.6).abs() < 1e-4 && (b - 0.9).abs() < 1e-4);
+	}
+
+	/// Light past 1 survives the grades, and Exposure brings it back down.
+	#[test]
+	fn grades_keep_light_past_one() {
+		let mut surface = single([8.0, 2.0, 0.5]);
+		levels(&mut surface, [0.0, 255.0], 1.0, [0.0, 255.0]);
+		assert_eq!(rgb(&surface), [8.0, 2.0, 0.5]);
+		exposure(&mut surface, -3.0, 0.0, 1.0);
+		assert_eq!(rgb(&surface), [1.0, 0.25, 0.0625]);
 	}
 
 	#[test]

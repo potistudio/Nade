@@ -7,9 +7,17 @@ fn sanitize_fps(fps: f32) -> f32 {
 
 /// Frame index at `seconds` (floored, never negative).
 pub fn frame_at(seconds: f32, fps: f32) -> u32 {
-	let fps = sanitize_fps(fps);
-	// 浮動小数の誤差で 1 フレーム手前に落ちないよう僅かに持ち上げる
-	(seconds.max(0.0) * fps + 1e-3).floor() as u32
+	frame_index(seconds, sanitize_fps(fps)).max(0) as u32
+}
+
+/// Frame of footage running at `fps` shown at `seconds` into it: floored,
+/// except that a time held as `f32` just short of a frame's start (frame
+/// 30725 at 60 fps is 512.0833 s, stored a little early) is that frame.
+/// The allowance grows with the time, as `f32` grows coarser.
+pub fn frame_index(seconds: f32, fps: f32) -> i64 {
+	let (seconds, fps) = (f64::from(seconds.max(0.0)), f64::from(fps));
+	let slack = 1e-3 + 4.0 * f64::from(f32::EPSILON) * seconds * fps;
+	(seconds * fps + slack).floor() as i64
 }
 
 /// Time in seconds at the start of `frame`.
@@ -33,6 +41,24 @@ pub fn format(seconds: f32, fps: f32) -> String {
 	let minutes = (total_seconds / 60) % 60;
 	let secs = total_seconds % 60;
 	format!("{hours:02}:{minutes:02}:{secs:02}:{frames:02}")
+}
+
+#[cfg(test)]
+mod frame_index_tests {
+	use super::*;
+
+	/// Frame times of a long export land on their own frame.
+	#[test]
+	fn long_times_land_on_their_frame() {
+		for fps in [24.0, 30.0, 59.94, 60.0] {
+			for frame in (0..400_000).step_by(7) {
+				let time = time_of_frame(frame, fps);
+				assert_eq!(frame_index(time, fps), i64::from(frame), "{frame} at {fps}");
+			}
+		}
+		assert_eq!(frame_index(time_of_frame(30_725, 60.0), 60.0), 30_725);
+		assert_eq!(frame_index(0.5 / 24.0, 24.0), 0, "the middle of a frame is that frame");
+	}
 }
 
 /// Ruler label: whole seconds as `2s` (`1:30` past a minute), other ticks as

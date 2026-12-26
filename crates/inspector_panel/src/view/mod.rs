@@ -1,6 +1,7 @@
 //! Properties panel (After Effects "Effect Controls" / Cavalry "Attribute
 //! Editor"): layer header, collapsible sections and keyframe-aware rows.
 
+mod asset;
 mod composition;
 mod empty;
 mod font_picker;
@@ -17,12 +18,13 @@ use nade_constants::widgets;
 use crate::InspectorMessage;
 use crate::state::InspectorUi;
 use crate::target::InspectorTarget;
+use crate::view::asset::asset_view;
 use crate::view::composition::composition_view;
 use crate::view::empty::empty_state;
 use crate::view::layer::layer_view;
 
 pub use font_picker::font_picker_id;
-pub(crate) use labelled::{LABEL_PAD, LEADING_WIDTH, keyed, labelled, property_name};
+pub(crate) use labelled::{LABEL_PAD, LEADING_WIDTH, keyed, labelled, note, property_name};
 
 /// Wide enough for long row labels such as `Glyph Scale`.
 pub(crate) const LABEL_WIDTH: f32 = 64.0;
@@ -42,9 +44,12 @@ pub fn view<'a>(target: InspectorTarget<'a>, ui: &'a InspectorUi, now: Instant) 
 			summary,
 			layers,
 			background,
+			color_view,
+			view_unavailable,
 			nest_targets,
-		} => composition_view(summary, layers, background, nest_targets),
+		} => composition_view(summary, layers, background, color_view, view_unavailable, nest_targets),
 		InspectorTarget::Layer(layer) => layer_view(layer, ui, now),
+		InspectorTarget::Asset(asset) => asset_view(asset, ui, now),
 	};
 
 	container(content)

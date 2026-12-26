@@ -14,7 +14,8 @@ use self::helpers::{
 };
 use self::inspector::{InspectorTextFocus, editor_action_breaks_typing, editor_text, inspector_text_focus};
 use self::state::{
-	ASSET_DRAG_THRESHOLD, AssetDrag, AssetDrop, KeyDragSession, TimelinePanelState, TrackPlacement, move_pinned_keys,
+	ASSET_DRAG_THRESHOLD, AssetDrag, AssetDrop, DROP_SETTLE, KeyDragSession, TimelinePanelState, TrackPlacement,
+	move_pinned_keys,
 };
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -32,10 +33,11 @@ use nade_timeline_panel::{DropPreview, TimelineClip, TimelineMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, MediaInfo, Model, Msg, update};
+use nade_core::{AssetId, CompositionId, CoreEffect, FrameData, InstanceId, Model, Msg, update};
 use nade_domain::{
 	AssetType, Instance, InstanceContent, MediaKind, MediaSource, Project, TransformAnimation, TransformProperty,
 };
+use nade_media::{ImportSource, ProbedSource};
 use nade_renderer::Scene;
 use nade_typography::{BoxMode, Caret, OverflowMode};
 
@@ -47,6 +49,7 @@ use crate::message::{
 use crate::panel_content::PanelContent;
 use crate::panels;
 use crate::services::export::ExportTask;
+use crate::services::footage::Rescan;
 use crate::services::render_service::{RenderConnection, build_render_stream};
 use crate::services::render_worker::{RenderJob, RenderWorker};
 use crate::shell::menu::{self, Entry, MenuKind, OpenMenu};
@@ -54,6 +57,9 @@ use crate::shell::{self, toast::Toast};
 use crate::theme::{SHELL_GUTTER, STATUS_BAR_HEIGHT, TITLE_BAR_HEIGHT, panel_area};
 use crate::workspace::Workspace;
 use nade_viewer_panel::{LayerBox, Tool, ViewerState};
+
+/// Largest exposure a composition's view accepts, in stops either way.
+const MAX_EXPOSURE_STOPS: f32 = 16.0;
 
 /// Main application state managing the UI, rendering, and project data
 pub(super) struct App {
@@ -78,6 +84,18 @@ pub(super) struct App {
 
 	/// アセットブラウザ
 	asset_browser: AssetBrowserState,
+	/// インスペクターがアセットブラウザで選んだ素材を出すか（最後に触った選択パネルがアセットブラウザ）
+	inspecting_asset: bool,
+	/// この update のあとで素材をディスクに探し直す（プロジェクトを開いた・取り消しで素材の場所が戻った）
+	footage_rescan_pending: Option<Rescan>,
+	/// この update のあとで差し替えるファイルを尋ねる（インスペクターのボタン）
+	replace_footage_requested: bool,
+	/// 開いたプロジェクトの世代。開き直す前に頼んだ素材の見直しや差し替えの結果は捨てる
+	project_generation: u64,
+	/// 素材の見直しを頼んだ回数（結果の新旧を比べる番号）
+	footage_scans: u64,
+	/// アセットごとの、当てた見直しの番号（追い越された古い結果は当てない）
+	footage_seen: std::collections::HashMap<AssetId, u64>,
 
 	/// パネルシステム（レイアウト・リサイズ管理）
 	panel_system: PanelSystem<PanelContent>,
@@ -139,6 +157,8 @@ pub(super) struct App {
 	pointer_down: bool,
 	/// アセットブラウザからタイムラインへのドラッグ
 	asset_drag: Option<AssetDrag>,
+	/// 出揃うのを待っているドロップ済みファイル（1 回のドロップでも 1 件ずつ届く）
+	dropped_files: Vec<PathBuf>,
 	/// 実行中の書き出し
 	export: Option<ExportTask>,
 	/// 再生中の音声
@@ -206,6 +226,13 @@ impl App {
 			pending_coalesce: None,
 			pointer_down: false,
 			asset_drag: None,
+			inspecting_asset: false,
+			footage_rescan_pending: None,
+			replace_footage_requested: false,
+			project_generation: 0,
+			footage_scans: 0,
+			footage_seen: std::collections::HashMap::new(),
+			dropped_files: Vec::new(),
 			export: None,
 			audio: nade_audio::AudioPreview::new(),
 			audio_started: None,
@@ -233,30 +260,41 @@ impl App {
 	/// `NADE_SCREENSHOT_SCENE` で指定された UI 状態を再現する
 	#[cfg(debug_assertions)]
 	fn dev_scene(&self) -> Task<Message> {
+		Task::batch(crate::devtools::scene_messages().into_iter().map(Task::done))
+	}
+
+	/// The selection of the composition or layer called `name`.
+	#[cfg(debug_assertions)]
+	fn dev_selection(&self, name: &str) -> Option<AppPanelMessage> {
 		let project = &self.project;
-		let scene = crate::devtools::scene_messages(|name| {
-			// コンポ名ならコンポを選択
-			if let Some(composition) = project
-				.compositions()
-				.into_iter()
-				.find(|id| project.composition(id).is_some_and(|comp| comp.name() == name))
-			{
-				return Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
-					ObjectId::Composition(composition),
-				)));
-			}
-			project.compositions().into_iter().find_map(|composition| {
-				let instance = project
-					.composition(&composition)?
-					.all_objects()
-					.find(|instance| instance.name() == name)?
-					.id();
-				Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
-					ObjectId::Instance { composition, instance },
-				)))
-			})
+		// コンポ名ならコンポを選択
+		if let Some(composition) = project
+			.compositions()
+			.into_iter()
+			.find(|id| project.composition(id).is_some_and(|comp| comp.name() == name))
+		{
+			return Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
+				ObjectId::Composition(composition),
+			)));
+		}
+		let layer = project.compositions().into_iter().find_map(|composition| {
+			let instance = project
+				.composition(&composition)?
+				.all_objects()
+				.find(|instance| instance.name() == name)?
+				.id();
+			Some(AppPanelMessage::Project(ProjectPaneMessage::Select(
+				ObjectId::Instance { composition, instance },
+			)))
 		});
-		Task::batch(scene.into_iter().map(Task::done))
+		// どちらでもなければアセットブラウザの素材
+		layer.or_else(|| {
+			project
+				.assets()
+				.into_iter()
+				.find(|id| project.asset(*id).is_some_and(|asset| asset.name == name))
+				.map(|id| AppPanelMessage::Assets(AssetBrowserMessage::Select(id)))
+		})
 	}
 
 	fn create_sample_project() -> (Project, CompositionId, AssetId) {
@@ -418,6 +456,31 @@ impl App {
 	}
 
 	pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+		// 右クリックも押下: 押したパネルの選択がメニューとインスペクターの対象になる
+		let pressed = matches!(
+			message,
+			Message::PanelSystem(PanelSystemMessage::FocusPointer) | Message::Menu(MenuMessage::OpenContext(_))
+		);
+		let mut task = self.update_message(message);
+		if let Some(scope) = self.footage_rescan_pending.take() {
+			task = Task::batch([task, self.rescan_footage(scope)]);
+		}
+		if std::mem::take(&mut self.replace_footage_requested) {
+			task = Task::batch([task, self.pick_replacement()]);
+		}
+		// インスペクターは最後に押した選択パネル（アセットブラウザか、それ以外）の選択を出す。
+		// インスペクター自身を押しても切り替えない
+		if pressed {
+			match self.panel_system.focused_content() {
+				Some(PanelContent::Assets) => self.inspecting_asset = true,
+				Some(PanelContent::Inspector) | None => {}
+				Some(_) => self.inspecting_asset = false,
+			}
+		}
+		task
+	}
+
+	fn update_message(&mut self, message: Message) -> Task<Message> {
 		crate::platform::sync_scroll_phase(&mut self.timeline.state);
 		match &message {
 			// 左ボタン解放はパネルドラッグ終了メッセージで届くため、ここでも共通の解放処置を行う
@@ -528,6 +591,22 @@ impl App {
 				}
 			}
 
+			Message::WindowFocused => self.rescan_footage(Rescan::Everything),
+			Message::FootageChanged(paths) => self.rescan_footage(Rescan::Paths(paths)),
+			Message::FootageRescanned(found) => {
+				self.apply_rescanned_footage(found);
+				Task::none()
+			}
+			// 別のプロジェクトを開いた後に届いた結果は捨てる
+			Message::ReplacementPicked(generation, asset, picked) if generation == self.project_generation => {
+				self.start_replacement(asset, picked)
+			}
+			Message::FootageReplaced(generation, replaced) if generation == self.project_generation => {
+				self.apply_replaced_footage(replaced);
+				Task::none()
+			}
+			Message::ReplacementPicked(..) | Message::FootageReplaced(..) => Task::none(),
+
 			Message::WindowResized(size) => {
 				self.window_size = size;
 				self.panel_system
@@ -612,6 +691,45 @@ impl App {
 			}
 
 			#[cfg(debug_assertions)]
+			Message::DevSelectPass(index) => {
+				if let Some(id) = self.asset_browser.selected_id {
+					self.asset_browser.expanded_ids.insert(id);
+					self.asset_browser.selected_pass = Some((id, index));
+				}
+				Task::none()
+			}
+
+			#[cfg(debug_assertions)]
+			Message::DevSelect(name) => match self.dev_selection(&name) {
+				Some(selection) => {
+					let asset = matches!(selection, AppPanelMessage::Assets(_));
+					let task = self.update(Message::PanelSystem(nade_panel_system::PanelSystemMessage::AppMessage(
+						selection,
+					)));
+					if asset {
+						// アセットブラウザを押したときと同じくインスペクターに出す。押していないので、
+						// 押下で構えるドラッグは要らない（離す操作が来ず、カーソルが動くと始まってしまう）
+						self.inspecting_asset = true;
+						self.cancel_asset_drag();
+					}
+					task
+				}
+				None => {
+					tracing::warn!("devtools: nothing is called “{name}”");
+					Task::none()
+				}
+			},
+
+			#[cfg(debug_assertions)]
+			Message::DevReplace(path) => match self.footage_asset() {
+				Some(asset) => self.start_replacement(asset, vec![path]),
+				None => {
+					tracing::warn!("devtools: no footage to replace");
+					Task::none()
+				}
+			},
+
+			#[cfg(debug_assertions)]
 			Message::DevScreenshot(screenshot) => {
 				if let Some(capture) = &self.capture {
 					capture.save(&screenshot);
@@ -652,22 +770,20 @@ impl App {
 			}
 
 			Message::MediaImported(files) => {
-				for (path, info) in files {
+				for (source, info) in files {
 					let parent = self.asset_browser.import_parent(&self.project);
-					self.import_media_path(path, info, parent);
+					self.import_source(source, info, parent);
 				}
 				Task::none()
 			}
 
-			Message::MediaPicked(paths) => {
-				let tasks: Vec<_> = paths.into_iter().map(|path| self.start_import(path)).collect();
-				Task::batch(tasks)
-			}
+			Message::MediaPicked(paths) => self.start_imports(paths),
 
-			Message::MediaProbed(ticket, path, info) => {
+			Message::MediaProbed(ticket, probed) => {
+				let (source, info) = *probed;
 				// 別のプロジェクトを開いた後に届いた結果は捨てる
 				if let Some(pending) = self.asset_browser.finish_import(ticket) {
-					self.import_media_path(path, info, pending.parent);
+					self.import_source(source, info, pending.parent);
 				}
 				Task::none()
 			}
@@ -725,7 +841,18 @@ impl App {
 					self.open_project(path);
 					return Task::none();
 				}
-				self.start_import(path)
+				let first = self.dropped_files.is_empty();
+				self.dropped_files.push(path);
+				if !first {
+					return Task::none();
+				}
+				// 複数ファイルのドロップは 1 件ずつ届くので、少し待ってからまとめて取り込む
+				Task::perform(tokio::time::sleep(DROP_SETTLE), |()| Message::DroppedFilesSettled)
+			}
+
+			Message::DroppedFilesSettled => {
+				let paths = std::mem::take(&mut self.dropped_files);
+				self.start_imports(paths)
 			}
 
 			Message::CloseRequested(_id) => {
@@ -776,6 +903,11 @@ impl App {
 				Task::none()
 			}
 			ShellMessage::ImportMedia => Self::pick_media_file(),
+			ShellMessage::ReplaceFootage => self.pick_replacement(),
+			ShellMessage::ReloadFootage => {
+				self.show_toast(Icon::Import, "Reloading footage".to_string());
+				self.rescan_footage(Rescan::Reload)
+			}
 			ShellMessage::OpenProject => Task::perform(
 				async {
 					rfd::AsyncFileDialog::new()
@@ -991,6 +1123,10 @@ impl App {
 		}
 		self.project = project;
 		self.history.reset(&self.project);
+		self.project_generation += 1;
+		self.footage_seen.clear();
+		// 保存してから描き直された素材もあるので、どの素材も読み直す
+		self.footage_rescan_pending = Some(Rescan::Opened);
 		self.clipboard.clear();
 		self.active_composition = None;
 		self.project_pane = ProjectPaneState::default();
@@ -1024,13 +1160,8 @@ impl App {
 			.map(|track| self.timeline.model.is_track_rendered(track))
 			.collect();
 		tracing::info!("Exporting “{}” to {}", composition.name(), path.display());
-		// ネストしたコンポも描けるよう、全コンポのコピーを渡す
-		let library = self
-			.project
-			.compositions()
-			.iter()
-			.filter_map(|id| self.project.composition(id).cloned())
-			.collect();
+		// ネストしたコンポと素材の色の読み方も使えるよう、プロジェクトのコピーを渡す
+		let library = nade_renderer::SceneLibrary::of(&self.project);
 		self.export = Some(ExportTask::start(composition, library, track_rendered, path));
 		self.show_toast(Icon::Export, "Export started  ·  Esc to cancel");
 	}
@@ -1251,6 +1382,9 @@ impl App {
 				}
 			}
 			MenuMessage::OpenContext(position) => {
+				// 右クリックしたパネルへフォーカスを移す（左クリックと同じ）
+				self.panel_system
+					.update(PanelSystemMessage::<PanelContent, AppPanelMessage>::FocusPointer);
 				// メニューの外での右クリックは閉じるだけ
 				if self.menu.take().is_none() {
 					self.menu = Some(OpenMenu {
@@ -1316,6 +1450,18 @@ impl App {
 					Entry::Separator,
 				];
 				entries.extend(menu::import_entries(shell));
+				entries.push(Entry::when(
+					self.footage_asset().is_some(),
+					"Replace Footage…",
+					"",
+					shell(ShellMessage::ReplaceFootage),
+				));
+				entries.push(Entry::when(
+					self.has_footage(),
+					"Reload Footage",
+					"",
+					shell(ShellMessage::ReloadFootage),
+				));
 				entries.push(Entry::when(has_comp, "Export…", "⌘M", shell(ShellMessage::Export)));
 				entries
 			}
@@ -1412,6 +1558,13 @@ impl App {
 				Entry::Separator,
 				Entry::item("Previous Keyframe", "J", transport(TransportMessage::PreviousEditPoint)),
 				Entry::item("Next Keyframe", "K", transport(TransportMessage::NextEditPoint)),
+			],
+			// 素材の行: その素材の差し替えと読み直し
+			MenuKind::Context if self.inspected_asset().is_some() => vec![
+				Entry::item("Replace Footage…", "", shell(ShellMessage::ReplaceFootage)),
+				Entry::item("Reload Footage", "", shell(ShellMessage::ReloadFootage)),
+				Entry::Separator,
+				Entry::item("Import Media…", "⌘I", shell(ShellMessage::ImportMedia)),
 			],
 			MenuKind::Context if selected => {
 				let mut entries = vec![
@@ -1603,6 +1756,8 @@ impl App {
 
 	/// Undo / Redo 後に UI 側の派生状態を作り直す
 	fn after_history_change(&mut self) {
+		// 差し替えの取り消しなどで素材の場所が戻ったかもしれない
+		self.footage_rescan_pending.get_or_insert(Rescan::Everything);
 		// 取り消し・やり直しで本文が入れ替わったので、変換中の文字は捨てる
 		if let Some(edit) = &mut self.inline_text_edit {
 			edit.clear_preedit();
@@ -1784,7 +1939,25 @@ impl App {
 			return;
 		};
 		let time = self.current_model.preview.time;
-		let copies = self.clipboard.clone();
+		let mut copies = self.clipboard.clone();
+		// コピーした後に差し替えた・レートを変えた素材は、今の素材で貼る
+		let Some(fps) = self.project.composition(&composition).map(|comp| comp.fps()) else {
+			return;
+		};
+		for copy in &mut copies {
+			let Some(asset) = copy
+				.content()
+				.as_media()
+				.and_then(|source| self.project.asset(source.asset))
+			else {
+				continue;
+			};
+			if let Some(footage) = asset.footage() {
+				copy.play_footage(&footage, fps);
+			}
+			// 連番は素材のレート（コンポのままなら、貼るコンポのレート）で流す
+			copy.set_sequence_rate(asset.frame_rate.unwrap_or(fps), fps);
+		}
 		let Some(comp) = self.project.composition_mut(&composition) else {
 			return;
 		};
@@ -1886,6 +2059,8 @@ impl App {
 
 	fn select_object(&mut self, id: ObjectId) {
 		self.history.break_coalescing();
+		// 素材をタイムラインへ置いたときなども、選んだレイヤーを出す
+		self.inspecting_asset = false;
 		self.project_pane.selected_id.replace(id);
 		self.apply_selection_consequences(id);
 	}
@@ -2400,6 +2575,32 @@ impl App {
 			.collect()
 	}
 
+	/// タイムラインのクリップごとの、連番の欠けたフレームが映る区間（コンポ時間）
+	fn clip_missing_frames(&self) -> std::collections::HashMap<usize, Vec<[f32; 2]>> {
+		self.timeline
+			.model
+			.tracks
+			.iter()
+			.flat_map(|track| track.clips.iter())
+			.filter_map(|clip| {
+				let composition = self.project.composition(&clip.composition_id?)?;
+				let instance = composition.get(clip.instance_id?)?;
+				let source = instance.content().as_media()?;
+				let sequence = source.sequence.as_ref()?;
+				// 連番のレートが未設定ならコンポジションのレートで再生される
+				let fps = source.info.fps.unwrap_or(composition.fps()).max(1.0);
+				// 素材の先頭フレームが置かれる時刻
+				let origin = instance.start_time() - instance.source_offset;
+				let spans: Vec<[f32; 2]> = sequence
+					.missing_indices()
+					.map(|[from, to]| [origin + from as f32 / fps, origin + (to + 1) as f32 / fps])
+					.filter(|[start, end]| *end > instance.start_time() && *start < instance.end_time())
+					.collect();
+				(!spans.is_empty()).then_some((clip.id, spans))
+			})
+			.collect()
+	}
+
 	/// Timeline keyframe drag: keys that sat at `origin` move to `time`. The
 	/// key ids are pinned when the drag starts, so keys that get clamped by
 	/// their neighbours keep following the pointer.
@@ -2585,13 +2786,24 @@ impl App {
 			| InspectorMessage::SetSolidMatchesComposition(_)
 			| InspectorMessage::FitToComposition
 			| InspectorMessage::SetBlendMode(_)
+			| InspectorMessage::SetExrLayer(_)
 			| InspectorMessage::AddEffect(_)
 			| InspectorMessage::RemoveAllEffects
 			| InspectorMessage::Effect { .. } => self.edit_selected_layer(msg),
 			InspectorMessage::SetCompositionSize { .. }
 			| InspectorMessage::SetCompositionDuration(_)
 			| InspectorMessage::FitCompositionToLayers
-			| InspectorMessage::SetCompositionBackground(_) => self.apply_composition_setting(msg),
+			| InspectorMessage::SetCompositionBackground(_)
+			| InspectorMessage::SetCompositionView(_)
+			| InspectorMessage::SetCompositionLook(_)
+			| InspectorMessage::SetCompositionExposure(_) => self.apply_composition_setting(msg),
+			InspectorMessage::SetFootageColorSpace(_)
+			| InspectorMessage::SetFootageAlpha(_)
+			| InspectorMessage::SetFootageView(_)
+			| InspectorMessage::SetFootageLook(_)
+			| InspectorMessage::SetFootageExposure(_) => self.apply_footage_color(msg),
+			InspectorMessage::ReplaceFootage => self.replace_footage_requested = true,
+			InspectorMessage::SetFootageRate(rate) => self.set_footage_rate(rate),
 			InspectorMessage::SetParent(parent) => self.set_selected_parent(parent),
 			InspectorMessage::OpenNestedComposition => self.open_nested_composition(),
 			InspectorMessage::NestInto(outer) => self.nest_shown_composition(outer),
@@ -3067,6 +3279,87 @@ impl App {
 		}
 	}
 
+	/// Changes how the selected media layer's asset is read; every layer made
+	/// from the asset follows.
+	/// The media asset picked in the asset browser, while the inspector shows it.
+	fn inspected_asset(&self) -> Option<&nade_domain::Asset> {
+		if !self.inspecting_asset {
+			return None;
+		}
+		self.asset_browser
+			.selected_id
+			.and_then(|id| self.project.asset(id))
+			.filter(|asset| asset.kind().is_media())
+	}
+
+	/// The asset whose input color the inspector edits: the one it shows, or
+	/// the selected media layer's.
+	fn footage_asset(&self) -> Option<AssetId> {
+		if let Some(asset) = self.inspected_asset() {
+			return Some(asset.id());
+		}
+		let Some(ObjectId::Instance { composition, instance }) = self.project_pane.selected_id else {
+			return None;
+		};
+		self.project
+			.composition(&composition)
+			.and_then(|comp| comp.get(instance))
+			.and_then(|layer| layer.content().as_media())
+			.map(|source| source.asset)
+	}
+
+	/// Has the shown footage's image sequence play at `rate` (`None`: the
+	/// composition's), its layers following.
+	fn set_footage_rate(&mut self, rate: Option<f32>) {
+		let Some(asset) = self.footage_asset() else {
+			return;
+		};
+		let rate = rate.filter(|rate| rate.is_finite()).map(|rate| rate.clamp(1.0, 240.0));
+		self.project.set_frame_rate(asset, rate);
+		self.rebuild_timeline();
+		self.request_preview_refresh();
+	}
+
+	/// Builds the timeline again after layers changed length outside it,
+	/// keeping the selected layer selected.
+	fn rebuild_timeline(&mut self) {
+		if let Some(composition) = self.active_composition {
+			let selected = self.project_pane.selected_id;
+			self.open_composition(composition);
+			if let Some(ObjectId::Instance { composition, instance }) = selected {
+				self.sync_timeline_selection_from_object(ObjectId::Instance { composition, instance });
+			}
+		}
+	}
+
+	fn apply_footage_color(&mut self, msg: InspectorMessage) {
+		let Some(asset) = self.footage_asset().and_then(|id| self.project.asset_mut(id)) else {
+			return;
+		};
+		let color = &mut asset.color;
+		match msg {
+			InspectorMessage::SetFootageColorSpace(space) => color.space = space,
+			InspectorMessage::SetFootageAlpha(alpha) => color.alpha = alpha,
+			InspectorMessage::SetFootageView(transform) => {
+				// 別のビューに替えても Look と露出は残す（Look はそのビューに無ければ None 扱い）
+				let kept = color.view.unwrap_or_default();
+				color.view = transform.map(|transform| nade_core::color::ColorView { transform, ..kept });
+			}
+			InspectorMessage::SetFootageLook(look) => {
+				if let Some(view) = &mut color.view {
+					view.look = look;
+				}
+			}
+			InspectorMessage::SetFootageExposure(stops) if stops.is_finite() => {
+				if let Some(view) = &mut color.view {
+					view.exposure = stops.clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS);
+				}
+			}
+			_ => return,
+		}
+		self.request_preview_refresh();
+	}
+
 	fn apply_composition_setting(&mut self, msg: InspectorMessage) {
 		let Some(composition) = self.active_composition else {
 			return;
@@ -3088,6 +3381,23 @@ impl App {
 				}
 			}
 			InspectorMessage::SetCompositionBackground([r, g, b]) => comp.set_background([r, g, b, 1.0]),
+			InspectorMessage::SetCompositionView(transform) => {
+				// Look はそのビューに無ければ None として扱われるので、選び直しても残しておく
+				comp.set_color_view(nade_core::color::ColorView {
+					transform,
+					..comp.color_view()
+				});
+			}
+			InspectorMessage::SetCompositionLook(look) => comp.set_color_view(nade_core::color::ColorView {
+				look,
+				..comp.color_view()
+			}),
+			InspectorMessage::SetCompositionExposure(stops) if stops.is_finite() => {
+				comp.set_color_view(nade_core::color::ColorView {
+					exposure: stops.clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS),
+					..comp.color_view()
+				});
+			}
 			_ => return,
 		}
 		// 尺を縮めたら再生ヘッドを範囲内に戻す
@@ -3100,8 +3410,24 @@ impl App {
 	}
 
 	fn inspector_target(&self) -> nade_inspector_panel::InspectorTarget<'_> {
-		use nade_inspector_panel::{InspectorTarget, LayerTarget};
+		use nade_inspector_panel::{AssetTarget, InspectorTarget, LayerTarget};
 
+		if let Some(asset) = self.inspected_asset() {
+			return InspectorTarget::Asset(AssetTarget {
+				asset,
+				pass: self
+					.asset_browser
+					.selected_pass()
+					.and_then(|index| asset.exr_passes.get(index))
+					.map(String::as_str),
+				fps: self.composition_fps(),
+				input_view_unavailable: asset
+					.color
+					.view
+					.and_then(|view| nade_color::unavailable_reason(view.transform)),
+				float: asset.source_path.as_deref().is_some_and(nade_media::decodes_as_float),
+			});
+		}
 		match self.project_pane.selected_id {
 			Some(ObjectId::Instance { composition, instance }) => {
 				let Some(obj) = self
@@ -3128,6 +3454,11 @@ impl App {
 					.as_composition()
 					.and_then(|id| self.project.composition(&id))
 					.map(|nested| nested.name());
+				let media_asset = obj
+					.content()
+					.as_media()
+					.and_then(|source| self.project.asset(source.asset));
+				let input_color = media_asset.map(|asset| asset.color).unwrap_or_default();
 				InspectorTarget::Layer(LayerTarget {
 					instance: obj,
 					time: self.current_model.preview.time,
@@ -3136,6 +3467,21 @@ impl App {
 					frame: [comp.width() as f32, comp.height() as f32],
 					parents,
 					nested,
+					exr_passes: obj
+						.content()
+						.as_media()
+						.and_then(|source| self.project.asset(source.asset))
+						.map_or(&[], |asset| asset.exr_passes.as_slice()),
+					input_color,
+					input_view_unavailable: input_color
+						.view
+						.and_then(|view| nade_color::unavailable_reason(view.transform)),
+					footage_offline: media_asset.is_some_and(|asset| asset.offline),
+					footage_float: obj
+						.content()
+						.as_media()
+						.is_some_and(|source| nade_media::decodes_as_float(&source.path)),
+					frame_rate: media_asset.and_then(|asset| asset.frame_rate),
 					text_selection: self.inline_text_selection(instance),
 				})
 			}
@@ -3157,6 +3503,8 @@ impl App {
 					},
 					layers: comp.len(),
 					background: comp.background(),
+					color_view: comp.color_view(),
+					view_unavailable: nade_color::unavailable_reason(comp.color_view().transform),
 					nest_targets: {
 						let mut targets: Vec<_> = self
 							.project
@@ -3177,13 +3525,19 @@ impl App {
 	}
 
 	fn apply_assets_message(&mut self, msg: AssetBrowserMessage) -> Task<Message> {
-		// メディアの行を押したら、そのままタイムラインへドラッグできるよう構えておく
-		if let AssetBrowserMessage::Select(id) = msg
+		// メディアやパスの行を押したら、そのままタイムラインへドラッグできるよう構えておく
+		let pressed = match msg {
+			AssetBrowserMessage::Select(id) => Some((id, None)),
+			AssetBrowserMessage::SelectPass(id, index) => Some((id, Some(index))),
+			_ => None,
+		};
+		if let Some((id, pass)) = pressed
 			&& self.project.asset(id).is_some_and(|asset| asset.kind().is_media())
 		{
 			let origin = last_cursor();
 			self.asset_drag = Some(AssetDrag {
 				asset: id,
+				pass,
 				origin,
 				position: origin,
 				active: false,
@@ -3223,6 +3577,284 @@ impl App {
 		Task::batch(tasks)
 	}
 
+	/// Folders holding the project's footage, for the watcher.
+	fn footage_folders(&self) -> crate::services::footage::FootageFolders {
+		let mut folders: Vec<PathBuf> = self
+			.project
+			.assets()
+			.into_iter()
+			.filter_map(|id| self.project.asset(id))
+			.filter(|asset| asset.kind().is_media())
+			.filter_map(|asset| match &asset.sequence {
+				Some(sequence) => Some(sequence.directory.clone()),
+				None => asset.source_path.as_deref()?.parent().map(std::path::Path::to_path_buf),
+			})
+			.collect();
+		folders.sort();
+		folders.dedup();
+		crate::services::footage::FootageFolders(folders)
+	}
+
+	/// Looks at footage on disk again in the background:
+	/// [`Message::FootageRescanned`] brings what changed.
+	fn rescan_footage(&mut self, scope: Rescan) -> Task<Message> {
+		let footage: Vec<_> = self
+			.project
+			.assets()
+			.into_iter()
+			.filter_map(|id| Some((id, self.footage_location(id)?)))
+			.collect();
+		if !self.has_footage() {
+			return Task::none();
+		}
+		self.footage_scans += 1;
+		let (generation, ticket) = (self.project_generation, self.footage_scans);
+		Task::perform(
+			async move {
+				let found = tokio::task::spawn_blocking(move || crate::services::footage::rescan(&scope, footage))
+					.await
+					.unwrap_or_default();
+				crate::services::footage::Rescanned {
+					generation,
+					ticket,
+					..found
+				}
+			},
+			Message::FootageRescanned,
+		)
+	}
+
+	/// Where the media asset `id` reads its footage from now.
+	fn footage_location(&self, id: AssetId) -> Option<crate::services::footage::Location> {
+		use crate::services::footage::Location;
+		let asset = self.project.asset(id).filter(|asset| asset.kind().is_media())?;
+		Some(match &asset.sequence {
+			Some(sequence) => Location::Sequence(sequence.clone()),
+			None => Location::File(asset.source_path.clone()?),
+		})
+	}
+
+	/// Whether the project holds any media asset.
+	fn has_footage(&self) -> bool {
+		self.project
+			.assets()
+			.into_iter()
+			.any(|id| self.project.asset(id).is_some_and(|asset| asset.kind().is_media()))
+	}
+
+	/// Takes what looking at the footage again found: frames rendered or
+	/// deleted since reach the sequences' layers (and every undo step, as
+	/// they are the disk's state, not an edit), and the preview is drawn
+	/// again when anything it shows may have changed.
+	fn apply_rescanned_footage(&mut self, found: crate::services::footage::Rescanned) {
+		let mut changed = found.files_changed;
+		if found.generation != self.project_generation {
+			// 別のプロジェクトの結果。読み直したファイルの分だけ描き直す
+			if changed {
+				self.request_preview_refresh();
+			}
+			return;
+		}
+		// 後から頼んだ見直しの結果がもう当たっているアセットは飛ばす
+		let ticket = found.ticket;
+		let fresh: std::collections::HashSet<AssetId> = found
+			.offline
+			.iter()
+			.map(|(id, ..)| *id)
+			.filter(|id| self.footage_seen.get(id).is_none_or(|seen| *seen < ticket))
+			.collect();
+		for id in &fresh {
+			self.footage_seen.insert(*id, ticket);
+		}
+		// 新たに見つからなくなった素材だけを知らせる（開いたときも、消されたときも）
+		let mut lost = Vec::new();
+		for (id, location, offline) in found.offline {
+			// 見直している間に差し替えた素材は、新しい置き場所の見直しを待つ
+			let current = self.footage_location(id);
+			if !fresh.contains(&id) || !current.is_some_and(|current| current.same_place(&location)) {
+				continue;
+			}
+			if let Some(asset) = self.project.asset_mut(id)
+				&& asset.offline != offline
+			{
+				asset.offline = offline;
+				changed = true;
+				if offline {
+					lost.push(asset.name.clone());
+				}
+			}
+		}
+		match lost.as_slice() {
+			[] => {}
+			[name] => self.show_toast(Icon::Close, format!("Footage “{name}” is missing")),
+			names => self.show_toast(Icon::Close, format!("{} footage items are missing", names.len())),
+		}
+		// 範囲の外に描かれたフレームでレイヤーの素材の長さとイン点が変わるので、タイムラインも作り直す
+		let mut reshaped = false;
+		for (asset, sequence) in found.sequences {
+			if !fresh.contains(&asset) {
+				continue;
+			}
+			// 今の素材とも、取り消し・やり直し先の素材とも、同じ連番のところにだけ当たる
+			self.history
+				.apply_to_steps(|step| step.set_sequence_on_disk(asset, &sequence));
+			reshaped |= self.project.set_sequence_on_disk(asset, &sequence);
+		}
+		// 描き直された素材の大きさ・長さ・パスを、素材とレイヤーに当てる（取り消し先にも）
+		for (asset, footage) in found.reread {
+			if !fresh.contains(&asset) {
+				continue;
+			}
+			self.history.apply_to_steps(|step| step.reread_footage(asset, &footage));
+			reshaped |= self.project.reread_footage(asset, &footage);
+		}
+		if reshaped {
+			self.forget_vanished_pass();
+			// 短くなった素材のレイヤーは切り詰められ、広がった連番はイン点が動いている
+			self.rebuild_timeline();
+			changed = true;
+		}
+		if changed {
+			self.request_preview_refresh();
+		}
+	}
+
+	/// Asks for the file(s) the footage the inspector shows should read
+	/// from now on (Replace Footage).
+	fn pick_replacement(&self) -> Task<Message> {
+		let Some(asset) = self.footage_asset().and_then(|id| self.project.asset(id)) else {
+			return Task::none();
+		};
+		let id = asset.id();
+		let (filter, extensions): (&str, &[&str]) = match asset.kind() {
+			AssetType::ImageSequence => ("Image Sequence", &["png", "exr"]),
+			AssetType::Video => ("Video", &["mov", "mp4", "mkv", "avi", "webm", "m4v"]),
+			AssetType::Audio => ("Audio", &["mp3", "wav", "flac", "aac", "ogg", "m4a"]),
+			_ => (
+				"Image",
+				&["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr"],
+			),
+		};
+		// 今の場所から探し始める（消えていれば、まだあるところまで遡る）
+		let start = asset
+			.sequence
+			.as_ref()
+			.map(|sequence| sequence.directory.clone())
+			.or_else(|| asset.source_path.as_deref()?.parent().map(std::path::Path::to_path_buf))
+			.and_then(|folder| {
+				folder
+					.ancestors()
+					.find(|folder| folder.is_dir())
+					.map(std::path::Path::to_path_buf)
+			});
+		let sequence = asset.kind() == AssetType::ImageSequence;
+		let title = format!("Replace Footage “{}”", asset.name);
+		let generation = self.project_generation;
+		Task::perform(
+			async move {
+				let mut dialog = rfd::AsyncFileDialog::new()
+					.set_title(title)
+					.add_filter(filter, extensions);
+				if let Some(start) = start {
+					dialog = dialog.set_directory(start);
+				}
+				// 連番は 1 枚選べば同じフレーム範囲、何枚も選べばそのフレームで読む
+				let handles = if sequence {
+					dialog.pick_files().await.unwrap_or_default()
+				} else {
+					dialog.pick_file().await.into_iter().collect()
+				};
+				handles.into_iter().map(|handle| handle.path().to_path_buf()).collect()
+			},
+			move |picked| Message::ReplacementPicked(generation, id, picked),
+		)
+	}
+
+	/// Reads the picked replacement in the background, looking for other
+	/// missing footage at the same move; [`Message::FootageReplaced`] brings
+	/// the result.
+	fn start_replacement(&self, id: AssetId, picked: Vec<PathBuf>) -> Task<Message> {
+		use crate::services::footage::{Location, Replacement};
+		let location = |asset: &nade_domain::Asset| match &asset.sequence {
+			Some(sequence) => Some(Location::Sequence(sequence.clone())),
+			None => asset.source_path.clone().map(Location::File),
+		};
+		let Some(asset) = self.project.asset(id) else {
+			return Task::none();
+		};
+		let (Some(old), false) = (location(asset), picked.is_empty()) else {
+			return Task::none();
+		};
+		let others = self
+			.project
+			.iter_assets()
+			.filter(|other| other.id() != id && other.kind().is_media())
+			.filter_map(|other| Some((other.id(), location(other)?)))
+			.collect();
+		let request = Replacement {
+			asset: id,
+			kind: asset.kind(),
+			old,
+			picked,
+			others,
+		};
+		let generation = self.project_generation;
+		Task::perform(
+			async move {
+				tokio::task::spawn_blocking(move || crate::services::footage::replace(&request))
+					.await
+					.unwrap_or_else(|error| Err(error.to_string()))
+			},
+			move |replaced| Message::FootageReplaced(generation, replaced),
+		)
+	}
+
+	/// Points the assets at their new footage, as one undo step.
+	fn apply_replaced_footage(&mut self, replaced: Result<Vec<(AssetId, nade_domain::Footage)>, String>) {
+		let replaced = match replaced {
+			Ok(replaced) => replaced,
+			Err(reason) => {
+				self.show_toast(Icon::Close, reason);
+				return;
+			}
+		};
+		let count = replaced.len();
+		let mut name = None;
+		for (id, footage) in replaced {
+			self.project.replace_footage(id, footage);
+			name.get_or_insert_with(|| {
+				self.project
+					.asset(id)
+					.map(|asset| asset.name.clone())
+					.unwrap_or_default()
+			});
+		}
+		let name = name.unwrap_or_default();
+		let message = match count {
+			0 | 1 => format!("Replaced “{name}”"),
+			2 => format!("Replaced “{name}” and found 1 more missing item"),
+			count => format!("Replaced “{name}” and found {} more missing items", count - 1),
+		};
+		self.show_toast(Icon::Open, message);
+		self.footage_rescan_pending.get_or_insert(Rescan::Everything);
+		self.forget_vanished_pass();
+		// 短い素材に替えたレイヤーは切り詰められている
+		self.rebuild_timeline();
+		self.request_preview_refresh();
+	}
+
+	/// Drops the browser's pass selection when its asset no longer has that pass.
+	fn forget_vanished_pass(&mut self) {
+		if let Some((id, index)) = self.asset_browser.selected_pass
+			&& self
+				.project
+				.asset(id)
+				.is_none_or(|asset| index >= asset.exr_passes.len())
+		{
+			self.asset_browser.selected_pass = None;
+		}
+	}
+
 	fn pick_media_file() -> Task<Message> {
 		Task::perform(
 			async {
@@ -3231,8 +3863,8 @@ impl App {
 					.add_filter(
 						"Media",
 						&[
-							"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "mov", "mp4", "mkv", "avi",
-							"webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
+							"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr", "mov", "mp4", "mkv",
+							"avi", "webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
 						],
 					)
 					.pick_files()
@@ -3246,53 +3878,106 @@ impl App {
 		)
 	}
 
-	/// Shows the file as an importing row right away and probes it in the
+	/// Imports files picked or dropped together: numbered PNG/EXR files that
+	/// differ only in their frame number become one image sequence.
+	fn start_imports(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+		let tasks: Vec<_> = nade_media::group_imports(paths)
+			.into_iter()
+			.map(|source| self.start_import(source))
+			.collect();
+		Task::batch(tasks)
+	}
+
+	/// Shows the source as an importing row right away and probes it in the
 	/// background; [`Message::MediaProbed`] finishes the import.
-	fn start_import(&mut self, path: PathBuf) -> Task<Message> {
-		let Some(ticket) = self.asset_browser.begin_import(&self.project, &path, self.now) else {
+	fn start_import(&mut self, source: ImportSource) -> Task<Message> {
+		let ticket = match &source {
+			ImportSource::File(path) => self.asset_browser.begin_import(&self.project, path, self.now),
+			ImportSource::Sequence(sequence) => Some(self.asset_browser.begin_import_named(
+				&self.project,
+				sequence.base_name(),
+				AssetType::ImageSequence,
+				self.now,
+			)),
+		};
+		let Some(ticket) = ticket else {
 			self.show_toast(Icon::Close, "Unsupported file type");
 			return Task::none();
 		};
 		// ffprobe はブロッキングなので UI スレッドの外で回す
 		Task::perform(
 			async move {
-				let info = nade_media::probe(&path).map_err(|error| format!("{error:#}"));
-				(path, info)
+				let info = nade_media::probe_source(&source).map_err(|error| format!("{error:#}"));
+				(source, info)
 			},
-			move |(path, info)| Message::MediaProbed(ticket, path, info),
+			move |probed| Message::MediaProbed(ticket, Box::new(probed)),
 		)
 	}
 
-	fn import_media_path(&mut self, path: PathBuf, info: Result<MediaInfo, String>, parent: Option<AssetId>) {
-		let name = path
-			.file_name()
-			.map(|name| name.to_string_lossy().into_owned())
-			.unwrap_or_default();
-		let info = match info {
-			Ok(info) => info,
+	fn import_source(&mut self, source: ImportSource, probed: Result<ProbedSource, String>, parent: Option<AssetId>) {
+		let ProbedSource { info, exr_passes } = match probed {
+			Ok(probed) => probed,
 			Err(error) => {
-				tracing::warn!("Failed to read media {}: {error}", path.display());
-				self.show_toast(Icon::Close, format!("Couldn’t read “{name}”"));
+				tracing::warn!("Failed to read media {}: {error}", source.probe_path().display());
+				// ログを見られない環境でも原因が分かるよう、根本の理由を添える
+				let reason = error.rsplit(": ").next().unwrap_or(&error);
+				self.show_toast(
+					Icon::Close,
+					format!("Couldn’t read “{}”: {reason}", source.display_name()),
+				);
 				return;
 			}
 		};
-		match self.project.import_media(&path, parent) {
-			Some(id) => {
-				if let Some(asset) = self.project.asset_mut(id) {
-					asset.media_info = Some(info);
-				}
-				if let Some(parent_id) = parent {
-					self.asset_browser.expanded_ids.insert(parent_id);
-				}
-				self.asset_browser.selected_id = Some(id);
-				tracing::info!("Imported media: {} ({info:?})", path.display());
-				self.show_toast(Icon::Import, format!("Imported “{name}”"));
-			}
-			None => {
-				tracing::warn!("Unsupported media type: {}", path.display());
-				self.show_toast(Icon::Close, "Unsupported media type");
-			}
+		let id = match &source {
+			ImportSource::File(path) => self.project.import_media(path, parent),
+			ImportSource::Sequence(sequence) => Some(self.project.import_sequence(sequence.clone(), parent)),
+		};
+		let Some(id) = id else {
+			tracing::warn!("Unsupported media type: {}", source.probe_path().display());
+			self.show_toast(Icon::Close, "Unsupported media type");
+			return;
+		};
+		let mut details = Vec::new();
+		if !exr_passes.is_empty() {
+			details.push(format!("{} passes", exr_passes.len()));
 		}
+		tracing::info!(
+			"Imported media: {} ({info:?}, passes {exr_passes:?})",
+			source.display_name()
+		);
+		// マルチレイヤー EXR のパスはアセットの子として並べ、置くときに選ぶ
+		if let Some(asset) = self.project.asset_mut(id) {
+			asset.media_info = Some(info);
+			asset.exr_passes = exr_passes;
+		}
+		self.reveal_imported(id, parent);
+
+		let name = match &source {
+			ImportSource::File(path) => path
+				.file_name()
+				.map(|name| name.to_string_lossy().into_owned())
+				.unwrap_or_default(),
+			ImportSource::Sequence(sequence) => {
+				let missing = sequence.missing_count();
+				details.push(match missing {
+					0 => format!("{} frames", sequence.frame_count()),
+					1 => "1 frame missing".to_string(),
+					missing => format!("{missing} frames missing"),
+				});
+				sequence.base_name()
+			}
+		};
+		let details: String = details.iter().map(|detail| format!(" · {detail}")).collect();
+		self.show_toast(Icon::Import, format!("Imported “{name}”{details}"));
+	}
+
+	/// Selects a newly imported asset and opens its folder.
+	fn reveal_imported(&mut self, id: AssetId, parent: Option<AssetId>) {
+		if let Some(parent_id) = parent {
+			self.asset_browser.expanded_ids.insert(parent_id);
+		}
+		self.asset_browser.selected_id = Some(id);
+		self.asset_browser.selected_pass = None;
 	}
 
 	fn create_asset_folder(&mut self) {
@@ -3337,7 +4022,7 @@ impl App {
 			return;
 		}
 		if let Some(drop) = self.asset_drop(&drag) {
-			self.add_asset_to_timeline(drag.asset, drop.start, Some(drop.placement));
+			self.add_asset_to_timeline(drag.asset, drag.pass, drop.start, Some(drop.placement));
 		}
 	}
 
@@ -3348,7 +4033,8 @@ impl App {
 
 	fn add_selected_asset_to_timeline(&mut self) {
 		if let Some(id) = self.asset_browser.selected_id {
-			self.add_asset_to_timeline(id, self.current_model.preview.time, None);
+			let pass = self.asset_browser.selected_pass();
+			self.add_asset_to_timeline(id, pass, self.current_model.preview.time, None);
 		}
 	}
 
@@ -3362,21 +4048,35 @@ impl App {
 			AssetType::Video if !info.has_video => MediaKind::Audio,
 			AssetType::Video => MediaKind::Video,
 			AssetType::Audio => MediaKind::Audio,
+			AssetType::ImageSequence => MediaKind::ImageSequence,
 			_ => return None,
 		};
+		let fps = self.composition_fps().max(1.0);
 		let duration = match kind {
 			MediaKind::Image => 5.0,
 			MediaKind::Video | MediaKind::Audio => info.duration.unwrap_or(5.0),
+			// 連番は素材のレートで、未設定なら置き先のコンポの 1 フレームに 1 枚ずつ
+			MediaKind::ImageSequence => asset
+				.sequence
+				.as_ref()?
+				.duration(asset.frame_rate.unwrap_or(fps).max(1.0)),
 		}
-		.max(1.0 / self.composition_fps().max(1.0));
+		.max(1.0 / fps);
 		Some((kind, duration))
 	}
 
 	/// Adds a media asset as a layer starting at `start_time`.
 	///
-	/// `placement` puts it on a given track (opening a new one there first
+	/// `pass` picks one of a multi-layer OpenEXR asset's passes (by index);
+	/// `None` shows its default pass. `placement` puts it on a given track (opening a new one there first
 	/// when asked); without it the first free track is used.
-	fn add_asset_to_timeline(&mut self, id: AssetId, start_time: f32, placement: Option<TrackPlacement>) {
+	fn add_asset_to_timeline(
+		&mut self,
+		id: AssetId,
+		pass: Option<usize>,
+		start_time: f32,
+		placement: Option<TrackPlacement>,
+	) {
 		let Some(asset) = self.project.asset(id) else {
 			return;
 		};
@@ -3384,7 +4084,18 @@ impl App {
 			tracing::debug!("Add to timeline ignored for non-media asset");
 			return;
 		}
-		let name = asset.name.clone();
+		let exr_layer = match pass {
+			Some(index) => asset.exr_passes.get(index),
+			None => nade_core::default_exr_pass(&asset.exr_passes),
+		}
+		.cloned();
+		// 同じ素材の別パスを並べても見分けられるよう、パス名を添える
+		let name = match &exr_layer {
+			Some(pass) => nade_core::exr_layer_name(&asset.name, pass),
+			None => asset.name.clone(),
+		};
+		let sequence = asset.sequence.clone();
+		let frame_rate = asset.frame_rate;
 		let (Some(path), Some(info), Some((kind, duration))) =
 			(asset.source_path.clone(), asset.media_info, self.asset_clip(id))
 		else {
@@ -3400,7 +4111,7 @@ impl App {
 		let Some(comp) = self.project.composition_mut(&composition_id) else {
 			return;
 		};
-		let (comp_width, comp_height) = (comp.width() as f32, comp.height() as f32);
+		let (comp_width, comp_height, comp_fps) = (comp.width() as f32, comp.height() as f32, comp.fps());
 		let instance = match placement {
 			Some(placement) => {
 				if placement.insert {
@@ -3410,12 +4121,18 @@ impl App {
 			}
 			None => comp.add_instance_at(node_id, name.clone(), start_time, duration),
 		};
-		let source = MediaSource {
-			asset: id,
-			kind,
-			path,
-			info,
+		let mut source = match sequence.filter(|_| kind == MediaKind::ImageSequence) {
+			Some(sequence) => MediaSource::image_sequence(id, path, info, sequence, frame_rate.unwrap_or(comp_fps)),
+			None => MediaSource {
+				asset: id,
+				kind,
+				path,
+				info,
+				sequence: None,
+				exr_layer: None,
+			},
 		};
+		source.exr_layer = exr_layer;
 		// コンポより大きい素材はフレームに収まるよう縮小する
 		let [width, height] = source.size();
 		if width > 0.0 && height > 0.0 {
@@ -3535,14 +4252,20 @@ impl App {
 		{
 			// ポインタの右下に、掴んでいる行を浮かべる
 			layers = layers.push(
-				container(nade_asset_browser::drag_ghost(&asset.name, asset.kind()))
-					.padding(iced::Padding {
-						top: drag.position.y + 6.0,
-						left: drag.position.x + 10.0,
-						..iced::Padding::ZERO
-					})
-					.width(Length::Fill)
-					.height(Length::Fill),
+				container(nade_asset_browser::drag_ghost(
+					match drag.pass.and_then(|index| asset.exr_passes.get(index)) {
+						Some(pass) => nade_core::exr_layer_name(&asset.name, pass),
+						None => asset.name.clone(),
+					},
+					asset.kind(),
+				))
+				.padding(iced::Padding {
+					top: drag.position.y + 6.0,
+					left: drag.position.x + 10.0,
+					..iced::Padding::ZERO
+				})
+				.width(Length::Fill)
+				.height(Length::Fill),
 			);
 		}
 		if let Some(open) = self.menu {
@@ -3565,6 +4288,7 @@ impl App {
 				fps: self.composition_fps(),
 				duration: self.composition_duration(),
 				keyframes: self.clip_keyframes(),
+				missing_frames: self.clip_missing_frames(),
 				work_area: self.work_area(),
 				drop_preview: self
 					.asset_drag
@@ -3607,11 +4331,12 @@ impl App {
 			Subscription::none()
 		};
 		let close = iced::window::close_requests().map(Message::CloseRequested);
+		let footage = Subscription::run_with(self.footage_folders(), crate::services::footage::watch);
 		#[cfg(target_os = "macos")]
 		let native_menu = Subscription::run(shell::native_menu::events);
 		#[cfg(not(target_os = "macos"))]
 		let native_menu = Subscription::none();
 
-		Subscription::batch([render_subscription, events, tick, close, native_menu])
+		Subscription::batch([render_subscription, events, tick, close, native_menu, footage])
 	}
 }

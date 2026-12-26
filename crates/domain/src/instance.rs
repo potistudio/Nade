@@ -1,4 +1,6 @@
-use nade_core::{AnimationCurve, AssetId, BlendMode, CompositionId, MediaInfo, NodeId, Transform, id::InstanceId};
+use nade_core::{
+	AnimationCurve, AssetId, BlendMode, CompositionId, ImageSequence, MediaInfo, NodeId, Transform, id::InstanceId,
+};
 use nade_typography::{FillStyle, TextDocument, TextKeyRef};
 use std::path::PathBuf;
 
@@ -182,6 +184,8 @@ pub enum MediaKind {
 	Image,
 	Video,
 	Audio,
+	/// Numbered stills, one per frame of the composition the layer is in.
+	ImageSequence,
 }
 
 /// Footage referenced by a media layer.
@@ -190,17 +194,48 @@ pub struct MediaSource {
 	/// Asset the layer was created from.
 	pub asset: AssetId,
 	pub kind: MediaKind,
-	/// File on disk.
+	/// File on disk (the first frame of an image sequence).
 	pub path: PathBuf,
+	/// Stream facts. An image sequence carries the frame rate of the
+	/// composition it was placed in and the matching duration.
 	pub info: MediaInfo,
+	/// Frames of an image sequence.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sequence: Option<ImageSequence>,
+	/// OpenEXR pass shown from a multi-layer render (`Beauty.Depth`; `None`:
+	/// the file's default one).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exr_layer: Option<String>,
 }
 
 impl MediaSource {
+	/// Image sequence layer playing one frame per frame of a composition
+	/// running at `fps`. `info` holds the probed frame size.
+	pub fn image_sequence(asset: AssetId, path: PathBuf, info: MediaInfo, sequence: ImageSequence, fps: f32) -> Self {
+		let fps = fps.max(1.0);
+		Self {
+			asset,
+			kind: MediaKind::ImageSequence,
+			path,
+			info: MediaInfo {
+				fps: Some(fps),
+				duration: Some(sequence.duration(fps)),
+				has_video: true,
+				has_audio: false,
+				..info
+			},
+			sequence: Some(sequence),
+			exr_layer: None,
+		}
+	}
+
 	/// Size of the picture in composition pixels (zero for audio).
 	pub fn size(&self) -> [f32; 2] {
 		match self.kind {
 			MediaKind::Audio => [0.0, 0.0],
-			MediaKind::Image | MediaKind::Video => [self.info.width as f32, self.info.height as f32],
+			MediaKind::Image | MediaKind::Video | MediaKind::ImageSequence => {
+				[self.info.width as f32, self.info.height as f32]
+			}
 		}
 	}
 
@@ -513,8 +548,12 @@ impl InstanceContent {
 
 	/// Whether the layer's length is bound to footage that has its own timing.
 	pub fn is_timed_media(&self) -> bool {
-		self.as_media()
-			.is_some_and(|source| matches!(source.kind, MediaKind::Video | MediaKind::Audio))
+		self.as_media().is_some_and(|source| {
+			matches!(
+				source.kind,
+				MediaKind::Video | MediaKind::Audio | MediaKind::ImageSequence
+			)
+		})
 	}
 
 	/// Human readable layer kind.
@@ -527,6 +566,7 @@ impl InstanceContent {
 				MediaKind::Image => "Image Layer",
 				MediaKind::Video => "Video Layer",
 				MediaKind::Audio => "Audio Layer",
+				MediaKind::ImageSequence => "Image Sequence Layer",
 			},
 			Self::Composition(_) => "Composition Layer",
 		}
@@ -823,6 +863,116 @@ impl Instance {
 			.is_timed_media()
 			.then(|| self.content.as_media().and_then(|source| source.info.duration))
 			.flatten()
+	}
+
+	/// Has a media layer play `footage` (see [`crate::Composition::replace_footage`]);
+	/// `composition_fps` is the rate of the composition it is in. Other
+	/// layers stay as they are.
+	pub fn play_footage(&mut self, footage: &crate::Footage, composition_fps: f32) {
+		let InstanceContent::Media(source) = &mut self.content else {
+			return;
+		};
+		source.path = footage.path.clone();
+		if matches!(source.kind, MediaKind::Video | MediaKind::Audio) && footage.sequence.is_none() {
+			source.kind = if footage.info.has_video {
+				MediaKind::Video
+			} else {
+				MediaKind::Audio
+			};
+		}
+		source.info = match &footage.sequence {
+			Some(sequence) => {
+				let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
+				MediaInfo {
+					width: footage.info.width,
+					height: footage.info.height,
+					duration: Some(sequence.duration(fps)),
+					..source.info
+				}
+			}
+			None => footage.info,
+		};
+		source.sequence = footage.sequence.clone();
+		if source
+			.exr_layer
+			.as_ref()
+			.is_some_and(|pass| !footage.exr_passes.contains(pass))
+		{
+			source.exr_layer = None;
+		}
+		self.fit_to_source();
+	}
+
+	/// Takes `found`, the image sequence the layer plays as its folder holds
+	/// it now (see [`ImageSequence::grows_into`]): the frames absent there,
+	/// and frames rendered past either end. The layer keeps its length and
+	/// shows the same frames where it is: frames added before the first move
+	/// its in point by as many. Returns whether it changed.
+	pub fn take_sequence_on_disk(&mut self, found: &ImageSequence, composition_fps: f32) -> bool {
+		let InstanceContent::Media(source) = &mut self.content else {
+			return false;
+		};
+		let Some(sequence) = &source.sequence else {
+			return false;
+		};
+		if sequence == found || !sequence.grows_into(found) {
+			return false;
+		}
+		let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
+		let earlier = (sequence.first - found.first) as f32 / fps;
+		source.path = found.path(found.shown_number(0));
+		source.info.duration = Some(found.duration(fps));
+		source.sequence = Some(found.clone());
+		self.source_offset += earlier;
+		true
+	}
+
+	/// Has an image sequence layer play at `fps` (`composition_fps`: the
+	/// rate of its composition, for a layer that does not know its own). It
+	/// keeps showing the same frames, faster or slower: its trim scales with
+	/// the rate, and one that played to the last frame still does. It keeps
+	/// where it starts. Returns whether it got longer.
+	pub fn set_sequence_rate(&mut self, fps: f32, composition_fps: f32) -> bool {
+		let new = fps.max(1.0);
+		let InstanceContent::Media(source) = &self.content else {
+			return false;
+		};
+		let Some(sequence) = &source.sequence else {
+			return false;
+		};
+		let old = source.info.fps.unwrap_or(composition_fps).max(1.0);
+		if (old - new).abs() < 1e-4 {
+			return false;
+		}
+		let (old_length, new_length) = (sequence.duration(old), sequence.duration(new));
+		// 半フレーム以内なら最後まで流していたとみなす
+		let to_the_end = self.source_offset + self.duration >= old_length - 0.5 / old;
+		let scale = old / new;
+		let offset = self.source_offset * scale;
+		let duration = if to_the_end {
+			(new_length - offset).max(1.0 / new)
+		} else {
+			self.duration * scale
+		};
+		let grown = duration > self.duration;
+		self.source_offset = offset;
+		self.duration = duration;
+		if let InstanceContent::Media(source) = &mut self.content {
+			source.info.fps = Some(new);
+			source.info.duration = Some(new_length);
+		}
+		grown
+	}
+
+	/// Keeps the layer within its footage after the footage got shorter: the
+	/// in point and the length are cut to what the footage still holds.
+	pub fn fit_to_source(&mut self) {
+		const MIN: f32 = 1.0 / 240.0;
+		let Some(length) = self.source_length() else {
+			return;
+		};
+		self.source_offset = self.source_offset.clamp(0.0, (length - MIN).max(0.0));
+		self.duration = self.duration.min(length - self.source_offset).max(MIN);
 	}
 
 	/// Alt+[: move the in point to `time`, keeping the out point and the

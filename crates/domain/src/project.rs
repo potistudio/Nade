@@ -1,9 +1,9 @@
-use nade_core::{AssetId, BitDepth, CompositionId, NodeId, SampleRate};
+use nade_core::{AssetId, BitDepth, CompositionId, ImageSequence, NodeId, SampleRate};
 use std::collections::HashMap;
 use std::path::Path;
 
 use crate::{
-	asset::{Asset, AssetType},
+	asset::{Asset, AssetType, Footage},
 	composition::Composition,
 	instance::{Instance, InstanceContent},
 	node::Node,
@@ -174,6 +174,20 @@ impl Project {
 		Some(id)
 	}
 
+	/// Imports an image sequence into the project tree.
+	///
+	/// The asset is named after the text before the frame number (without
+	/// trailing separators), or after its folder when that text is empty.
+	pub fn import_sequence(&mut self, sequence: ImageSequence, parent: Option<AssetId>) -> AssetId {
+		let name = sequence.base_name();
+		let id = self.create_asset_in(parent, name, AssetType::ImageSequence);
+		if let Some(asset) = self.asset_mut(id) {
+			asset.source_path = Some(sequence.path(sequence.shown_number(0)));
+			asset.sequence = Some(sequence);
+		}
+		id
+	}
+
 	/// Adds a new composition to the project with the given description and returns its ID
 	pub fn create_composition(&mut self, name: impl Into<String>, width: u32, height: u32, fps: f32) -> CompositionId {
 		let after_existing = self.compositions.keys().map(|id| id.value() + 1).max().unwrap_or(0);
@@ -316,15 +330,123 @@ impl Project {
 		self.nodes.iter_mut().find(|node| node.id() == *id)
 	}
 
-	//==== History =============================================================
-	/// Copy of every composition, used for undo / redo.
-	pub fn snapshot(&self) -> ProjectSnapshot {
-		ProjectSnapshot(self.compositions.clone())
+	/// Takes `asset`'s image sequence as its folder holds it now, `found`:
+	/// the frames absent there and those rendered past either end (see
+	/// [`ImageSequence::grows_into`]), into the asset and every layer playing
+	/// it. Nothing changes when the asset reads other footage by now.
+	/// Returns whether anything changed. This is what the disk holds, not an
+	/// edit: the app gives the undo history the same change (see
+	/// [`ProjectSnapshot::set_sequence_on_disk`]).
+	pub fn set_sequence_on_disk(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
+		let mut changed = false;
+		if let Some(target) = self.asset_mut(asset)
+			&& let Some(sequence) = &mut target.sequence
+			&& sequence != found
+			&& sequence.grows_into(found)
+		{
+			*sequence = found.clone();
+			target.source_path = Some(found.path(found.shown_number(0)));
+			changed = true;
+		}
+		for composition in self.compositions.values_mut() {
+			changed |= composition.set_sequence_on_disk(asset, found);
+		}
+		changed
 	}
 
-	/// Restore compositions captured by [`Project::snapshot`].
+	/// The footage of `asset` was read again from disk (rendered over) and
+	/// probed as `footage`: the asset and its layers take its facts (size,
+	/// length, passes), where they still read it from the same place.
+	/// Returns whether anything changed. Like
+	/// [`Self::set_sequence_on_disk`], this is the disk, not an edit (see
+	/// [`ProjectSnapshot::reread_footage`]).
+	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) -> bool {
+		let mut changed = false;
+		for composition in self.compositions.values_mut() {
+			changed |= composition.reread_footage(asset, footage);
+		}
+		if let Some(target) = self.asset_mut(asset)
+			&& let Some(current) = target.footage()
+			&& current.same_place(footage)
+			&& (current.info != footage.info || current.exr_passes != footage.exr_passes)
+		{
+			target.media_info = Some(footage.info);
+			target.exr_passes = footage.exr_passes.clone();
+			changed = true;
+		}
+		changed
+	}
+
+	//==== History =============================================================
+	/// Copy of every composition and of what undo covers of each asset.
+	pub fn snapshot(&self) -> ProjectSnapshot {
+		ProjectSnapshot {
+			compositions: self.compositions.clone(),
+			assets: self
+				.assets
+				.iter()
+				.map(|asset| {
+					(
+						asset.id(),
+						AssetState {
+							name: asset.name.clone(),
+							color: asset.color,
+							frame_rate: asset.frame_rate,
+							footage: asset.footage(),
+						},
+					)
+				})
+				.collect(),
+		}
+	}
+
+	/// Restore the compositions and asset states captured by
+	/// [`Project::snapshot`]. Assets added since keep their own settings.
 	pub fn restore(&mut self, snapshot: ProjectSnapshot) {
-		self.compositions = snapshot.0;
+		self.compositions = snapshot.compositions;
+		for (id, state) in snapshot.assets {
+			let Some(asset) = self.asset_mut(id) else {
+				continue;
+			};
+			asset.name = state.name;
+			asset.color = state.color;
+			asset.frame_rate = state.frame_rate;
+			if let Some(footage) = state.footage {
+				asset.source_path = Some(footage.path);
+				asset.media_info = Some(footage.info);
+				asset.sequence = footage.sequence;
+				asset.exr_passes = footage.exr_passes;
+			}
+		}
+	}
+
+	/// Has `asset`'s image sequence play at `fps` frames per second (`None`:
+	/// at the rate of the composition each layer is in), and every layer
+	/// made from it follow (see [`Composition::set_sequence_rate`]).
+	pub fn set_frame_rate(&mut self, asset: AssetId, fps: Option<f32>) {
+		let Some(target) = self.asset_mut(asset) else {
+			return;
+		};
+		target.frame_rate = fps;
+		for composition in self.compositions.values_mut() {
+			let fps = fps.unwrap_or(composition.fps());
+			composition.set_sequence_rate(asset, fps);
+		}
+	}
+
+	/// Points `asset` at other footage (After Effects' Replace Footage):
+	/// the asset and every layer made from it read `footage` from now on.
+	/// The layers keep their timing (see [`Composition::replace_footage`]).
+	pub fn replace_footage(&mut self, asset: AssetId, footage: Footage) {
+		if self.asset(asset).is_none() {
+			return;
+		}
+		for composition in self.compositions.values_mut() {
+			composition.replace_footage(asset, &footage);
+		}
+		if let Some(target) = self.asset_mut(asset) {
+			target.set_footage(footage);
+		}
 	}
 
 	//==== Update Method =======================================================
@@ -419,7 +541,21 @@ impl Project {
 /// 6: solids may match their composition size (`matches_composition`); older files read with
 ///    fixed-size solids, and older versions refuse these files instead of drawing such solids
 ///    at a stale fixed size.
-const PROJECT_FORMAT: u32 = 6;
+/// 7: image sequence assets and layers (`ImageSequence`, `sequence`); older versions refuse
+///    these files instead of failing on the unknown asset and layer kinds.
+/// 8: assets list the passes of a multi-layer OpenEXR render (`exr_passes`) and layers may show
+///    one of them (`exr_layer`); older versions refuse these files instead of showing the
+///    default pass on every such layer.
+/// 9: compositions store a view transform, look and exposure (`color_view`); older files read
+///    with Standard, and older versions refuse these files instead of showing them untoned.
+/// 10: assets may say how their footage is read (`color`: input color space and view); older
+///    files read every asset as Auto, and older versions refuse these files instead of showing
+///    such footage in the wrong colors.
+/// 11: assets may set the rate their image sequence plays at (`frame_rate`) and how their
+///    alpha is read (`color.alpha`); older files play sequences at the composition rate and
+///    read alpha as Auto, and older versions refuse these files instead of retiming such
+///    layers or showing their edges wrong.
+const PROJECT_FORMAT: u32 = 11;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;
@@ -467,9 +603,66 @@ struct ProjectFile {
 	next_ids: Option<NextIds>,
 }
 
-/// Editable state of a project at one point in time.
+/// Editable state of a project at one point in time: its compositions and,
+/// for each asset, its name, how its footage is read and which footage it
+/// reads.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProjectSnapshot(HashMap<CompositionId, Composition>);
+pub struct ProjectSnapshot {
+	compositions: HashMap<CompositionId, Composition>,
+	assets: Vec<(AssetId, AssetState)>,
+}
+
+/// What undo covers of an asset.
+#[derive(Debug, Clone, PartialEq)]
+struct AssetState {
+	name: String,
+	color: nade_core::color::InputColor,
+	frame_rate: Option<f32>,
+	footage: Option<Footage>,
+}
+
+impl ProjectSnapshot {
+	/// [`Project::set_sequence_on_disk`] for this step, so that undoing to
+	/// it does not bring back frames that left the disk, nor lose frames
+	/// rendered since. A step whose asset read other footage then keeps its
+	/// own.
+	pub fn set_sequence_on_disk(&mut self, asset: AssetId, found: &ImageSequence) {
+		for composition in self.compositions.values_mut() {
+			composition.set_sequence_on_disk(asset, found);
+		}
+		if let Some(footage) = self
+			.assets
+			.iter_mut()
+			.find(|(id, _)| *id == asset)
+			.and_then(|(_, state)| state.footage.as_mut())
+			&& footage
+				.sequence
+				.as_ref()
+				.is_some_and(|sequence| sequence.grows_into(found))
+		{
+			footage.path = found.path(found.shown_number(0));
+			footage.sequence = Some(found.clone());
+		}
+	}
+
+	/// [`Project::reread_footage`] for this step, so that undoing to it does
+	/// not bring back facts the footage no longer has.
+	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) {
+		for composition in self.compositions.values_mut() {
+			composition.reread_footage(asset, footage);
+		}
+		if let Some(current) = self
+			.assets
+			.iter_mut()
+			.find(|(id, _)| *id == asset)
+			.and_then(|(_, state)| state.footage.as_mut())
+			.filter(|current| current.same_place(footage))
+		{
+			current.info = footage.info;
+			current.exr_passes = footage.exr_passes.clone();
+		}
+	}
+}
 
 impl Default for Project {
 	fn default() -> Self {
@@ -480,6 +673,7 @@ impl Default for Project {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::instance::{MediaKind, MediaSource};
 
 	#[test]
 	fn test_create_project() {
@@ -864,6 +1058,448 @@ mod tests {
 			asset.source_path.as_deref(),
 			Some(std::path::Path::new("/tmp/demo.png"))
 		);
+	}
+
+	#[test]
+	fn import_sequence_names_the_asset_after_the_frames() {
+		let mut project = Project::default();
+		let sequence = |prefix: &str| {
+			ImageSequence::from_numbers("/renders/beauty".into(), prefix.into(), ".exr".into(), 4, [1, 2, 4]).unwrap()
+		};
+		let id = project.import_sequence(sequence("shot_v002_"), None);
+		let asset = project.asset(id).unwrap();
+		assert_eq!(asset.kind(), AssetType::ImageSequence);
+		assert_eq!(asset.name, "shot_v002");
+		assert_eq!(
+			asset.source_path.as_deref(),
+			Some(std::path::Path::new("/renders/beauty/shot_v002_0001.exr"))
+		);
+		assert_eq!(asset.sequence.as_ref().unwrap().missing, vec![[3, 3]]);
+
+		let unnamed = project.import_sequence(sequence(""), None);
+		assert_eq!(project.asset(unnamed).unwrap().name, "beauty");
+	}
+
+	#[test]
+	fn image_sequences_round_trip() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 3, 7]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		project.asset_mut(asset).unwrap().media_info = Some(nade_core::MediaInfo::still(8, 4));
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let mut source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence.clone(),
+			24.0,
+		);
+		source.exr_layer = Some("Sky.Combined".into());
+		project.asset_mut(asset).unwrap().exr_passes = vec!["Beauty.Combined".into(), "Sky.Combined".into()];
+		assert_eq!(source.info.duration, Some(7.0 / 24.0));
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 0.0, 7.0 / 24.0);
+		layer.set_content(InstanceContent::Media(source.clone()));
+		let layer = layer.id();
+
+		let dir = std::env::temp_dir().join(format!("nade-sequence-project-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("sequence.nade");
+		project.save_as(&path).unwrap();
+		let reopened = Project::open(&path).unwrap();
+		assert_eq!(reopened.asset(asset).unwrap().sequence.as_ref(), Some(&sequence));
+		assert_eq!(
+			reopened.asset(asset).unwrap().exr_passes,
+			["Beauty.Combined", "Sky.Combined"]
+		);
+		let content = reopened.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(content.as_media(), Some(&source));
+		assert!(content.is_timed_media());
+	}
+
+	#[test]
+	fn sequence_frames_found_on_disk_reach_every_layer() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, [1, 2, 7]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence.clone(),
+			24.0,
+		);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 0.0, 1.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let mut before = project.snapshot();
+
+		let found = ImageSequence {
+			missing: vec![[5, 6]],
+			..sequence.clone()
+		};
+		assert!(project.set_sequence_on_disk(asset, &found));
+		assert!(!project.set_sequence_on_disk(asset, &found), "nothing new");
+		// 別の連番を見た結果は当てない（差し替えの前後で同じアセット）
+		let other = ImageSequence {
+			directory: "/renders/v002".into(),
+			missing: vec![[2, 3]],
+			..sequence
+		};
+		assert!(!project.set_sequence_on_disk(asset, &other));
+		let missing = |project: &Project| {
+			let content = project.composition(&comp).unwrap().get(layer).unwrap().content();
+			content.as_media().unwrap().sequence.as_ref().unwrap().missing.clone()
+		};
+		assert_eq!(missing(&project), vec![[5, 6]]);
+		assert_eq!(
+			project.asset(asset).unwrap().sequence.as_ref().unwrap().missing,
+			vec![[5, 6]]
+		);
+
+		// 取り消し先にも同じ変更を入れておけば、戻しても欠けは戻らない
+		before.set_sequence_on_disk(asset, &found);
+		before.set_sequence_on_disk(asset, &other);
+		project.restore(before);
+		assert_eq!(missing(&project), vec![[5, 6]]);
+	}
+
+	/// Frames rendered past either end widen the sequence; layers keep
+	/// their length and show the same frames where they are.
+	#[test]
+	fn frames_rendered_past_the_ends_widen_the_sequence() {
+		let mut project = Project::default();
+		let sequence =
+			ImageSequence::from_numbers("/renders".into(), "shot_".into(), ".png".into(), 4, 1..=10).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence.clone(),
+			24.0,
+		);
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 2.0, 10.0 / 24.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let mut before = project.snapshot();
+
+		let found = ImageSequence {
+			first: 0,
+			last: 20,
+			missing: vec![[12, 13]],
+			..sequence.clone()
+		};
+		assert!(project.set_sequence_on_disk(asset, &found));
+		assert!(!project.set_sequence_on_disk(asset, &found), "nothing new");
+		// 狭い範囲を見た結果では縮まない
+		let narrower = ImageSequence {
+			first: 2,
+			..found.clone()
+		};
+		assert!(!project.set_sequence_on_disk(asset, &narrower));
+
+		let asset_ref = project.asset(asset).unwrap();
+		assert_eq!(asset_ref.sequence.as_ref(), Some(&found));
+		assert_eq!(asset_ref.source_path.as_deref(), Some(found.path(0).as_path()));
+		let check = |project: &Project| {
+			let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+			let media = instance.content().as_media().unwrap();
+			assert_eq!(media.sequence.as_ref(), Some(&found));
+			assert_eq!(media.info.duration, Some(21.0 / 24.0));
+			// 前に 1 フレーム増えたぶん、イン点が 1 フレーム進んで同じフレームを映す
+			assert!((instance.source_offset - 1.0 / 24.0).abs() < 1e-6);
+			assert!((instance.duration() - 10.0 / 24.0).abs() < 1e-6, "keeps its length");
+			assert_eq!(instance.start_time(), 2.0);
+		};
+		check(&project);
+
+		before.set_sequence_on_disk(asset, &found);
+		project.restore(before);
+		check(&project);
+		assert_eq!(project.asset(asset).unwrap().sequence.as_ref(), Some(&found));
+	}
+
+	/// Shorter footage cuts the layers playing it, and a video file without
+	/// a picture plays as sound.
+	#[test]
+	fn replaced_footage_fits_its_layers() {
+		let mut project = Project::default();
+		let asset = project.import_media("/footage/clip.mp4", None).unwrap();
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let info = |duration: f32, has_video: bool| nade_core::MediaInfo {
+			width: if has_video { 64 } else { 0 },
+			height: if has_video { 36 } else { 0 },
+			duration: Some(duration),
+			fps: has_video.then_some(24.0),
+			has_video,
+			has_audio: true,
+		};
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "clip", 0.0, 10.0);
+		layer.set_content(InstanceContent::Media(MediaSource {
+			asset,
+			kind: MediaKind::Video,
+			path: "/footage/clip.mp4".into(),
+			info: info(10.0, true),
+			sequence: None,
+			exr_layer: None,
+		}));
+		layer.source_offset = 3.0;
+		let layer = layer.id();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: "/footage/voice.mp4".into(),
+				info: info(2.0, false),
+				sequence: None,
+				exr_passes: Vec::new(),
+			},
+		);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		assert!(
+			instance.source_offset + instance.duration() <= 2.0 + 1e-4,
+			"within the new footage"
+		);
+		assert!(instance.duration() > 0.0);
+		assert_eq!(instance.content().as_media().unwrap().kind, MediaKind::Audio);
+	}
+
+	#[test]
+	fn footage_rendered_over_brings_its_new_facts() {
+		let mut project = Project::default();
+		let asset = project.import_media("/footage/clip.mp4", None).unwrap();
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let info = |width: u32, duration: f32| nade_core::MediaInfo {
+			width,
+			height: 36,
+			duration: Some(duration),
+			fps: Some(24.0),
+			has_video: true,
+			has_audio: false,
+		};
+		project.asset_mut(asset).unwrap().media_info = Some(info(64, 10.0));
+		let media = |path: &str| MediaSource {
+			asset,
+			kind: MediaKind::Video,
+			path: path.into(),
+			info: info(64, 10.0),
+			sequence: None,
+			exr_layer: None,
+		};
+		let composition = project.composition_mut(&comp).unwrap();
+		let layer = composition.add_instance_at(NodeId::new(0), "clip", 0.0, 10.0);
+		layer.set_content(InstanceContent::Media(media("/footage/clip.mp4")));
+		let layer = layer.id();
+		// Replace Footage より前の素材を流すレイヤー（取り消しで戻ったもの）
+		let older = composition.add_instance_at(NodeId::new(1), "old", 0.0, 10.0);
+		older.set_content(InstanceContent::Media(media("/footage/old.mp4")));
+		let older = older.id();
+		let mut step = project.snapshot();
+
+		let rendered = Footage {
+			path: "/footage/clip.mp4".into(),
+			info: info(128, 4.0),
+			sequence: None,
+			exr_passes: Vec::new(),
+		};
+		assert!(project.reread_footage(asset, &rendered));
+		assert!(!project.reread_footage(asset, &rendered), "already known");
+		assert_eq!(project.asset(asset).unwrap().media_info.unwrap().width, 128);
+		let comp_ref = project.composition(&comp).unwrap();
+		let instance = comp_ref.get(layer).unwrap();
+		assert_eq!(instance.content().as_media().unwrap().info.width, 128);
+		assert!(instance.duration() <= 4.0 + 1e-4, "cut to the shorter render");
+		let other = comp_ref.get(older).unwrap();
+		assert_eq!(
+			other.content().as_media().unwrap().info.width,
+			64,
+			"other footage stays"
+		);
+
+		// 取り消しの先にも同じ事実が当たる
+		step.reread_footage(asset, &rendered);
+		project.restore(step);
+		assert_eq!(project.asset(asset).unwrap().media_info.unwrap().width, 128);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		assert_eq!(instance.content().as_media().unwrap().info.width, 128);
+	}
+
+	#[test]
+	fn replaced_footage_reaches_every_layer_and_undoes() {
+		let mut project = Project::default();
+		let old = ImageSequence::from_numbers("/renders/v001".into(), "shot_v001_".into(), ".exr".into(), 4, [1, 10])
+			.unwrap();
+		let asset = project.import_sequence(old.clone(), None);
+		project.asset_mut(asset).unwrap().exr_passes = vec!["Beauty.Combined".into(), "Beauty.Depth".into()];
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let mut source =
+			MediaSource::image_sequence(asset, old.path(1), nade_core::MediaInfo::still(8, 4), old.clone(), 24.0);
+		source.exr_layer = Some("Beauty.Depth".into());
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "shot", 2.0, 1.0);
+		layer.set_content(InstanceContent::Media(source));
+		let layer = layer.id();
+		let before = project.snapshot();
+
+		let new = ImageSequence::from_numbers("/renders/v002".into(), "shot_v002_".into(), ".exr".into(), 4, [1, 20])
+			.unwrap();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: new.path(1),
+				info: nade_core::MediaInfo::still(16, 8),
+				sequence: Some(new.clone()),
+				exr_passes: vec!["Beauty.Combined".into()],
+			},
+		);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		let source = instance.content().as_media().unwrap();
+		assert_eq!(source.path, new.path(1));
+		assert_eq!(source.sequence.as_ref(), Some(&new));
+		assert_eq!([source.info.width, source.info.height], [16, 8]);
+		assert_eq!(source.info.fps, Some(24.0), "keeps the rate it plays at");
+		assert_eq!(source.info.duration, Some(20.0 / 24.0));
+		assert_eq!(source.exr_layer, None, "the new render has no Depth pass");
+		assert_eq!(instance.start_time(), 2.0, "keeps its timing");
+		assert_eq!(project.asset(asset).unwrap().name, "shot_v002", "follows the footage");
+
+		project.restore(before);
+		let asset = project.asset(asset).unwrap();
+		assert_eq!(asset.name, "shot_v001");
+		assert_eq!(asset.sequence.as_ref(), Some(&old));
+		let source = project.composition(&comp).unwrap().get(layer).unwrap().content();
+		assert_eq!(source.as_media().unwrap().exr_layer.as_deref(), Some("Beauty.Depth"));
+	}
+
+	#[test]
+	fn renamed_assets_keep_their_name_on_replace() {
+		let mut project = Project::default();
+		let asset = project.import_media("/plates/a.png", None).unwrap();
+		project.asset_mut(asset).unwrap().name = "Sky".into();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: "/plates/b.png".into(),
+				info: nade_core::MediaInfo::still(4, 4),
+				sequence: None,
+				exr_passes: Vec::new(),
+			},
+		);
+		assert_eq!(project.asset(asset).unwrap().name, "Sky");
+		assert_eq!(
+			project.asset(asset).unwrap().source_path.as_deref(),
+			Some(Path::new("/plates/b.png"))
+		);
+	}
+
+	#[test]
+	fn sequences_play_at_their_asset_rate() {
+		let mut project = Project::default();
+		// 48 フレーム: 48 fps のコンポでは 1 秒
+		let sequence = ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 4, [1, 48]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 48.0);
+		let mut add = |start: f32, offset: f32, duration: f32| {
+			let source = MediaSource::image_sequence(
+				asset,
+				sequence.path(1),
+				nade_core::MediaInfo::still(8, 4),
+				sequence.clone(),
+				48.0,
+			);
+			let layer = project
+				.composition_mut(&comp)
+				.unwrap()
+				.add_instance_at(NodeId::new(0), "f", start, duration);
+			layer.set_content(InstanceContent::Media(source));
+			layer.source_offset = offset;
+			layer.id()
+		};
+		let whole = add(1.0, 0.0, 1.0);
+		// 12 フレーム目から 24 フレーム分
+		let trimmed = add(0.0, 0.25, 0.5);
+		let before = project.snapshot();
+
+		project.set_frame_rate(asset, Some(24.0));
+		let layer = |project: &Project, id| project.composition(&comp).unwrap().get(id).unwrap().clone();
+		let whole_layer = layer(&project, whole);
+		assert_eq!(whole_layer.start_time(), 1.0, "keeps where it starts");
+		assert!(
+			(whole_layer.duration() - 2.0).abs() < 1e-5,
+			"still plays to the last frame"
+		);
+		let source = whole_layer.content().as_media().unwrap();
+		assert_eq!(source.info.fps, Some(24.0));
+		assert_eq!(source.info.duration, Some(2.0));
+		let trimmed_layer = layer(&project, trimmed);
+		assert!(
+			(trimmed_layer.source_offset - 0.5).abs() < 1e-5,
+			"starts on frame 12 still"
+		);
+		assert!(
+			(trimmed_layer.duration() - 1.0).abs() < 1e-5,
+			"shows the same 24 frames"
+		);
+
+		// コンポのレートへ戻す
+		project.set_frame_rate(asset, None);
+		assert!((layer(&project, whole).duration() - 1.0).abs() < 1e-5);
+		assert_eq!(project.asset(asset).unwrap().frame_rate, None);
+
+		project.set_frame_rate(asset, Some(12.0));
+		project.restore(before);
+		assert_eq!(project.asset(asset).unwrap().frame_rate, None);
+		assert!((layer(&project, whole).duration() - 1.0).abs() < 1e-5);
+	}
+
+	/// A sequence slowed down into the next layer on its track moves to a
+	/// free track instead of overlapping it.
+	#[test]
+	fn slowed_sequences_do_not_overlap_the_next_layer() {
+		let mut project = Project::default();
+		let sequence = ImageSequence::from_numbers("/renders".into(), "f_".into(), ".png".into(), 4, [1, 48]).unwrap();
+		let asset = project.import_sequence(sequence.clone(), None);
+		let comp = project.create_composition("Main", 64, 36, 48.0);
+		let source = MediaSource::image_sequence(
+			asset,
+			sequence.path(1),
+			nade_core::MediaInfo::still(8, 4),
+			sequence,
+			48.0,
+		);
+		let composition = project.composition_mut(&comp).unwrap();
+		let mut first = Instance::new(InstanceId::new(0), NodeId::new(0), "f", 0.0, 1.0);
+		first.set_content(InstanceContent::Media(source));
+		let first = composition.insert_instance(first, Some(0));
+		let next = composition.insert_instance(
+			Instance::new(InstanceId::new(0), NodeId::new(1), "next", 1.0, 1.0),
+			Some(0),
+		);
+		assert_eq!(composition.get(next).unwrap().track_index(), 0);
+
+		project.set_frame_rate(asset, Some(24.0));
+		let composition = project.composition(&comp).unwrap();
+		let (first, next) = (composition.get(first).unwrap(), composition.get(next).unwrap());
+		assert!((first.duration() - 2.0).abs() < 1e-5);
+		assert_eq!(next.track_index(), 0, "the other layer stays");
+		assert_ne!(first.track_index(), 0, "the longer one moves");
 	}
 
 	#[test]

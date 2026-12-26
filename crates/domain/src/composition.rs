@@ -1,5 +1,6 @@
-use nade_core::{Affine, CompositionId, NodeId, id::InstanceId};
+use nade_core::{Affine, AssetId, CompositionId, ImageSequence, NodeId, color::ColorView, id::InstanceId};
 
+use crate::asset::Footage;
 use crate::instance::{Instance, TransformProperty};
 
 /// Composition is a container that manages multiple instances and controls them over time.
@@ -26,8 +27,14 @@ pub struct Composition {
 	/// End time of the composition in seconds
 	end_time: f64,
 
-	/// Background color (linear RGBA, 0..1)
+	/// Background color (sRGB RGBA, 0..1)
 	background: [f32; 4],
+
+	/// How the composition's light is shown and exported (view transform,
+	/// look, exposure). Only the composition being viewed or exported
+	/// applies its own; nested compositions pass their light on as it is.
+	#[serde(default)]
+	color_view: ColorView,
 
 	/// Work area `[start, end]` in seconds (None = whole composition).
 	#[serde(default)]
@@ -56,6 +63,7 @@ impl Composition {
 			start_time: 0.0,
 			end_time: 10.0, // デフォルトの終了時間は10秒
 			background: [0.0, 0.0, 0.0, 1.0],
+			color_view: ColorView::default(),
 			work_area: None,
 			instances: Vec::new(),
 			next_instance_id: 0,
@@ -113,6 +121,15 @@ impl Composition {
 
 	pub fn set_background(&mut self, color: [f32; 4]) {
 		self.background = color.map(|channel| channel.clamp(0.0, 1.0));
+	}
+
+	/// View transform, look and exposure of the composition.
+	pub fn color_view(&self) -> ColorView {
+		self.color_view
+	}
+
+	pub fn set_color_view(&mut self, view: ColorView) {
+		self.color_view = view;
 	}
 
 	/// Range previews loop over and exports render (After Effects' work
@@ -310,6 +327,101 @@ impl Composition {
 	/// タイムライン同期用: 全インスタンスを走査
 	pub fn all_objects(&self) -> impl Iterator<Item = &Instance> {
 		self.instances.iter()
+	}
+
+	/// Gives every layer playing `asset`'s image sequence `found`, the
+	/// sequence as its folder holds it now (see
+	/// [`Instance::take_sequence_on_disk`]): the frames absent there and
+	/// those rendered past either end. Layers of other footage of the asset
+	/// (before a Replace Footage) stay as they are. Returns whether a layer
+	/// changed.
+	pub fn set_sequence_on_disk(&mut self, asset: AssetId, found: &ImageSequence) -> bool {
+		let composition_fps = self.fps;
+		let mut changed = false;
+		for instance in &mut self.instances {
+			if instance
+				.content()
+				.as_media()
+				.is_some_and(|source| source.asset == asset)
+			{
+				changed |= instance.take_sequence_on_disk(found, composition_fps);
+			}
+		}
+		changed
+	}
+
+	/// The footage of `asset` was read again from disk (rendered over):
+	/// layers playing it from that place take its new facts (size, length,
+	/// passes) as [`Self::replace_footage`] does; layers of other footage of
+	/// the asset stay as they are. Returns whether a layer changed.
+	pub fn reread_footage(&mut self, asset: AssetId, footage: &Footage) -> bool {
+		let composition_fps = self.fps;
+		let mut changed = false;
+		for instance in &mut self.instances {
+			let Some(source) = instance.content().as_media() else {
+				continue;
+			};
+			let plays = match (&source.sequence, &footage.sequence) {
+				(Some(sequence), Some(found)) => sequence.same_frames(found),
+				(None, None) => source.path == footage.path,
+				_ => false,
+			};
+			if source.asset != asset || !plays {
+				continue;
+			}
+			let before = instance.clone();
+			instance.play_footage(footage, composition_fps);
+			changed |= *instance != before;
+		}
+		changed
+	}
+
+	/// Has every layer made from `asset` play `footage` instead. The layers
+	/// keep their timing as far as the new footage reaches (a shorter one
+	/// cuts them); an image sequence keeps the frame rate it plays at, a
+	/// video file becomes a sound layer when it has no picture (and back),
+	/// and an OpenEXR pass the new file lacks falls back to its default one.
+	pub fn replace_footage(&mut self, asset: AssetId, footage: &Footage) {
+		let composition_fps = self.fps;
+		for instance in &mut self.instances {
+			if instance
+				.content()
+				.as_media()
+				.is_some_and(|source| source.asset == asset)
+			{
+				instance.play_footage(footage, composition_fps);
+			}
+		}
+	}
+
+	/// Has every layer playing `asset`'s image sequence play it at `fps`
+	/// (see [`Instance::set_sequence_rate`]). A layer grown into the next one
+	/// on its track moves to a free track.
+	pub fn set_sequence_rate(&mut self, asset: AssetId, fps: f32) {
+		let composition_fps = self.fps;
+		let mut grown = Vec::new();
+		for instance in &mut self.instances {
+			if instance
+				.content()
+				.as_media()
+				.is_some_and(|source| source.asset == asset)
+				&& instance.set_sequence_rate(fps, composition_fps)
+			{
+				grown.push(instance.id());
+			}
+		}
+		for id in grown {
+			let Some(instance) = self.get(id) else {
+				continue;
+			};
+			let (track, start, duration) = (instance.track_index(), instance.start_time(), instance.duration());
+			if !self.is_track_free(track, start, duration, Some(id)) {
+				let free = self.find_free_track(start, duration);
+				if let Some(instance) = self.get_mut(id) {
+					instance.set_track_index(free);
+				}
+			}
+		}
 	}
 
 	/// IDでオブジェクトを取得

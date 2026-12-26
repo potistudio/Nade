@@ -1,6 +1,7 @@
 //! Background export of a composition to a movie file.
 
 use nade_domain::Composition;
+use nade_renderer::SceneLibrary;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,14 +23,9 @@ pub struct ExportTask {
 
 impl ExportTask {
 	/// Render `composition` (a copy, so editing can continue) on a worker thread.
-	/// `library` holds the compositions nested comp layers may play. Renders
-	/// the composition's work area.
-	pub fn start(
-		composition: Composition,
-		library: Vec<Composition>,
-		track_rendered: Vec<bool>,
-		path: PathBuf,
-	) -> Self {
+	/// `library` holds the compositions nested comp layers may play and how
+	/// assets' footage is read. Renders the composition's work area.
+	pub fn start(composition: Composition, library: SceneLibrary, track_rendered: Vec<bool>, path: PathBuf) -> Self {
 		let shared = Arc::new(Shared::default());
 		let worker = Arc::clone(&shared);
 		let output = path.clone();

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use crate::panel_content::PanelContent;
 use crate::workspace::Workspace;
-use nade_core::{FrameData, MediaInfo};
+use nade_core::FrameData;
+use nade_media::{ImportSource, ProbedSource};
 
 pub use nade_asset_browser::AssetBrowserMessage;
 use nade_asset_browser::ImportTicket;
@@ -87,6 +88,10 @@ pub enum ShellMessage {
 	/// プロジェクトを保存（未保存なら保存先を尋ねる）
 	SaveProject,
 	SaveProjectAs,
+	/// すべての素材をディスクから読み直す（AE の Reload Footage）
+	ReloadFootage,
+	/// インスペクターが扱っている素材のファイルを選び直す（AE の Replace Footage）
+	ReplaceFootage,
 	/// 現在のコンポジションを動画ファイルへ書き出す
 	Export,
 	CancelExport,
@@ -113,6 +118,16 @@ pub enum Message {
 	EscapePressed(bool),
 	/// ウィンドウサイズ変更
 	WindowResized(iced::Size),
+	/// ウィンドウが前面に戻ってきた（別のアプリでレンダーし直したかもしれない）
+	WindowFocused,
+	/// 素材のフォルダでファイルが書き込まれた
+	FootageChanged(Vec<PathBuf>),
+	/// 素材の見直しが終わった
+	FootageRescanned(crate::services::footage::Rescanned),
+	/// 差し替えるファイルが選ばれた（キャンセル時は空）。頼んだときのプロジェクトの世代つき
+	ReplacementPicked(u64, nade_core::AssetId, Vec<PathBuf>),
+	/// 差し替え先を読み終えた（依頼の素材と、一緒につなぎ直せた素材）。頼んだときのプロジェクトの世代つき
+	FootageReplaced(u64, Result<Vec<(nade_core::AssetId, nade_domain::Footage)>, String>),
 	/// 定期更新（再生中のアニメーション用）
 	Tick,
 	/// パネルシステムメッセージ
@@ -130,13 +145,15 @@ pub enum Message {
 	/// 書き出し先が選ばれた（キャンセル時は None）
 	ExportTo(Option<PathBuf>),
 	/// プローブ済みのメディアを選択中の取り込み先へ追加する（開発ツール用の同期経路）
-	MediaImported(Vec<(PathBuf, Result<MediaInfo, String>)>),
+	MediaImported(Vec<(ImportSource, Result<ProbedSource, String>)>),
 	/// ファイルダイアログでメディアが選ばれた（キャンセル時は空）
 	MediaPicked(Vec<PathBuf>),
-	/// 取り込み中のファイルのプローブが終わった
-	MediaProbed(ImportTicket, PathBuf, Result<MediaInfo, String>),
+	/// 取り込み中のファイル（連番は先頭フレーム）のプローブが終わった
+	MediaProbed(ImportTicket, Box<(ImportSource, Result<ProbedSource, String>)>),
 	/// ウィンドウへファイルがドロップされた（.nade は開き、他は読み込む）
 	FileDropped(PathBuf),
+	/// 続けてドロップされたファイルが出揃った（まとめて読み込み、連番を 1 つにする）
+	DroppedFilesSettled,
 	/// ファイルがウィンドウ上へドラッグされてきた
 	FileHovered(PathBuf),
 	/// ドラッグ中のファイルがウィンドウから離れた
@@ -156,4 +173,13 @@ pub enum Message {
 	/// デバッグ用: プローブせずに取り込み中の行だけを出す
 	#[cfg(debug_assertions)]
 	DevStageImport(PathBuf),
+	/// デバッグ用: 選択中のアセットを開いて、そのパスの行を選ぶ
+	#[cfg(debug_assertions)]
+	DevSelectPass(usize),
+	/// デバッグ用: 名前のコンポかレイヤー、無ければ素材を選ぶ
+	#[cfg(debug_assertions)]
+	DevSelect(String),
+	/// デバッグ用: インスペクターの素材を、ダイアログを開かずにこのファイルへ差し替える
+	#[cfg(debug_assertions)]
+	DevReplace(PathBuf),
 }

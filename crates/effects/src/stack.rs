@@ -44,7 +44,8 @@ pub fn apply(surface: &mut Surface, effect: &EvaluatedEffect, ctx: &EffectContex
 	let index = |slot: usize| v(slot).round().max(0.0) as usize;
 	let flag = |slot: usize| v(slot) >= 0.5;
 	let point = |slot: usize| [v(slot), v(slot + 1)];
-	let rgb = |slot: usize| [v(slot), v(slot + 1), v(slot + 2)];
+	// 色のパラメーターは sRGB で選ばれるので、合成と同じリニアに直す
+	let rgb = |slot: usize| nade_core::color::srgb_color_to_linear([v(slot), v(slot + 1), v(slot + 2)]);
 	match effect.kind {
 		EffectKind::GaussianBlur => blur::gaussian_blur(surface, ctx, v(0), index(1)),
 		EffectKind::DirectionalBlur => blur::directional_blur(surface, ctx, v(0), v(1)),

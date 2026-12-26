@@ -1,6 +1,7 @@
 //! Typed messages and property groups of the panel.
 
 use iced::widget::text_editor;
+use nade_core::color::{AlphaMode, InputColorSpace, Look, ViewTransform};
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
@@ -689,9 +690,33 @@ pub enum InspectorMessage {
 	FitCompositionToLayers,
 	/// Composition background color (RGB, 0..1).
 	SetCompositionBackground([f32; 3]),
+	/// View transform (tone mapping) of the composition.
+	SetCompositionView(ViewTransform),
+	/// Look of the composition's view transform.
+	SetCompositionLook(Look),
+	/// Exposure of the composition's view, in stops.
+	SetCompositionExposure(f32),
 	/// Parent layer (None = no parent); keeps the layer where it is.
 	SetParent(Option<InstanceId>),
 	SetBlendMode(BlendMode),
+	/// Pass of a multi-layer OpenEXR source the layer shows.
+	SetExrLayer(String),
+	/// Color space the footage of a media layer's asset is in.
+	SetFootageColorSpace(InputColorSpace),
+	/// View transform applied as the footage of a media layer's asset comes
+	/// in (`None`: kept as scene-linear light).
+	SetFootageView(Option<ViewTransform>),
+	/// How the footage of a media layer's asset stores its alpha.
+	SetFootageAlpha(AlphaMode),
+	/// Look of the footage's input view.
+	SetFootageLook(Look),
+	/// Exposure of the footage's input view, in stops.
+	SetFootageExposure(f32),
+	/// Pick other footage for the asset (Replace Footage).
+	ReplaceFootage,
+	/// Frames per second the asset's image sequence plays at (`None`: the
+	/// composition's rate).
+	SetFootageRate(Option<f32>),
 	/// Open the composition a comp layer plays.
 	OpenNestedComposition,
 	/// Place the shown composition as a layer in another composition.
