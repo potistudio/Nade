@@ -65,26 +65,31 @@ notify = "9.0.1"
 serde = "1.0.229"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.1"
 muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6.1"
 objc2-app-kit = { version = "0.3.0", default-features = false, features = [
   "std",
   "NSApplication",
   "NSAttributedString",
+  "NSEvent",
   "NSFont",
   "NSImage",
+  "NSResponder",
+  "NSView",
+  "NSWindow",
+  "block2",
 ] }
 objc2-foundation = { version = "0.3.0", default-features = false, features = [
   "std",
   "NSAttributedString",
   "NSData",
   "NSDictionary",
+  "NSGeometry",
   "NSObject",
   "NSString",
+  "objc2-core-foundation",
 ] }
-
-[build-dependencies]
-cc = "1.8.0"
 
 [package.metadata.bundle]
 name = "Nade"

@@ -3021,8 +3021,8 @@ name = "nade"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "bytes",
- "cc",
  "crossbeam-channel",
  "iced",
  "iced_wgpu",

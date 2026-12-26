@@ -53,15 +53,8 @@ fn main() -> iced::Result {
 	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 	tracing_subscriber::fmt().with_env_filter(filter).init();
 
-	#[cfg(target_os = "macos")]
-	#[allow(unsafe_code)]
-	unsafe {
-		unsafe extern "C" {
-			fn nade_install_scroll_observer();
-		}
-		// Observe scroll phases without consuming native input events.
-		nade_install_scroll_observer();
-	}
+	// Observe scroll phases without consuming native input events.
+	platform::install_scroll_observer();
 
 	let window_settings = iced::window::Settings {
 		icon: load_app_icon(),
