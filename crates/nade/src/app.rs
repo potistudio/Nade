@@ -2582,13 +2582,12 @@ impl App {
 			.iter()
 			.flat_map(|track| track.clips.iter())
 			.filter_map(|clip| {
-				let instance = self
-					.project
-					.composition(&clip.composition_id?)?
-					.get(clip.instance_id?)?;
+				let composition = self.project.composition(&clip.composition_id?)?;
+				let instance = composition.get(clip.instance_id?)?;
 				let source = instance.content().as_media()?;
 				let sequence = source.sequence.as_ref()?;
-				let fps = source.info.fps?.max(1.0);
+				// 連番のレートが未設定ならコンポジションのレートで再生される
+				let fps = source.info.fps.unwrap_or(composition.fps()).max(1.0);
 				// 素材の先頭フレームが置かれる時刻
 				let origin = instance.start_time() - instance.source_offset;
 				let spans: Vec<[f32; 2]> = sequence
