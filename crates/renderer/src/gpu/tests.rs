@@ -2,14 +2,19 @@
 //! without looking.)
 
 use image::{Rgba, RgbaImage};
+use nade_color::DisplayTransform;
 use nade_core::color::{ColorView, InputColor, InputColorSpace, Look, ViewTransform};
-use nade_core::{Affine, BlendMode};
+use nade_core::{Affine, BlendMode, Chroma, YuvFormat, YuvMatrix};
 use nade_domain::{EffectKind, LayerEffect};
 use nade_gpu::GpuContext;
+use nade_media::{Layout, Picture, YuvPicture};
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use super::GpuBackend;
+use crate::backend::{Backend, CpuBackend};
+use crate::compositor::Paint;
 use crate::{Compositor, LayerKind, Scene, SceneLayer};
 
 fn gpu() -> Option<GpuContext> {
@@ -328,4 +333,41 @@ fn paused_video_survives_abandoned_frames() {
 		assert!(std::ptr::eq(scene, &given_up) || worst <= Some(2), "off by {worst:?}");
 	}
 	assert!(compositor.uses_gpu());
+}
+
+/// Frames as hardware decoders give them, U and V in turn.
+#[test]
+fn interleaved_video_matches() {
+	let Some(context) = gpu() else { return };
+	let mut backend = GpuBackend::new(context);
+	let format = YuvFormat {
+		chroma: Chroma::C420,
+		depth: 10,
+		matrix: YuvMatrix::Bt709,
+		full_range: false,
+	};
+	for (width, height) in [(64u32, 36u32), (63, 35)] {
+		let luma = (0..width * height).map(|index| 64 + (index * 37 % 876) as u16);
+		let pairs = (0..width.div_ceil(2) * height.div_ceil(2))
+			.flat_map(|index| [300 + (index * 13 % 400) as u16, 700 - (index * 7 % 400) as u16]);
+		let bytes = luma.chain(pairs).flat_map(|value| (value << 6).to_le_bytes()).collect();
+		let frame = YuvPicture::new(width, height, format, Layout::P010, bytes);
+		let picture = Arc::new(Picture::Yuv(frame));
+		let paint = Paint {
+			matrix: turned(),
+			opacity: 1.0,
+			blend: BlendMode::Normal,
+		};
+		let size = [width as f32, height as f32];
+		let view = DisplayTransform::new(&ColorView::default());
+
+		let mut canvas = backend.surface(200, 130, [0.0, 0.0, 0.0, 1.0]);
+		backend.draw_picture(&mut canvas, &picture, size, &paint);
+		let image = backend.finish_image(canvas, &view).expect("the frame fits");
+		let mut canvas = CpuBackend.surface(200, 130, [0.0, 0.0, 0.0, 1.0]);
+		CpuBackend.draw_picture(&mut canvas, &picture, size, &paint);
+		let expected = crate::compositor::encode_display(&canvas, &view);
+		let worst = image.iter().zip(expected.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+		assert!(worst <= Some(2), "{width}x{height} differs by {worst:?}");
+	}
 }

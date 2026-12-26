@@ -13,6 +13,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use crate::tools::ffmpeg_path;
+use crate::yuv::Layout;
 use crate::{Picture, YuvPicture, yuv};
 
 /// Frames we are willing to decode and drop instead of re-seeking.
@@ -144,7 +145,13 @@ impl VideoDecoder {
 			stream.next_index += 1;
 		}
 		match self.yuv {
-			Some(format) => Some(Picture::Yuv(YuvPicture::new(width, height, format, buffer))),
+			Some(format) => Some(Picture::Yuv(YuvPicture::new(
+				width,
+				height,
+				format,
+				Layout::Planar,
+				buffer,
+			))),
 			None => image::RgbaImage::from_raw(width, height, buffer).map(Picture::Srgb8),
 		}
 	}

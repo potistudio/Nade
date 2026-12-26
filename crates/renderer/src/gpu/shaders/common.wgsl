@@ -2,7 +2,7 @@
 // light in half floats, pixel centers sit on `.5`.
 
 struct Params {
-	v: array<vec4<f32>, 26>,
+	v: array<vec4<f32>, 27>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;

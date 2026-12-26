@@ -8,7 +8,7 @@ use super::Inputs;
 use super::textures::SURFACE_FORMAT;
 
 /// Rows of `Params` in `common.wgsl`.
-const PARAM_ROWS: usize = 26;
+const PARAM_ROWS: usize = 27;
 
 /// What a pass does with the pixels already on its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -34,4 +34,4 @@ pub use sequence::{
 };
 pub use tools::{ffmpeg_path, ffprobe_path};
 pub use video::VideoDecoder;
-pub use yuv::YuvPicture;
+pub use yuv::{Layout, YuvPicture};

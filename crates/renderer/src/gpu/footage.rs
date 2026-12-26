@@ -2,7 +2,7 @@
 
 use half::slice::HalfFloatSliceExt;
 use nade_color::DisplayTransform;
-use nade_media::{Picture, YuvPicture};
+use nade_media::{Layout, Picture, YuvPicture};
 use std::sync::Arc;
 
 use super::pipelines::Blend;
@@ -50,12 +50,13 @@ impl GpuBackend {
 		params.resize(FOOTAGE_ROW, [0.0; 4]);
 		let (curve, to_rec709) = frame.space().rec709_program();
 		params.extend(to_rec709.map(|[r, g, b]| [r, g, b, 0.0]));
-		params.extend(frame.format().to_rgb());
+		params.extend(frame.sample_to_rgb());
 		let [chroma_width, chroma_height] = frame.chroma_size();
 		params.push([frame.width(), frame.height(), chroma_width, chroma_height].map(|side| side as f32));
 		let [step_x, step_y] = frame.format().chroma.step();
 		let flag = |set| if set { 1.0 } else { 0.0 };
 		params.push([step_x as f32, step_y as f32, flag(curve), flag(view.is_some())]);
+		params.push([flag(frame.layout() == Layout::P010), 0.0, 0.0, 0.0]);
 
 		let surface = self.acquire(frame.width(), frame.height());
 		let inputs = Inputs {

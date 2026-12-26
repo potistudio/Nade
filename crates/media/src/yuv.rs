@@ -13,15 +13,37 @@ use std::sync::{Arc, OnceLock};
 use crate::interpret::convert;
 use crate::{LinearImage, Picture};
 
-/// The planes of one frame: Y, then U, then V, without gaps. Samples deeper
-/// than 8 bits are 16-bit little endian.
+/// Where the samples of a frame are. Those deeper than 8 bits are 16-bit
+/// little endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+	/// The Y plane, then U, then V.
+	Planar,
+	/// The Y plane, then one of U and V in turn, each value in the high 10
+	/// bits (as hardware decoders give them).
+	P010,
+}
+
+/// The planes of one frame, without gaps.
 #[derive(Debug, PartialEq)]
 struct Planes {
 	width: u32,
 	height: u32,
 	format: YuvFormat,
+	layout: Layout,
 	/// The planes, filled up to whole rows of `width` samples.
 	bytes: Vec<u8>,
+}
+
+impl Planes {
+	fn sample_to_rgb(&self) -> [[f32; 4]; 3] {
+		let to_rgb = self.format.to_rgb();
+		match self.layout {
+			Layout::Planar => to_rgb,
+			// 10 ビットの値が 6 ビット上にずれている
+			Layout::P010 => to_rgb.map(|[y, u, v, offset]| [y / 64.0, u / 64.0, v / 64.0, offset]),
+		}
+	}
 }
 
 /// An opaque video frame, and how its values are read.
@@ -64,14 +86,23 @@ pub(crate) fn frame_buffer(width: u32, height: u32, format: YuvFormat) -> Vec<u8
 }
 
 impl YuvPicture {
-	/// Frame in a [`frame_buffer`], read as sRGB.
-	pub(crate) fn new(width: u32, height: u32, format: YuvFormat, bytes: Vec<u8>) -> Self {
-		debug_assert_eq!(bytes.len(), frame_buffer(width, height, format).len());
+	/// Frame whose samples are `bytes`, read as sRGB.
+	pub fn new(width: u32, height: u32, format: YuvFormat, layout: Layout, mut bytes: Vec<u8>) -> Self {
+		assert!(
+			bytes.len() >= frame_bytes(width, height, format),
+			"the frame is cut short"
+		);
+		// デコーダーは行の端数まで確保した領域に読むので、伸びることはまず無い
+		bytes.resize(
+			packed_rows(width, height, format) as usize * width as usize * format.sample_bytes(),
+			0,
+		);
 		Self {
 			planes: Arc::new(Planes {
 				width,
 				height,
 				format,
+				layout,
 				bytes,
 			}),
 			space: InputColorSpace::Srgb,
@@ -102,12 +133,21 @@ impl YuvPicture {
 		self.planes.format
 	}
 
-	/// Size of the U and V planes.
+	pub fn layout(&self) -> Layout {
+		self.planes.layout
+	}
+
+	/// Sample values → encoded RGB, as [`YuvFormat::to_rgb`].
+	pub fn sample_to_rgb(&self) -> [[f32; 4]; 3] {
+		self.planes.sample_to_rgb()
+	}
+
+	/// Columns and rows of U and V samples.
 	pub fn chroma_size(&self) -> [u32; 2] {
 		chroma_size(self.width(), self.height(), self.format())
 	}
 
-	/// The Y, U and V planes one after another, filled up to
+	/// The planes one after another, filled up to
 	/// [`Self::packed_rows`] rows as wide as the picture.
 	pub fn bytes(&self) -> &[u8] {
 		&self.planes.bytes
@@ -172,7 +212,7 @@ impl<'a> Reader<'a> {
 			planes,
 			chroma: chroma_size(planes.width, planes.height, format).map(|side| side as usize),
 			step: format.chroma.step().map(|step| step as f32),
-			to_rgb: format.to_rgb(),
+			to_rgb: planes.sample_to_rgb(),
 		}
 	}
 
@@ -188,14 +228,24 @@ impl<'a> Reader<'a> {
 		}
 	}
 
+	/// Sample of U (0) or V (1).
+	#[inline]
+	fn color(&self, plane: usize, x: usize, y: usize) -> f32 {
+		let luma_samples = self.planes.width as usize * self.planes.height as usize;
+		let [columns, rows] = self.chroma;
+		self.code(match self.planes.layout {
+			Layout::Planar => luma_samples + (plane * rows + y) * columns + x,
+			Layout::P010 => luma_samples + (y * columns + x) * 2 + plane,
+		})
+	}
+
 	/// Encoded RGB of a pixel, clipped to `0..=1`.
 	#[inline]
 	fn rgb(&self, x: usize, y: usize) -> [f32; 3] {
-		let luma_samples = self.planes.width as usize * self.planes.height as usize;
 		let luma = self.code(y * self.planes.width as usize + x);
 		let [columns, rows] = self.chroma;
 		let [u, v] = if self.planes.format.chroma == Chroma::C444 {
-			[0, 1].map(|plane| self.code(luma_samples + plane * columns * rows + y * columns + x))
+			[0, 1].map(|plane| self.color(plane, x, y))
 		} else {
 			// 色差は 1 列おきの画素の上、2 行の間にある（MPEG-2 以来の既定の配置）
 			let (at_x, at_y) = (x as f32 / self.step[0], (y as f32 + 0.5) / self.step[1] - 0.5);
@@ -205,7 +255,7 @@ impl<'a> Reader<'a> {
 			let row = |y: f32| (y.max(0.0) as usize).min(rows - 1);
 			let (x0, x1, y0, y1) = (column(left), column(left + 1.0), row(top), row(top + 1.0));
 			[0, 1].map(|plane| {
-				let at = |x: usize, y: usize| self.code(luma_samples + plane * columns * rows + y * columns + x);
+				let at = |x: usize, y: usize| self.color(plane, x, y);
 				let upper = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
 				let lower = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
 				upper * (1.0 - fy) + lower * fy
@@ -353,7 +403,7 @@ mod tests {
 		planes.extend([128; 4]);
 		// V: 列は 128 → 178、行も下で同じだけ増える
 		planes.extend([128, 178, 178, 228]);
-		let frame = Picture::Yuv(YuvPicture::new(4, 4, format, planes));
+		let frame = Picture::Yuv(YuvPicture::new(4, 4, format, Layout::Planar, planes));
 		let red = |x: usize, y: usize| f32::from(bytes(&frame)[(y * 4 + x) * 4]);
 		let expected = |v: f32| (128.0 + 2.0 * (1.0 - 0.2126) * (v - 128.0)).min(255.0);
 		for (x, y, v) in [
@@ -369,6 +419,30 @@ mod tests {
 		}
 	}
 
+	/// Hardware decoders' P010 is the same picture in another order.
+	#[test]
+	fn interleaved_planes_show_the_same_picture() {
+		for full_range in [false, true] {
+			let format = YuvFormat {
+				chroma: Chroma::C420,
+				depth: 10,
+				matrix: YuvMatrix::Bt2020,
+				full_range,
+			};
+			let (width, height) = (7u32, 5u32);
+			let luma: Vec<u16> = (0..35).map(|index| 80 + index * 24).collect();
+			let u: Vec<u16> = (0..12).map(|index| 300 + index * 37).collect();
+			let v: Vec<u16> = (0..12).map(|index| 700 - index * 29).collect();
+			let planar = [luma.clone(), u.clone(), v.clone()].concat();
+			let pairs = u.iter().zip(&v).flat_map(|(u, v)| [*u, *v]);
+			let p010 = luma.into_iter().chain(pairs).map(|value| value << 6);
+			let bytes_of = |samples: Vec<u16>| samples.into_iter().flat_map(u16::to_le_bytes).collect();
+			let planar = YuvPicture::new(width, height, format, Layout::Planar, bytes_of(planar));
+			let p010 = YuvPicture::new(width, height, format, Layout::P010, bytes_of(p010.collect()));
+			assert_eq!(bytes(planar.rgb()), bytes(p010.rgb()));
+		}
+	}
+
 	#[test]
 	fn frames_are_read_in_the_input_color() {
 		let format = YuvFormat {
@@ -378,7 +452,7 @@ mod tests {
 			full_range: true,
 		};
 		// 灰色は行列によらず、どのチャンネルも輝度の値になる
-		let grey = YuvPicture::new(2, 1, format, vec![51, 204, 128, 128, 128, 128]);
+		let grey = YuvPicture::new(2, 1, format, Layout::Planar, vec![51, 204, 128, 128, 128, 128]);
 		assert_eq!(bytes(&Picture::Yuv(grey.clone()))[..4], [51, 51, 51, 255]);
 		let linear = grey.read_as(InputColorSpace::LinearRec709, None);
 		let [r, _, b, a] = linear.rgb().linear_pixel(1, 0);

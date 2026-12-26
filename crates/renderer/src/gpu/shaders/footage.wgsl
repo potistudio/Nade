@@ -1,14 +1,15 @@
 // A video frame's YUV planes as premultiplied scene-linear light (see
 // `YuvPicture` in `nade_media`, which reads them the same way).
 //
-// `source` holds the samples of the Y, U and V planes one after another, in
-// rows as wide as the picture. Samples deeper than 8 bits have their high
-// byte in green.
+// `source` holds the samples of the Y, U and V planes one after another (or Y,
+// then U and V in turn), in rows as wide as the picture. Samples deeper than 8
+// bits have their high byte in green.
 //
 // Parameters: [0..17] the input view, as in `display.wgsl`; [18..20] color
 // space → Rec.709, by rows; [21..23] codes → encoded RGB; [24] size of the
 // picture and of the U and V planes; [25] pixels per color sample, whether
-// the sRGB curve is taken off, whether there is an input view.
+// the sRGB curve is taken off, whether there is an input view; [26] whether U
+// and V come in turn.
 
 fn code(index: u32) -> f32 {
 	let width = textureDimensions(source).x;
@@ -16,11 +17,15 @@ fn code(index: u32) -> f32 {
 	return bytes.r + bytes.g * 256.0;
 }
 
-/// Sample of the U (0) or V (1) plane, its edges repeated.
+/// Sample of U (0) or V (1), the edges repeated.
 fn color_code(plane: u32, xy: vec2<i32>) -> f32 {
 	let sizes = vec4<u32>(params.v[24]);
 	let at = vec2<u32>(clamp(xy, vec2<i32>(0), vec2<i32>(sizes.zw) - 1));
-	return code(sizes.x * sizes.y + (plane * sizes.w + at.y) * sizes.z + at.x);
+	let luma_samples = sizes.x * sizes.y;
+	if (params.v[26].x > 0.0) {
+		return code(luma_samples + (at.y * sizes.z + at.x) * 2u + plane);
+	}
+	return code(luma_samples + (plane * sizes.w + at.y) * sizes.z + at.x);
 }
 
 fn color_at(plane: u32, position: vec2<f32>) -> f32 {
