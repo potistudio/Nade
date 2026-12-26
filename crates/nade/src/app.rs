@@ -87,7 +87,7 @@ pub(super) struct App {
 	/// インスペクターがアセットブラウザで選んだ素材を出すか（最後に触った選択パネルがアセットブラウザ）
 	inspecting_asset: bool,
 	/// この update のあとで素材をディスクに探し直す（プロジェクトを開いた・取り消しで素材の場所が戻った）
-	footage_rescan_pending: bool,
+	footage_rescan_pending: Option<Rescan>,
 	/// この update のあとで差し替えるファイルを尋ねる（インスペクターのボタン）
 	replace_footage_requested: bool,
 	/// 開いたプロジェクトの世代。開き直す前に頼んだ素材の見直しや差し替えの結果は捨てる
@@ -227,7 +227,7 @@ impl App {
 			pointer_down: false,
 			asset_drag: None,
 			inspecting_asset: false,
-			footage_rescan_pending: false,
+			footage_rescan_pending: None,
 			replace_footage_requested: false,
 			project_generation: 0,
 			footage_scans: 0,
@@ -462,8 +462,8 @@ impl App {
 			Message::PanelSystem(PanelSystemMessage::FocusPointer) | Message::Menu(MenuMessage::OpenContext(_))
 		);
 		let mut task = self.update_message(message);
-		if std::mem::take(&mut self.footage_rescan_pending) {
-			task = Task::batch([task, self.rescan_footage(Rescan::Everything)]);
+		if let Some(scope) = self.footage_rescan_pending.take() {
+			task = Task::batch([task, self.rescan_footage(scope)]);
 		}
 		if std::mem::take(&mut self.replace_footage_requested) {
 			task = Task::batch([task, self.pick_replacement()]);
@@ -1125,7 +1125,8 @@ impl App {
 		self.history.reset(&self.project);
 		self.project_generation += 1;
 		self.footage_seen.clear();
-		self.footage_rescan_pending = true;
+		// 保存してから描き直された素材もあるので、どの素材も読み直す
+		self.footage_rescan_pending = Some(Rescan::Opened);
 		self.clipboard.clear();
 		self.active_composition = None;
 		self.project_pane = ProjectPaneState::default();
@@ -1756,7 +1757,7 @@ impl App {
 	/// Undo / Redo 後に UI 側の派生状態を作り直す
 	fn after_history_change(&mut self) {
 		// 差し替えの取り消しなどで素材の場所が戻ったかもしれない
-		self.footage_rescan_pending = true;
+		self.footage_rescan_pending.get_or_insert(Rescan::Everything);
 		// 取り消し・やり直しで本文が入れ替わったので、変換中の文字は捨てる
 		if let Some(edit) = &mut self.inline_text_edit {
 			edit.clear_preedit();
@@ -3834,7 +3835,7 @@ impl App {
 			count => format!("Replaced “{name}” and found {} more missing items", count - 1),
 		};
 		self.show_toast(Icon::Open, message);
-		self.footage_rescan_pending = true;
+		self.footage_rescan_pending.get_or_insert(Rescan::Everything);
 		self.forget_vanished_pass();
 		// 短い素材に替えたレイヤーは切り詰められている
 		self.rebuild_timeline();

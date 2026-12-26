@@ -199,6 +199,8 @@ pub enum Rescan {
 	Everything,
 	/// 変わっていなくても、読んだすべてのファイルを読み直す（Reload Footage）
 	Reload,
+	/// プロジェクトを開いた: どの素材も大きさ・長さ・パスを読み直す（保存してから描き直されたかもしれない）
+	Opened,
 }
 
 /// 見直すアセットの置き場所
@@ -252,6 +254,7 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 			let changed = nade_media::refresh_all();
 			(!changed.is_empty(), changed, false)
 		}
+		Rescan::Opened => (!nade_media::refresh_all().is_empty(), Vec::new(), true),
 		Rescan::Reload => {
 			nade_media::reload_all();
 			(true, Vec::new(), true)
@@ -289,7 +292,7 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 				let in_scope = match scope {
 					// フォルダそのものが現れた・消えたときも
 					Rescan::Paths(_) => written_in(&sequence.directory),
-					Rescan::Everything | Rescan::Reload => true,
+					Rescan::Everything | Rescan::Reload | Rescan::Opened => true,
 				};
 				if !in_scope {
 					continue;
@@ -646,6 +649,12 @@ mod tests {
 		let found = rescan(&Rescan::Paths(vec![still.clone(), frames.join("f_001.png")]), footage());
 		assert_eq!(widths(&found), vec![(a, 8), (b, 16)]);
 		assert_eq!(widths(&rescan(&Rescan::Reload, footage())), vec![(a, 8), (b, 16)]);
+		// 開いたときは、読んだことのないファイルの素材も読み直す
+		assert_eq!(widths(&rescan(&Rescan::Opened, footage())), vec![(a, 8), (b, 16)]);
+		assert!(
+			rescan(&Rescan::Everything, footage()).reread.is_empty(),
+			"nothing changed"
+		);
 		let _ = std::fs::remove_dir_all(&root);
 	}
 
