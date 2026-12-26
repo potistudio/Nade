@@ -15,6 +15,8 @@ use crate::video::VideoDecoder;
 const MAX_LEVEL: u32 = 4;
 /// Renders a video decoder may stay unused before its process is stopped.
 const VIDEO_IDLE_RENDERS: u64 = 120;
+/// Decoded stills kept before the least recently drawn ones are dropped.
+const STILL_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Mip level (number of halvings) good enough for drawing at `scale`.
 pub fn mip_level(scale: f32) -> u32 {
@@ -51,6 +53,14 @@ struct VideoSlot {
 struct StillChain {
 	revision: u64,
 	chain: Option<Vec<Arc<Picture>>>,
+	/// Render that last drew it.
+	last_used: u64,
+}
+
+impl StillChain {
+	fn bytes(&self) -> usize {
+		self.chain.iter().flatten().map(|picture| picture.byte_size()).sum()
+	}
 }
 
 /// Decoded footage shared by consecutive renders on one thread.
@@ -89,6 +99,7 @@ impl MediaCache {
 		color: &InputColor,
 		scale: f32,
 	) -> Option<Arc<Picture>> {
+		let renders = self.renders;
 		let still = self
 			.stills
 			.entry((path.to_path_buf(), exr_layer.map(str::to_owned), color.key()))
@@ -97,6 +108,7 @@ impl MediaCache {
 		if still.revision != crate::revision::revision(path) {
 			*still = load_still(path, exr_layer, color);
 		}
+		still.last_used = renders;
 		let chain = still.chain.as_mut()?;
 		let level = mip_level(scale) as usize;
 		while chain.len() <= level {
@@ -194,6 +206,32 @@ impl MediaCache {
 		let renders = self.renders;
 		self.videos
 			.retain(|_, slot| renders.saturating_sub(slot.last_used) <= VIDEO_IDLE_RENDERS);
+		self.evict_stills(STILL_BUDGET_BYTES);
+	}
+
+	/// Drops the least recently drawn stills until they fit `budget` (an
+	/// input exposure dragged through many values leaves one per value).
+	/// What the last render drew stays.
+	fn evict_stills(&mut self, budget: usize) {
+		let mut total: usize = self.stills.values().map(StillChain::bytes).sum();
+		if total <= budget {
+			return;
+		}
+		let mut order: Vec<_> = self
+			.stills
+			.iter()
+			.map(|(key, still)| (still.last_used, key.clone()))
+			.collect();
+		order.sort_unstable_by_key(|(last_used, _)| *last_used);
+		let drawn = self.renders.saturating_sub(1);
+		for (last_used, key) in order {
+			if total <= budget || last_used >= drawn {
+				break;
+			}
+			if let Some(still) = self.stills.remove(&key) {
+				total -= still.bytes();
+			}
+		}
 	}
 }
 
@@ -206,7 +244,11 @@ fn load_still(path: &Path, exr_layer: Option<&str>, color: &InputColor) -> Still
 			None
 		}
 	};
-	StillChain { revision, chain }
+	StillChain {
+		revision,
+		chain,
+		last_used: 0,
+	}
 }
 
 #[cfg(test)]
@@ -253,6 +295,36 @@ mod tests {
 				.still(&dir.join("missing.png"), None, &InputColor::default(), 1.0)
 				.is_none()
 		);
+	}
+
+	#[test]
+	fn stills_past_the_budget_are_dropped_oldest_first() {
+		let dir = std::env::temp_dir().join(format!("nade-media-still-budget-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("plate.png");
+		image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 20, 30, 255]))
+			.save(&path)
+			.unwrap();
+		let mut cache = MediaCache::new();
+		// 露出を変えるたびに別の読み方として残る
+		for stops in 0..5 {
+			let color = InputColor {
+				view: Some(nade_core::color::ColorView {
+					exposure: stops as f32,
+					..nade_core::color::ColorView::default()
+				}),
+				..InputColor::default()
+			};
+			cache.still(&path, None, &color, 1.0).expect("png loads");
+			cache.finish_render();
+		}
+		assert_eq!(cache.stills.len(), 5);
+		let one = cache.stills.values().next().unwrap().bytes();
+		cache.evict_stills(one * 2);
+		assert_eq!(cache.stills.len(), 2);
+		let mut kept: Vec<u64> = cache.stills.values().map(|still| still.last_used).collect();
+		kept.sort_unstable();
+		assert_eq!(kept, [3, 4], "the latest draws stay");
 	}
 
 	#[test]
