@@ -21,17 +21,14 @@ pub(crate) fn interpret(mut picture: Picture, color: &InputColor, exr_layer: Opt
 	}
 	let display = view.map(|view| DisplayTransform::new(&view));
 	let (width, height) = picture.dimensions();
-	let pixels = (0..width as usize * height as usize)
-		.into_par_iter()
-		.map(|index| {
-			let (x, y) = ((index % width as usize) as u32, (index / width as usize) as u32);
-			let value = match &picture {
-				Picture::Srgb8(image) => image.get_pixel(x, y).0.map(|byte| f32::from(byte) / 255.0),
-				Picture::Linear(image) => image.texel(x, y),
-			};
-			convert(value, alpha, space, display.as_ref())
-		})
-		.collect();
+	let pixels = (0..width as usize * height as usize).into_par_iter().map(|index| {
+		let (x, y) = ((index % width as usize) as u32, (index / width as usize) as u32);
+		let value = match &picture {
+			Picture::Srgb8(image) => image.get_pixel(x, y).0.map(|byte| f32::from(byte) / 255.0),
+			Picture::Linear(image) => image.texel(x, y),
+		};
+		convert(value, alpha, space, display.as_ref())
+	});
 	Picture::Linear(LinearImage::from_pixels(width, height, pixels))
 }
 
@@ -248,6 +245,23 @@ mod tests {
 			interpret(linear([1.0, 0.0, 0.0, 1.0]), &acescg, Some("Beauty.Depth")),
 			linear([1.0, 0.0, 0.0, 1.0])
 		);
+	}
+
+	#[test]
+	fn converted_pixels_keep_their_places() {
+		let picture = image::RgbaImage::from_fn(257, 131, |x, y| {
+			image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+		});
+		let as_linear = InputColor {
+			space: InputColorSpace::LinearRec709,
+			..InputColor::default()
+		};
+		let read = interpret(Picture::Srgb8(picture.clone()), &as_linear, None);
+		assert_eq!(read.dimensions(), (257, 131));
+		for (x, y, pixel) in picture.enumerate_pixels() {
+			let expected = pixel.0.map(|byte| f16::from_f32(f32::from(byte) / 255.0).to_f32());
+			assert_eq!(read.linear_pixel(x, y), expected, "at {x}, {y}");
+		}
 	}
 
 	/// The input view brings footage in as it is shown: bright light rolls

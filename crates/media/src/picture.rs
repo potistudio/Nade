@@ -2,6 +2,7 @@
 
 use half::f16;
 use image::RgbaImage;
+use rayon::prelude::*;
 
 /// A decoded still or frame.
 ///
@@ -79,7 +80,6 @@ impl Picture {
 /// `texel`: its size and row-major pixels, each the average of the block of
 /// the source it covers.
 fn halve(width: u32, height: u32, texel: impl Fn(u32, u32) -> [f32; 4] + Sync) -> (u32, u32, Vec<[f32; 4]>) {
-	use rayon::prelude::*;
 	let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
 	let span = |index: u32, count: u32, size: u32| {
 		let (from, to) = (index * size / count, (index + 1) * size / count);
@@ -134,13 +134,13 @@ impl LinearImage {
 		}
 	}
 
-	/// Image of row-major premultiplied linear pixels.
-	pub(crate) fn from_pixels(width: u32, height: u32, pixels: Vec<[f32; 4]>) -> Self {
+	/// Image of row-major premultiplied linear pixels, worked out in parallel.
+	pub(crate) fn from_pixels(width: u32, height: u32, pixels: impl IndexedParallelIterator<Item = [f32; 4]>) -> Self {
 		debug_assert_eq!(pixels.len(), width as usize * height as usize);
 		Self {
 			width,
 			height,
-			pixels: pixels.into_iter().map(to_half).collect(),
+			pixels: pixels.map(to_half).collect(),
 		}
 	}
 
@@ -176,7 +176,7 @@ impl LinearImage {
 	/// Box filtered half-size image (premultiplied, so edges stay clean).
 	fn half_size(&self) -> Self {
 		let (width, height, pixels) = halve(self.width, self.height, |x, y| self.texel(x, y));
-		Self::from_pixels(width, height, pixels)
+		Self::from_pixels(width, height, pixels.into_par_iter())
 	}
 }
 
