@@ -47,7 +47,13 @@ pub(crate) fn asset_view<'a>(
 		None,
 		ui,
 		now,
-		asset_rows(asset, target.pass, target.fps, target.input_view_unavailable),
+		asset_rows(
+			asset,
+			target.pass,
+			target.fps,
+			target.float,
+			target.input_view_unavailable,
+		),
 	);
 
 	scrollable(

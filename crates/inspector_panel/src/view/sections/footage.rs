@@ -59,18 +59,11 @@ impl std::fmt::Display for AlphaChoice {
 	}
 }
 
-/// Whether the footage at `path` decodes as float pixels (OpenEXR), which
-/// decides what Auto alpha means.
-fn decodes_as_float(path: &std::path::Path) -> bool {
-	path.extension()
-		.is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
-}
-
 /// Facts of a media layer's footage, then how its asset is read.
 pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>) -> Element<'a, InspectorMessage> {
 	let (instance, fps, passes) = (layer.instance, layer.fps, layer.exr_passes);
 	let (color, view_unavailable) = (layer.input_color, layer.input_view_unavailable.clone());
-	let (offline, frame_rate) = (layer.footage_offline, layer.frame_rate);
+	let (offline, frame_rate, float) = (layer.footage_offline, layer.frame_rate, layer.footage_float);
 	let fact = |label: &'a str, value: String| -> Element<'a, InspectorMessage> {
 		labelled(label, mono_label(value, FONT_UI).color(TEXT_PRIMARY_COLOR).into())
 	};
@@ -110,7 +103,8 @@ pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>)
 		let data = source.exr_layer.as_deref().is_some_and(nade_core::is_data_pass);
 		rows = rows.push(input_color_rows(
 			color,
-			decodes_as_float(&source.path),
+			float,
+			data,
 			data.then_some("Data pass: read as Non-Color, without the view"),
 			view_unavailable,
 		));
@@ -234,6 +228,7 @@ pub(crate) fn asset_rows<'a>(
 	asset: &'a Asset,
 	pass: Option<&'a str>,
 	fps: f32,
+	float: bool,
 	view_unavailable: Option<String>,
 ) -> Element<'a, InspectorMessage> {
 	let fact = |label: &'a str, value: String| -> Element<'a, InspectorMessage> {
@@ -268,8 +263,8 @@ pub(crate) fn asset_rows<'a>(
 				.any(|pass| nade_core::is_data_pass(pass))
 				.then_some("Data passes stay Non-Color"),
 		};
-		let float = asset.source_path.as_deref().is_some_and(decodes_as_float);
-		rows = rows.push(input_color_rows(asset.color, float, note, view_unavailable));
+		let data = pass.is_some_and(nade_core::is_data_pass);
+		rows = rows.push(input_color_rows(asset.color, float, data, note, view_unavailable));
 	}
 	if asset.kind() == AssetType::ImageSequence {
 		rows = rows.push(rate_row(asset.frame_rate, None));
@@ -305,10 +300,12 @@ pub(crate) fn asset_rows<'a>(
 
 /// Color space, alpha and input view of an asset (every layer made from it
 /// follows them), with `note` under the color space. `float`: the footage
-/// decodes as float pixels.
+/// decodes as float pixels; `data`: it is a data pass. The view is not
+/// offered for footage that comes in as Non-Color, which ignores it.
 fn input_color_rows<'a>(
 	color: InputColor,
 	float: bool,
+	data: bool,
 	note: Option<&'static str>,
 	view_unavailable: Option<String>,
 ) -> Element<'a, InspectorMessage> {
@@ -341,6 +338,9 @@ fn input_color_rows<'a>(
 		))
 		.into(),
 	));
+	if color.resolve(float, data).0 == InputColorSpace::NonColor {
+		return rows.into();
+	}
 	let views: Vec<InputViewChoice> = std::iter::once(InputViewChoice(None))
 		.chain(
 			ViewTransform::ALL

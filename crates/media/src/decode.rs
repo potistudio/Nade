@@ -47,6 +47,44 @@ pub(crate) fn still_dimensions(path: &Path) -> Result<(u32, u32)> {
 	image::image_dimensions(path).with_context(|| format!("reading image header of {}", path.display()))
 }
 
+/// Whether the still at `path` decodes as float pixels (OpenEXR, a float
+/// TIFF or Radiance HDR), which is what Auto color and alpha go by. Reads
+/// the file's header once for each version of the file.
+pub fn decodes_as_float(path: &Path) -> bool {
+	use std::collections::HashMap;
+	use std::sync::{LazyLock, Mutex};
+	type Seen = (Option<std::time::SystemTime>, u64);
+	static SEEN: LazyLock<Mutex<HashMap<std::path::PathBuf, (Seen, bool)>>> = LazyLock::new(Default::default);
+
+	if is_exr(path) {
+		return true;
+	}
+	let Ok(metadata) = std::fs::metadata(path) else {
+		return false;
+	};
+	let stamp = (metadata.modified().ok(), metadata.len());
+	if let Some((seen, float)) = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path)
+		&& *seen == stamp
+	{
+		return *float;
+	}
+	let float = image::ImageReader::open(path)
+		.and_then(|reader| reader.with_guessed_format())
+		.ok()
+		.and_then(|reader| reader.into_decoder().ok())
+		.is_some_and(|decoder| {
+			use image::ImageDecoder;
+			matches!(
+				decoder.color_type(),
+				image::ColorType::Rgb32F | image::ColorType::Rgba32F
+			)
+		});
+	SEEN.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner())
+		.insert(path.to_path_buf(), (stamp, float));
+	float
+}
+
 pub(crate) fn is_exr(path: &Path) -> bool {
 	path.extension()
 		.is_some_and(|extension| extension.eq_ignore_ascii_case("exr"))
@@ -94,5 +132,23 @@ mod tests {
 		// 保存されたまま（乗算は読み込みの解釈で）
 		assert_eq!(image.get_pixel(0, 0).0, [200, 100, 0, 128]);
 		assert!(decode_still(&dir.join("missing.png"), None).is_err());
+	}
+
+	#[test]
+	fn float_tiffs_count_as_float_footage() {
+		let dir = std::env::temp_dir().join(format!("nade-media-float-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let tiff = dir.join("light.tif");
+		image::Rgb32FImage::from_pixel(2, 2, image::Rgb([2.0, 0.5, 0.0]))
+			.save(&tiff)
+			.unwrap();
+		assert!(matches!(decode_still(&tiff, None).unwrap(), Picture::Linear(_)));
+		assert!(decodes_as_float(&tiff));
+		let png = dir.join("plain.png");
+		image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]))
+			.save(&png)
+			.unwrap();
+		assert!(!decodes_as_float(&png));
+		assert!(decodes_as_float(Path::new("never.exr")));
 	}
 }

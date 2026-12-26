@@ -26,6 +26,9 @@ pub struct LayerTarget<'a> {
 	pub input_view_unavailable: Option<String>,
 	/// The footage of a media layer's asset was not found on disk.
 	pub footage_offline: bool,
+	/// The layer's footage decodes as float pixels (see
+	/// `nade_media::decodes_as_float`), which decides what Auto means.
+	pub footage_float: bool,
 	/// Rate set on a media layer's asset for its image sequence (`None`:
 	/// the composition's).
 	pub frame_rate: Option<f32>,
@@ -108,4 +111,6 @@ pub struct AssetTarget<'a> {
 	/// Why the asset's input view cannot be shown (the footage comes in
 	/// without it), if it cannot.
 	pub input_view_unavailable: Option<String>,
+	/// The footage decodes as float pixels, which decides what Auto means.
+	pub float: bool,
 }

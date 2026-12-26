@@ -3424,6 +3424,7 @@ impl App {
 					.color
 					.view
 					.and_then(|view| nade_color::unavailable_reason(view.transform)),
+				float: asset.source_path.as_deref().is_some_and(nade_media::decodes_as_float),
 			});
 		}
 		match self.project_pane.selected_id {
@@ -3475,6 +3476,10 @@ impl App {
 						.view
 						.and_then(|view| nade_color::unavailable_reason(view.transform)),
 					footage_offline: media_asset.is_some_and(|asset| asset.offline),
+					footage_float: obj
+						.content()
+						.as_media()
+						.is_some_and(|source| nade_media::decodes_as_float(&source.path)),
 					frame_rate: media_asset.and_then(|asset| asset.frame_rate),
 					text_selection: self.inline_text_selection(instance),
 				})

@@ -23,7 +23,7 @@ mod tools;
 mod video;
 
 pub use cache::{MediaCache, mip_level};
-pub use decode::decode_still;
+pub use decode::{decode_still, decodes_as_float};
 pub use exr::passes as exr_passes;
 pub use picture::{LinearImage, Picture};
 pub use probe::{is_still_image, probe};
