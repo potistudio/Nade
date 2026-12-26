@@ -24,6 +24,9 @@ pub struct MediaInfo {
 	/// are (opaque, in a common YUV format).
 	#[serde(default)]
 	pub yuv: Option<YuvFormat>,
+	/// The video is HEVC (H.265).
+	#[serde(default)]
+	pub hevc: bool,
 }
 
 /// How the planes of a YUV video are stored.

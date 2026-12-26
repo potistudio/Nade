@@ -1246,8 +1246,7 @@ mod tests {
 			fps: has_video.then_some(24.0),
 			has_video,
 			has_audio: true,
-			opaque: false,
-			yuv: None,
+			..Default::default()
 		};
 		let layer = project
 			.composition_mut(&comp)
@@ -1293,8 +1292,7 @@ mod tests {
 			fps: Some(24.0),
 			has_video: true,
 			has_audio: false,
-			opaque: false,
-			yuv: None,
+			..Default::default()
 		};
 		project.asset_mut(asset).unwrap().media_info = Some(info(64, 10.0));
 		let media = |path: &str| MediaSource {

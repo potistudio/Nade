@@ -172,6 +172,11 @@ impl MediaCache {
 				..format
 			},
 		});
+		// ハードウェアで明らかに軽くなるのは、どの GPU も扱える 4:2:0 10 ビットの HEVC
+		let hardware = info.hevc
+			&& info
+				.yuv
+				.is_some_and(|format| format.chroma == Chroma::C420 && format.depth == 10);
 		let renders = self.renders;
 		let decoder = || {
 			let revision = crate::revision::note_read(path);
@@ -181,7 +186,8 @@ impl MediaCache {
 				info.duration,
 				level_size(info.width, info.height, level),
 			)
-			.with_yuv(yuv);
+			.with_yuv(yuv)
+			.with_hardware(hardware);
 			(decoder, revision)
 		};
 		let slot = self.videos.entry((path.to_path_buf(), key)).or_insert_with(|| {

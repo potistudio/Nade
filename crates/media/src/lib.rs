@@ -14,6 +14,7 @@ mod cache;
 mod decode;
 mod exr;
 mod frames;
+mod hardware;
 mod interpret;
 mod picture;
 mod probe;

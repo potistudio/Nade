@@ -46,9 +46,9 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
 			String::from_utf8_lossy(&output.stderr).trim()
 		);
 	}
-	let (mut info, codec) = parse_compact(&String::from_utf8_lossy(&output.stdout))?;
+	let mut info = parse_compact(&String::from_utf8_lossy(&output.stdout))?;
 	// HEVC のアルファは別レイヤーに入り、ストリームの画素形式には現れないことがある
-	if info.opaque && codec.as_deref() == Some("hevc") {
+	if info.opaque && info.hevc {
 		info.opaque = decodes_opaque(path);
 		info.yuv = info.yuv.filter(|_| info.opaque);
 	}
@@ -126,10 +126,9 @@ fn yuv_format(format: &str, matrix: Option<&str>, range: Option<&str>) -> Option
 	})
 }
 
-/// Parse `ffprobe -of compact` output: the facts and the video's codec.
-fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
+/// Parse `ffprobe -of compact` output.
+fn parse_compact(output: &str) -> Result<MediaInfo> {
 	let mut info = MediaInfo::default();
-	let mut codec = None;
 	let mut stream_duration: Option<f32> = None;
 	let mut format_duration: Option<f32> = None;
 
@@ -154,7 +153,7 @@ fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
 					info.yuv = get("pix_fmt")
 						.filter(|_| info.opaque)
 						.and_then(|format| yuv_format(format, get("color_space"), get("color_range")));
-					codec = get("codec_name").map(str::to_owned);
+					info.hevc = get("codec_name") == Some("hevc");
 					stream_duration = get("duration").and_then(|value| value.parse().ok());
 				}
 				Some("audio") => {
@@ -180,7 +179,7 @@ fn parse_compact(output: &str) -> Result<(MediaInfo, Option<String>)> {
 		// 長さの分からない映像（単一フレームの動画等）は静止画として扱う
 		info.fps = None;
 	}
-	Ok((info, codec))
+	Ok(info)
 }
 
 /// `30000/1001` → 29.97
@@ -197,8 +196,8 @@ mod tests {
 
 	#[test]
 	fn parses_video_with_audio() {
-		let (info, codec) = parse_compact(
-			"stream|codec_type=video|codec_name=h264|pix_fmt=yuv420p|width=1280|height=720|avg_frame_rate=30000/1001|duration=10.010000|disposition:attached_pic=0\n\
+		let info = parse_compact(
+			"stream|codec_type=video|codec_name=hevc|pix_fmt=yuv420p|width=1280|height=720|avg_frame_rate=30000/1001|duration=10.010000|disposition:attached_pic=0\n\
 			 stream|codec_type=audio|width=N/A|height=N/A|avg_frame_rate=0/0|duration=10.050000|disposition:attached_pic=0\n\
 			 format|duration=10.050000\n",
 		)
@@ -208,12 +207,12 @@ mod tests {
 		assert!((info.fps.unwrap() - 29.97).abs() < 0.01);
 		assert!((info.duration.unwrap() - 10.01).abs() < 1e-4);
 		assert!(info.opaque);
-		assert_eq!(codec.as_deref(), Some("h264"));
+		assert!(info.hevc);
 	}
 
 	#[test]
 	fn ignores_cover_art_in_audio_files() {
-		let (info, _) = parse_compact(
+		let info = parse_compact(
 			"stream|codec_type=audio|duration=180.5|disposition:attached_pic=0\n\
 			 stream|codec_type=video|width=600|height=600|avg_frame_rate=0/0|duration=N/A|disposition:attached_pic=1\n\
 			 format|duration=180.500000\n",
