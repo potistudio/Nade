@@ -52,9 +52,9 @@ pub(crate) fn note_read(path: &Path) -> u64 {
 }
 
 /// Looks at the given files again and gives each one that changed since it
-/// was read a new revision. Returns whether any did. Files never read are
+/// was read a new revision. Returns those that did. Files never read are
 /// skipped: nothing holds them.
-pub fn refresh<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+pub fn refresh<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
 	let known: Vec<(PathBuf, Stamp)> = {
 		let files = FILES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
 		paths
@@ -71,39 +71,39 @@ pub fn refresh<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
 		})
 		.collect();
 	if changed.is_empty() {
-		return false;
+		return Vec::new();
 	}
 	let mut files = FILES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-	for (path, now) in changed {
-		if let Some(state) = files.get_mut(&path) {
-			state.stamp = now;
+	for (path, now) in &changed {
+		if let Some(state) = files.get_mut(path) {
+			state.stamp = *now;
 			state.revision += 1;
 		}
 	}
-	true
+	changed.into_iter().map(|(path, _)| path).collect()
 }
 
 /// Gives each of the given files that was read a new revision, changed
 /// or not: for files seen being written, whose modification time and size
 /// may look the same afterwards (a coarse clock, a frame written again at
-/// the same size). Returns whether any was read.
-pub fn renew<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+/// the same size). Returns those that were read.
+pub fn renew<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
 	let paths: Vec<&Path> = paths.into_iter().collect();
 	let now: Vec<Stamp> = paths.iter().map(|path| stamp(path)).collect();
 	let mut files = FILES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-	let mut renewed = false;
+	let mut renewed = Vec::new();
 	for (path, now) in paths.into_iter().zip(now) {
 		if let Some(state) = files.get_mut(path) {
 			state.stamp = now;
 			state.revision += 1;
-			renewed = true;
+			renewed.push(path.to_path_buf());
 		}
 	}
 	renewed
 }
 
 /// [`refresh`] for every file read so far.
-pub fn refresh_all() -> bool {
+pub fn refresh_all() -> Vec<PathBuf> {
 	let paths: Vec<PathBuf> = {
 		let files = FILES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
 		files.keys().cloned().collect()
@@ -139,12 +139,12 @@ mod tests {
 		// 他のテストの reload_all でも進むので、進んだことだけを見る
 		let read = note_read(&path);
 		assert!(revision(&path) >= read);
-		assert!(!refresh([path.as_path()]), "nothing changed yet");
+		assert!(refresh([path.as_path()]).is_empty(), "nothing changed yet");
 
 		std::fs::write(&path, b"longer").unwrap();
-		refresh([path.as_path()]);
+		assert_eq!(refresh([path.as_path()]), vec![path.clone()]);
 		assert!(revision(&path) > read);
-		assert!(!refresh([path.as_path()]), "the change is noted once");
+		assert!(refresh([path.as_path()]).is_empty(), "the change is noted once");
 	}
 
 	#[test]
@@ -158,7 +158,7 @@ mod tests {
 	#[test]
 	fn unread_files_are_not_tracked() {
 		let path = file("unread");
-		assert!(!refresh([path.as_path()]));
+		assert!(refresh([path.as_path()]).is_empty());
 		assert_eq!(revision(&path), 0);
 	}
 
@@ -175,10 +175,10 @@ mod tests {
 			.unwrap()
 			.set_modified(modified)
 			.unwrap();
-		assert!(!refresh([path.as_path()]), "looks unchanged");
-		assert!(renew([path.as_path()]));
+		assert!(refresh([path.as_path()]).is_empty(), "looks unchanged");
+		assert_eq!(renew([path.as_path()]), vec![path.clone()]);
 		assert!(revision(&path) > read);
-		assert!(!renew([file("never-read").as_path()]));
+		assert!(renew([file("never-read").as_path()]).is_empty());
 	}
 
 	#[test]

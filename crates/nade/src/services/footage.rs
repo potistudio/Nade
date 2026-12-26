@@ -229,6 +229,8 @@ pub struct Rescanned {
 	pub sequences: Vec<(AssetId, ImageSequence)>,
 	/// 調べたアセットごとの、調べた置き場所と、そこに素材が無いか
 	pub offline: Vec<(AssetId, Location, bool)>,
+	/// 書き直されたかもしれない素材を読み直した結果（大きさ・長さ・パス）
+	pub reread: Vec<(AssetId, Footage)>,
 	/// 見直しを頼んだときのプロジェクト（開き直す前の結果は当てない）
 	pub generation: u64,
 	/// 頼んだ順の番号（追い越された古い結果は当てない）
@@ -238,33 +240,55 @@ pub struct Rescanned {
 /// `scope` のファイルと、その中に入る `footage` の置き場所を調べ直す。
 /// ディスクを読むので UI スレッドの外で呼ぶ
 pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
-	let files_changed = match scope {
-		// 書き込みを見たファイルは、時刻と大きさが同じに見えても読み直す
-		Rescan::Paths(paths) => nade_media::renew(paths.iter().map(PathBuf::as_path)),
-		Rescan::Everything => nade_media::refresh_all(),
+	// 書き直されたかもしれないファイル（`everything`: どれも）
+	let (files_changed, written, everything) = match scope {
+		// 書き込みを見たファイルは、時刻と大きさが同じに見えても読み直す。まだ読んでいない
+		// ファイル（新しいフレーム）も、素材の事実を読み直すきっかけになる
+		Rescan::Paths(paths) => {
+			let renewed = nade_media::renew(paths.iter().map(PathBuf::as_path));
+			(!renewed.is_empty(), paths.clone(), false)
+		}
+		Rescan::Everything => {
+			let changed = nade_media::refresh_all();
+			(!changed.is_empty(), changed, false)
+		}
 		Rescan::Reload => {
 			nade_media::reload_all();
-			true
+			(true, Vec::new(), true)
 		}
+	};
+	let written_in = |folder: &Path| {
+		everything
+			|| written
+				.iter()
+				.any(|path| path.parent() == Some(folder) || path == folder)
 	};
 	let mut found = Rescanned {
 		files_changed,
 		..Rescanned::default()
 	};
+	let mut reread = |asset: AssetId, source: ImportSource| match probe(&source) {
+		Ok(footage) => found.reread.push((asset, footage)),
+		// 書いている途中のファイルは、書き終えたときにもう一度知らせが来る
+		Err(error) => tracing::debug!("footage: cannot read {} again yet: {error:#}", source.display_name()),
+	};
+	let mut offline = Vec::new();
+	let mut sequences = Vec::new();
 	for (asset, location) in footage {
 		match location {
 			// ファイル 1 つなら調べるのは安いので毎回すべて
 			Location::File(path) => {
 				let absent = !path.exists();
-				found.offline.push((asset, Location::File(path), absent));
+				if !absent && (everything || written.contains(&path)) {
+					reread(asset, ImportSource::File(path.clone()));
+				}
+				offline.push((asset, Location::File(path), absent));
 			}
 			Location::Sequence(sequence) => {
 				// 書き込みのあったフォルダの連番だけ
 				let in_scope = match scope {
 					// フォルダそのものが現れた・消えたときも
-					Rescan::Paths(paths) => paths
-						.iter()
-						.any(|path| path.parent() == Some(sequence.directory.as_path()) || *path == sequence.directory),
+					Rescan::Paths(_) => written_in(&sequence.directory),
 					Rescan::Everything | Rescan::Reload => true,
 				};
 				if !in_scope {
@@ -272,13 +296,14 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 				}
 				let absent = match nade_media::frames_on_disk(&sequence) {
 					Ok(frames) if frames.found => {
-						found.sequences.push((
-							asset,
-							ImageSequence {
-								missing: frames.missing,
-								..sequence.clone()
-							},
-						));
+						let on_disk = ImageSequence {
+							missing: frames.missing,
+							..sequence.clone()
+						};
+						if written_in(&sequence.directory) {
+							reread(asset, ImportSource::Sequence(on_disk.clone()));
+						}
+						sequences.push((asset, on_disk));
 						false
 					}
 					Ok(_) => true,
@@ -289,10 +314,12 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 						true
 					}
 				};
-				found.offline.push((asset, Location::Sequence(sequence), absent));
+				offline.push((asset, Location::Sequence(sequence), absent));
 			}
 		}
 	}
+	found.offline = offline;
+	found.sequences = sequences;
 	found
 }
 
@@ -584,6 +611,41 @@ mod tests {
 		assert_eq!(settle(&mut watches).1, vec![folder.clone()]);
 		std::fs::write(folder.join("f_002.png"), b"frame").unwrap();
 		assert!(settle(&mut watches).0.contains(&folder.join("f_002.png")));
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn footage_written_again_is_read_again() {
+		let root = std::env::temp_dir().join(format!("nade-reread-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let (still, frames) = (root.join("still.png"), root.join("frames"));
+		png(&still, 4);
+		png(&frames.join("f_001.png"), 4);
+		png(&frames.join("f_003.png"), 4);
+		let (a, b) = (AssetId::new(1), AssetId::new(2));
+		let footage = || {
+			vec![
+				(a, Location::File(still.clone())),
+				(b, Location::Sequence(sequence(frames.clone()))),
+			]
+		};
+		let widths = |found: &Rescanned| -> Vec<(AssetId, u32)> {
+			found
+				.reread
+				.iter()
+				.map(|(id, footage)| (*id, footage.info.width))
+				.collect()
+		};
+
+		// 書き込みの無いフォルダのものは読み直さない
+		let found = rescan(&Rescan::Paths(vec![root.join("elsewhere.png")]), footage());
+		assert!(found.reread.is_empty());
+
+		png(&still, 8);
+		png(&frames.join("f_001.png"), 16);
+		let found = rescan(&Rescan::Paths(vec![still.clone(), frames.join("f_001.png")]), footage());
+		assert_eq!(widths(&found), vec![(a, 8), (b, 16)]);
+		assert_eq!(widths(&rescan(&Rescan::Reload, footage())), vec![(a, 8), (b, 16)]);
 		let _ = std::fs::remove_dir_all(&root);
 	}
 

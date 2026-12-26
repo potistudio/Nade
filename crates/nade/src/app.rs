@@ -3697,6 +3697,21 @@ impl App {
 				.apply_to_steps(|step| step.set_sequence_missing(asset, &sequence));
 			changed |= self.project.set_sequence_missing(asset, &sequence);
 		}
+		// 描き直された素材の大きさ・長さ・パスを、素材とレイヤーに当てる（取り消し先にも）
+		let mut reshaped = false;
+		for (asset, footage) in found.reread {
+			if !fresh.contains(&asset) {
+				continue;
+			}
+			self.history.apply_to_steps(|step| step.reread_footage(asset, &footage));
+			reshaped |= self.project.reread_footage(asset, &footage);
+		}
+		if reshaped {
+			self.forget_vanished_pass();
+			// 短くなった素材のレイヤーは切り詰められている
+			self.rebuild_timeline();
+			changed = true;
+		}
 		if changed {
 			self.request_preview_refresh();
 		}
