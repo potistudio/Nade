@@ -67,7 +67,7 @@ impl VideoDecoder {
 
 	/// Frame index shown at `time` seconds into the footage.
 	pub fn frame_index(&self, time: f32) -> i64 {
-		let index = (f64::from(time.max(0.0)) * f64::from(self.fps) + 1e-3).floor() as i64;
+		let index = nade_core::timecode::frame_index(time, self.fps);
 		match self.frame_count {
 			Some(count) => index.min(count - 1),
 			None => index,

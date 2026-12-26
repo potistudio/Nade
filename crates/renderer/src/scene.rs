@@ -296,14 +296,14 @@ fn layer_kind(
 			MediaKind::ImageSequence => {
 				let sequence = source.sequence.clone()?;
 				let fps = source.info.fps.unwrap_or(composition.fps()).max(1.0);
-				let source_time = f64::from(instance.source_time_at(time));
+				let source_time = instance.source_time_at(time);
 				LayerKind::Sequence {
 					sequence,
 					exr_layer: source.exr_layer.clone(),
 					color: library.input_color(source.asset),
 					key: layer_key(composition, instance),
 					// 動画と同じく、境界ちょうどの時刻は次のフレームとみなす
-					index: (source_time * f64::from(fps) + 1e-3).floor() as i64,
+					index: nade_core::timecode::frame_index(source_time, fps),
 					size: source.size(),
 				}
 			}
