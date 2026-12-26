@@ -201,9 +201,10 @@ impl TimelineWidget<'_> {
 		let Some(spans) = self.missing_frames.get(&clip.id) else {
 			return;
 		};
-		// 角丸の外へはみ出さないよう、両端を角の分だけ内側に収める
-		let left = clip_rect.x + CLIP_CORNER_RADIUS * 0.5;
-		let right = clip_rect.x + clip_rect.width - CLIP_CORNER_RADIUS * 0.5;
+		// 角丸の外へはみ出さないよう、両端を角の分だけ内側に収める。見えている範囲の外は描かない
+		let left = (clip_rect.x + CLIP_CORNER_RADIUS * 0.5).max(timeline_rect.x);
+		let right =
+			(clip_rect.x + clip_rect.width - CLIP_CORNER_RADIUS * 0.5).min(timeline_rect.x + timeline_rect.width);
 		for &[start, end] in spans {
 			let x_start = state.time_to_x(start, timeline_rect.x).max(left);
 			let x_end = state.time_to_x(end, timeline_rect.x).min(right);
@@ -223,7 +224,9 @@ impl TimelineWidget<'_> {
 			// 右上がりの斜線を区間の矩形で切り取って引く
 			let hatch = Path::new(|builder| {
 				let (left, right, bottom) = (span.x, span.x + span.width, span.y + span.height);
-				let mut x = left - span.height;
+				// 斜線はクリップの左端に揃える（スクロールで流れないように）
+				let anchor = clip_rect.x;
+				let mut x = anchor + ((left - span.height - anchor) / HATCH_SPACING).floor() * HATCH_SPACING;
 				while x < right {
 					let from = (left - x).max(0.0);
 					let to = (right - x).min(span.height);
