@@ -54,15 +54,56 @@ impl Picture {
 	}
 
 	/// The next mip level: halved in both directions.
+	/// Each pixel is the average light of the block it covers (the blocks
+	/// take every row and column in, an odd last one too); 8-bit footage is
+	/// averaged in linear light, not in its sRGB codes.
 	pub(crate) fn half_size(&self) -> Self {
 		match self {
 			Self::Srgb8(image) => {
-				let (width, height) = ((image.width() / 2).max(1), (image.height() / 2).max(1));
-				Self::Srgb8(image::imageops::resize(image, width, height, image::imageops::Triangle))
+				let table = nade_core::color::srgb8_to_linear_table();
+				let (width, height, light) = halve(image.width(), image.height(), |x, y| {
+					nade_core::color::srgb8_premultiplied_to_linear(table, image.get_pixel(x, y).0)
+				});
+				let bytes = light
+					.into_iter()
+					.flat_map(nade_core::color::linear_premultiplied_to_srgb8)
+					.collect();
+				Self::Srgb8(RgbaImage::from_raw(width, height, bytes).expect("one pixel per block"))
 			}
 			Self::Linear(image) => Self::Linear(image.half_size()),
 		}
 	}
+}
+
+/// The next mip level of a `width` × `height` picture whose light is
+/// `texel`: its size and row-major pixels, each the average of the block of
+/// the source it covers.
+fn halve(width: u32, height: u32, texel: impl Fn(u32, u32) -> [f32; 4] + Sync) -> (u32, u32, Vec<[f32; 4]>) {
+	use rayon::prelude::*;
+	let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
+	let span = |index: u32, count: u32, size: u32| {
+		let (from, to) = (index * size / count, (index + 1) * size / count);
+		from..to.max(from + 1)
+	};
+	let pixels = (0..half_width as usize * half_height as usize)
+		.into_par_iter()
+		.map(|index| {
+			let (x, y) = (index as u32 % half_width, index as u32 / half_width);
+			let (columns, rows) = (span(x, half_width, width), span(y, half_height, height));
+			let count = (columns.len() * rows.len()) as f32;
+			let mut sum = [0.0f32; 4];
+			for sy in rows {
+				for sx in columns.clone() {
+					let value = texel(sx, sy);
+					for channel in 0..4 {
+						sum[channel] += value[channel];
+					}
+				}
+			}
+			sum.map(|value| value / count)
+		})
+		.collect();
+	(half_width, half_height, pixels)
 }
 
 /// Premultiplied scene-linear RGBA in half floats.
@@ -134,23 +175,8 @@ impl LinearImage {
 
 	/// Box filtered half-size image (premultiplied, so edges stay clean).
 	fn half_size(&self) -> Self {
-		let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
-		let mut out = Self::new(width, height);
-		let (max_x, max_y) = (self.width - 1, self.height - 1);
-		for y in 0..height {
-			for x in 0..width {
-				let (sx, sy) = (x * 2, y * 2);
-				let mut sum = [0.0f32; 4];
-				for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-					let texel = self.texel((sx + dx).min(max_x), (sy + dy).min(max_y));
-					for channel in 0..4 {
-						sum[channel] += texel[channel];
-					}
-				}
-				out.put(x, y, sum.map(|value| value / 4.0));
-			}
-		}
-		out
+		let (width, height, pixels) = halve(self.width, self.height, |x, y| self.texel(x, y));
+		Self::from_pixels(width, height, pixels)
 	}
 }
 
@@ -168,6 +194,28 @@ fn to_half(pixel: [f32; 4]) -> [f16; 4] {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mips_average_light_and_keep_odd_edges() {
+		// 白黒の市松は、sRGB の符号の平均 (128) ではなく光の平均 (0.5 → 188) になる
+		let checker = RgbaImage::from_fn(2, 2, |x, y| {
+			let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+			image::Rgba([value, value, value, 255])
+		});
+		let Picture::Srgb8(mip) = Picture::Srgb8(checker).half_size() else {
+			panic!("8-bit stays 8-bit");
+		};
+		assert_eq!(mip.get_pixel(0, 0).0, [188, 188, 188, 255]);
+
+		// 奇数の幅でも最後の列が落ちない
+		let mut image = LinearImage::new(3, 1);
+		for (x, value) in [1.0, 1.0, 4.0].into_iter().enumerate() {
+			image.put(x as u32, 0, [value, 0.0, 0.0, 1.0]);
+		}
+		let mip = Picture::Linear(image).half_size();
+		assert_eq!(mip.dimensions(), (1, 1));
+		assert_eq!(mip.linear_pixel(0, 0), [2.0, 0.0, 0.0, 1.0]);
+	}
 
 	#[test]
 	fn linear_pictures_keep_light_past_one() {
