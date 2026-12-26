@@ -125,6 +125,13 @@ pub fn reload_all() {
 mod tests {
 	use super::*;
 
+	/// Held by tests that a [`reload_all`] in between would upset.
+	static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+	fn alone() -> std::sync::MutexGuard<'static, ()> {
+		ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+	}
+
 	fn file(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("nade-media-revision-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
@@ -135,8 +142,8 @@ mod tests {
 
 	#[test]
 	fn changed_files_get_a_new_revision() {
+		let _alone = alone();
 		let path = file("changed");
-		// 他のテストの reload_all でも進むので、進んだことだけを見る
 		let read = note_read(&path);
 		assert!(revision(&path) >= read);
 		assert!(refresh([path.as_path()]).is_empty(), "nothing changed yet");
@@ -164,6 +171,7 @@ mod tests {
 
 	#[test]
 	fn files_seen_written_are_read_again_even_when_they_look_the_same() {
+		let _alone = alone();
 		let path = file("same");
 		let read = note_read(&path);
 		// 同じ大きさで書き直し、時刻も戻す（時刻の粗いファイルシステム）
@@ -183,6 +191,7 @@ mod tests {
 
 	#[test]
 	fn reloading_renews_every_read_file() {
+		let _alone = alone();
 		let path = file("reload");
 		let read = note_read(&path);
 		reload_all();
