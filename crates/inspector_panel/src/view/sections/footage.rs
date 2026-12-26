@@ -117,7 +117,7 @@ pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>)
 	}
 	if source.kind == MediaKind::ImageSequence {
 		// 連番の再生レートは素材の設定（コンポのまま なら置いたコンポのレート）
-		rows = rows.push(rate_row(frame_rate, source.info.fps));
+		rows = rows.push(rate_row(frame_rate, Some(fps)));
 	} else if let Some(rate) = source.info.fps.filter(|_| source.kind == MediaKind::Video) {
 		rows = rows.push(fact("Rate", format!("{rate:.2} fps")));
 	}
@@ -148,7 +148,7 @@ pub(crate) fn footage_rows<'a>(source: &'a MediaSource, layer: &LayerTarget<'a>)
 const SEQUENCE_RATES: [f32; 11] = [12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0];
 
 /// An entry of the image sequence "Rate" picker: a rate, or the
-/// composition's (`shown`: the rate that is, when known).
+/// composition's (`shown`: the composition's rate, when known).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RateChoice {
 	rate: Option<f32>,
@@ -171,8 +171,9 @@ impl std::fmt::Display for RateChoice {
 }
 
 /// Rate an image sequence plays at: the asset's (After Effects' Assume
-/// This Frame Rate), or the composition's. `shown` is the rate the layer
-/// plays at, for the composition entry.
+/// This Frame Rate), or the composition's. `shown` is the rate of the
+/// layer's composition, for its entry (none for an asset, whose layers may
+/// sit in compositions of different rates).
 fn rate_row<'a>(rate: Option<f32>, shown: Option<f32>) -> Element<'a, InspectorMessage> {
 	let choice = |rate| RateChoice { rate, shown };
 	let mut choices: Vec<RateChoice> = std::iter::once(None)
