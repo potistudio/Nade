@@ -865,6 +865,17 @@ impl Instance {
 			.flatten()
 	}
 
+	/// Keeps the layer within its footage after the footage got shorter: the
+	/// in point and the length are cut to what the footage still holds.
+	pub fn fit_to_source(&mut self) {
+		const MIN: f32 = 1.0 / 240.0;
+		let Some(length) = self.source_length() else {
+			return;
+		};
+		self.source_offset = self.source_offset.clamp(0.0, (length - MIN).max(0.0));
+		self.duration = self.duration.min(length - self.source_offset).max(MIN);
+	}
+
 	/// Alt+[: move the in point to `time`, keeping the out point and the
 	/// footage in place. Returns `false` when nothing would remain.
 	pub fn trim_in(&mut self, time: f32) -> bool {

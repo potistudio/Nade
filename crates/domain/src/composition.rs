@@ -1,7 +1,7 @@
 use nade_core::{Affine, AssetId, CompositionId, ImageSequence, MediaInfo, NodeId, color::ColorView, id::InstanceId};
 
 use crate::asset::Footage;
-use crate::instance::{Instance, InstanceContent, TransformProperty};
+use crate::instance::{Instance, InstanceContent, MediaKind, TransformProperty};
 
 /// Composition is a container that manages multiple instances and controls them over time.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -351,10 +351,12 @@ impl Composition {
 	}
 
 	/// Has every layer made from `asset` play `footage` instead. The layers
-	/// keep their timing; an image sequence keeps the frame rate it plays
-	/// at, and an OpenEXR pass the new file lacks falls back to its default
-	/// one.
+	/// keep their timing as far as the new footage reaches (a shorter one
+	/// cuts them); an image sequence keeps the frame rate it plays at, a
+	/// video file becomes a sound layer when it has no picture (and back),
+	/// and an OpenEXR pass the new file lacks falls back to its default one.
 	pub fn replace_footage(&mut self, asset: AssetId, footage: &Footage) {
+		let composition_fps = self.fps;
 		for instance in &mut self.instances {
 			let InstanceContent::Media(source) = instance.content_mut() else {
 				continue;
@@ -363,9 +365,16 @@ impl Composition {
 				continue;
 			}
 			source.path = footage.path.clone();
+			if matches!(source.kind, MediaKind::Video | MediaKind::Audio) && footage.sequence.is_none() {
+				source.kind = if footage.info.has_video {
+					MediaKind::Video
+				} else {
+					MediaKind::Audio
+				};
+			}
 			source.info = match &footage.sequence {
 				Some(sequence) => {
-					let fps = source.info.fps.unwrap_or(30.0).max(1.0);
+					let fps = source.info.fps.unwrap_or(composition_fps).max(1.0);
 					MediaInfo {
 						width: footage.info.width,
 						height: footage.info.height,
@@ -383,6 +392,7 @@ impl Composition {
 			{
 				source.exr_layer = None;
 			}
+			instance.fit_to_source();
 		}
 	}
 

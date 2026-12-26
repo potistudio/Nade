@@ -624,7 +624,7 @@ impl Default for Project {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::instance::MediaSource;
+	use crate::instance::{MediaKind, MediaSource};
 
 	#[test]
 	fn test_create_project() {
@@ -1121,6 +1121,53 @@ mod tests {
 		before.set_sequence_missing(asset, &other);
 		project.restore(before);
 		assert_eq!(missing(&project), vec![[5, 6]]);
+	}
+
+	/// Shorter footage cuts the layers playing it, and a video file without
+	/// a picture plays as sound.
+	#[test]
+	fn replaced_footage_fits_its_layers() {
+		let mut project = Project::default();
+		let asset = project.import_media("/footage/clip.mp4", None).unwrap();
+		let comp = project.create_composition("Main", 64, 36, 24.0);
+		let info = |duration: f32, has_video: bool| nade_core::MediaInfo {
+			width: if has_video { 64 } else { 0 },
+			height: if has_video { 36 } else { 0 },
+			duration: Some(duration),
+			fps: has_video.then_some(24.0),
+			has_video,
+			has_audio: true,
+		};
+		let layer = project
+			.composition_mut(&comp)
+			.unwrap()
+			.add_instance_at(NodeId::new(0), "clip", 0.0, 10.0);
+		layer.set_content(InstanceContent::Media(MediaSource {
+			asset,
+			kind: MediaKind::Video,
+			path: "/footage/clip.mp4".into(),
+			info: info(10.0, true),
+			sequence: None,
+			exr_layer: None,
+		}));
+		layer.source_offset = 3.0;
+		let layer = layer.id();
+		project.replace_footage(
+			asset,
+			Footage {
+				path: "/footage/voice.mp4".into(),
+				info: info(2.0, false),
+				sequence: None,
+				exr_passes: Vec::new(),
+			},
+		);
+		let instance = project.composition(&comp).unwrap().get(layer).unwrap();
+		assert!(
+			instance.source_offset + instance.duration() <= 2.0 + 1e-4,
+			"within the new footage"
+		);
+		assert!(instance.duration() > 0.0);
+		assert_eq!(instance.content().as_media().unwrap().kind, MediaKind::Audio);
 	}
 
 	#[test]
