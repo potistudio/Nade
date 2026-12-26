@@ -79,14 +79,17 @@ pub fn hue_saturation(surface: &mut Surface, hue: f32, saturation: f32, lightnes
 	let saturation = 1.0 + saturation / 100.0;
 	let lightness = lightness / 100.0;
 	grade(surface, |color| {
-		let [h, s, l] = rgb_to_hsl(color);
+		// HSL は 0..=1 の色のもの。1 を超える光は最も明るいチャンネルで割ってから回し、掛け戻す
+		let peak = color.into_iter().fold(1.0f32, f32::max);
+		let [h, s, l] = rgb_to_hsl(color.map(|c| c / peak));
 		let color = hsl_to_rgb([h + shift, (s * saturation).clamp(0.0, 1.0), l]);
 		color.map(|c| {
-			if lightness >= 0.0 {
+			let c = if lightness >= 0.0 {
 				c + (1.0 - c) * lightness
 			} else {
 				c * (1.0 + lightness)
-			}
+			};
+			c * peak
 		})
 	});
 }
@@ -179,8 +182,11 @@ pub fn vignette(surface: &mut Surface, amount: f32, midpoint: f32, feather: f32)
 		let color = color.map(|c| {
 			if amount >= 0.0 {
 				c * (1.0 - v * amount)
-			} else {
+			} else if c < 1.0 {
 				c + (1.0 - c) * v * -amount
+			} else {
+				// 白より明るい光は暗くしない
+				c
 			}
 		});
 		premultiply(color, alpha)
@@ -217,6 +223,23 @@ mod tests {
 		hue_saturation(&mut surface, 120.0, 0.0, 0.0);
 		let [r, g, b] = rgb(&surface);
 		assert!(r < 0.01 && g > 0.99 && b < 0.01);
+	}
+
+	/// Light past 1 keeps its color: nothing changes at the defaults, and
+	/// the hue still turns.
+	#[test]
+	fn hue_saturation_keeps_light_past_one() {
+		let mut surface = single([4.0, 1.0, 0.5]);
+		hue_saturation(&mut surface, 0.0, 0.0, 0.0);
+		let [r, g, b] = rgb(&surface);
+		assert!(
+			(r - 4.0).abs() < 1e-2 && (g - 1.0).abs() < 1e-2 && (b - 0.5).abs() < 1e-2,
+			"{r} {g} {b}"
+		);
+		let mut surface = single([4.0, 0.0, 0.0]);
+		hue_saturation(&mut surface, 120.0, 0.0, 0.0);
+		let [r, g, b] = rgb(&surface);
+		assert!(r < 0.05 && (g - 4.0).abs() < 1e-2 && b < 0.05, "{r} {g} {b}");
 	}
 
 	#[test]
