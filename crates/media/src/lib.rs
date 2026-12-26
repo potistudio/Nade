@@ -27,7 +27,7 @@ pub use decode::{decode_still, decodes_as_float};
 pub use exr::passes as exr_passes;
 pub use picture::{LinearImage, Picture};
 pub use probe::{is_still_image, probe};
-pub use revision::{refresh, refresh_all, reload_all};
+pub use revision::{refresh, refresh_all, reload_all, renew};
 pub use sequence::{
 	FramesOnDisk, ImportSource, ProbedSource, frames_on_disk, group_imports, probe_source, sequence_of_frame,
 };

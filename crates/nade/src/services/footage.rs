@@ -148,7 +148,8 @@ pub struct Rescanned {
 /// ディスクを読むので UI スレッドの外で呼ぶ
 pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 	let files_changed = match scope {
-		Rescan::Paths(paths) => nade_media::refresh(paths.iter().map(PathBuf::as_path)),
+		// 書き込みを見たファイルは、時刻と大きさが同じに見えても読み直す
+		Rescan::Paths(paths) => nade_media::renew(paths.iter().map(PathBuf::as_path)),
 		Rescan::Everything => nade_media::refresh_all(),
 		Rescan::Reload => {
 			nade_media::reload_all();

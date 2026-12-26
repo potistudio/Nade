@@ -83,6 +83,25 @@ pub fn refresh<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
 	true
 }
 
+/// Gives each of the given files that was read a new revision, changed
+/// or not: for files seen being written, whose modification time and size
+/// may look the same afterwards (a coarse clock, a frame written again at
+/// the same size). Returns whether any was read.
+pub fn renew<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+	let paths: Vec<&Path> = paths.into_iter().collect();
+	let now: Vec<Stamp> = paths.iter().map(|path| stamp(path)).collect();
+	let mut files = FILES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+	let mut renewed = false;
+	for (path, now) in paths.into_iter().zip(now) {
+		if let Some(state) = files.get_mut(path) {
+			state.stamp = now;
+			state.revision += 1;
+			renewed = true;
+		}
+	}
+	renewed
+}
+
 /// [`refresh`] for every file read so far.
 pub fn refresh_all() -> bool {
 	let paths: Vec<PathBuf> = {
@@ -141,6 +160,25 @@ mod tests {
 		let path = file("unread");
 		assert!(!refresh([path.as_path()]));
 		assert_eq!(revision(&path), 0);
+	}
+
+	#[test]
+	fn files_seen_written_are_read_again_even_when_they_look_the_same() {
+		let path = file("same");
+		let read = note_read(&path);
+		// 同じ大きさで書き直し、時刻も戻す（時刻の粗いファイルシステム）
+		let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+		std::fs::write(&path, b"two").unwrap();
+		std::fs::File::options()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.set_modified(modified)
+			.unwrap();
+		assert!(!refresh([path.as_path()]), "looks unchanged");
+		assert!(renew([path.as_path()]));
+		assert!(revision(&path) > read);
+		assert!(!renew([file("never-read").as_path()]));
 	}
 
 	#[test]
