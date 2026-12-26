@@ -5,7 +5,7 @@ use nade_renderer::SceneLibrary;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 #[derive(Default)]
 struct Shared {
@@ -16,9 +16,13 @@ struct Shared {
 }
 
 /// A running export. Poll it from the UI thread.
+///
+/// Dropping it cancels the export and waits for its thread: a process that
+/// ends while the thread still uses the GPU crashes in the driver.
 pub struct ExportTask {
 	path: PathBuf,
 	shared: Arc<Shared>,
+	thread: Option<JoinHandle<()>>,
 }
 
 impl ExportTask {
@@ -51,12 +55,16 @@ impl ExportTask {
 				*slot = Some(result.map_err(|error| format!("{error:#}")));
 			}
 		});
-		if let Err(error) = spawned
-			&& let Ok(mut slot) = shared.result.lock()
-		{
-			*slot = Some(Err(format!("failed to start export: {error}")));
-		}
-		Self { path, shared }
+		let thread = match spawned {
+			Ok(thread) => Some(thread),
+			Err(error) => {
+				if let Ok(mut slot) = shared.result.lock() {
+					*slot = Some(Err(format!("failed to start export: {error}")));
+				}
+				None
+			}
+		};
+		Self { path, shared, thread }
 	}
 
 	pub fn path(&self) -> &std::path::Path {
@@ -83,5 +91,14 @@ impl ExportTask {
 	/// The outcome once the worker has finished.
 	pub fn take_result(&self) -> Option<Result<(), String>> {
 		self.shared.result.lock().ok()?.take()
+	}
+}
+
+impl Drop for ExportTask {
+	fn drop(&mut self) {
+		self.cancel();
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
 	}
 }
