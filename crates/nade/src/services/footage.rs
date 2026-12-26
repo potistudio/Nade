@@ -43,6 +43,87 @@ fn writes(kind: &EventKind) -> bool {
 	}
 }
 
+/// 素材のフォルダと、そのために見張っている場所（無い間は、ある所までさかのぼった親）
+struct Watched {
+	folder: PathBuf,
+	place: Option<PathBuf>,
+}
+
+/// 見張っている場所。まだ無い（消された）フォルダは親を見張り、現れたら見張りを移して
+/// そのフォルダを知らせる
+struct Watches {
+	watcher: notify::RecommendedWatcher,
+	folders: Vec<Watched>,
+	/// 実際のパス（シンボリックリンクを解いたもの）→ 素材が書くパス。
+	/// macOS は実際のパスで知らせてくるので、素材のパスに戻して届ける
+	aliases: Vec<(PathBuf, PathBuf)>,
+	/// 最初の見張りを済ませた
+	started: bool,
+}
+
+impl Watches {
+	fn places(&self) -> BTreeSet<PathBuf> {
+		self.folders
+			.iter()
+			.filter_map(|watched| watched.place.clone())
+			.collect()
+	}
+
+	/// 見張る場所を今のディスクに合わせる。現れたフォルダを返す
+	fn place(&mut self) -> Vec<PathBuf> {
+		let before = self.places();
+		let mut appeared = Vec::new();
+		for watched in &mut self.folders {
+			let target = watched
+				.folder
+				.ancestors()
+				.find(|path| path.is_dir())
+				.map(Path::to_path_buf);
+			if self.started && watched.place != target && target.as_ref() == Some(&watched.folder) {
+				appeared.push(watched.folder.clone());
+			}
+			watched.place = target;
+		}
+		self.started = true;
+		let after = self.places();
+		for old in before.difference(&after) {
+			let _ = self.watcher.unwatch(old);
+		}
+		for new in after.difference(&before) {
+			if let Err(error) = self.watcher.watch(new, RecursiveMode::NonRecursive) {
+				tracing::warn!("footage watch: cannot watch {}: {error}", new.display());
+			}
+			if let Ok(real) = new.canonicalize()
+				&& real != *new
+				&& !self.aliases.iter().any(|(alias, _)| *alias == real)
+			{
+				self.aliases.push((real, new.clone()));
+			}
+		}
+		appeared
+	}
+
+	/// 見張っていた場所が消された（見張りも一緒に消えている）
+	fn forget(&mut self, path: &Path) {
+		if path.is_dir() {
+			return;
+		}
+		for watched in &mut self.folders {
+			if watched.place.as_deref() == Some(path) {
+				watched.place = None;
+			}
+		}
+	}
+}
+
+/// 知らされたパスを、素材が書くパスに戻す
+fn unalias(aliases: &[(PathBuf, PathBuf)], path: PathBuf) -> PathBuf {
+	aliases
+		.iter()
+		.find_map(|(real, alias)| Some(alias.join(path.strip_prefix(real).ok()?)))
+		.unwrap_or(path)
+}
+
 /// `folders` を見張り、書き込まれたファイルを [`Message::FootageChanged`] で届ける
 pub fn watch(folders: &FootageFolders) -> BoxStream<'static, Message> {
 	let folders = folders.0.clone();
@@ -59,18 +140,23 @@ pub fn watch(folders: &FootageFolders) -> BoxStream<'static, Message> {
 				Ok(_) => {}
 				Err(error) => tracing::warn!("footage watch: {error}"),
 			});
-			let mut watcher = match watcher {
+			let watcher = match watcher {
 				Ok(watcher) => watcher,
 				Err(error) => {
 					tracing::warn!("footage watch: cannot watch folders: {error}");
 					return;
 				}
 			};
-			for folder in &folders {
-				if let Err(error) = watcher.watch(folder, RecursiveMode::NonRecursive) {
-					tracing::warn!("footage watch: cannot watch {}: {error}", folder.display());
-				}
-			}
+			let mut watches = Watches {
+				watcher,
+				folders: folders
+					.into_iter()
+					.map(|folder| Watched { folder, place: None })
+					.collect(),
+				aliases: Vec::new(),
+				started: false,
+			};
+			watches.place();
 
 			while let Some(first) = rx.recv().await {
 				let mut paths = BTreeSet::from([first]);
@@ -85,6 +171,12 @@ pub fn watch(folders: &FootageFolders) -> BoxStream<'static, Message> {
 						Ok(None) | Err(_) => break,
 					}
 				}
+				let mut paths: BTreeSet<PathBuf> =
+					paths.into_iter().map(|path| unalias(&watches.aliases, path)).collect();
+				for path in &paths {
+					watches.forget(path);
+				}
+				paths.extend(watches.place());
 				if output
 					.send(Message::FootageChanged(paths.into_iter().collect()))
 					.await
@@ -93,7 +185,6 @@ pub fn watch(folders: &FootageFolders) -> BoxStream<'static, Message> {
 					break;
 				}
 			}
-			drop(watcher);
 		},
 	)
 	.boxed()
@@ -170,9 +261,10 @@ pub fn rescan(scope: &Rescan, footage: Vec<(AssetId, Location)>) -> Rescanned {
 			Location::Sequence(sequence) => {
 				// 書き込みのあったフォルダの連番だけ
 				let in_scope = match scope {
+					// フォルダそのものが現れた・消えたときも
 					Rescan::Paths(paths) => paths
 						.iter()
-						.any(|path| path.parent() == Some(sequence.directory.as_path())),
+						.any(|path| path.parent() == Some(sequence.directory.as_path()) || *path == sequence.directory),
 					Rescan::Everything | Rescan::Reload => true,
 				};
 				if !in_scope {
@@ -427,6 +519,85 @@ mod tests {
 
 	fn sequence(directory: PathBuf) -> ImageSequence {
 		ImageSequence::from_numbers(directory, "f_".into(), ".png".into(), 3, [1, 3]).unwrap()
+	}
+
+	/// A footage folder that is not there yet is watched from its parent;
+	/// once it appears (again, after being removed) it is watched itself and
+	/// told about.
+	#[test]
+	fn folders_that_appear_later_are_watched() {
+		let root = std::env::temp_dir().join(format!("nade-watch-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		std::fs::create_dir_all(&root).unwrap();
+		let folder = root.join("shot").join("render");
+		let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+		let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+			if let Ok(event) = event
+				&& writes(&event.kind)
+			{
+				event.paths.into_iter().for_each(|path| tx.send(path).unwrap());
+			}
+		})
+		.unwrap();
+		let mut watches = Watches {
+			watcher,
+			folders: vec![Watched {
+				folder: folder.clone(),
+				place: None,
+			}],
+			aliases: Vec::new(),
+			started: false,
+		};
+		// 届いた出来事をまとめて見張りに伝え、届いたパスと現れたフォルダを返す
+		let settle = |watches: &mut Watches| {
+			let mut paths = Vec::new();
+			while let Ok(path) = rx.recv_timeout(Duration::from_millis(300)) {
+				paths.push(path);
+			}
+			paths.iter().for_each(|path| watches.forget(path));
+			let appeared = watches.place();
+			(paths, appeared)
+		};
+		assert!(watches.place().is_empty(), "the first look tells nothing");
+		assert_eq!(watches.folders[0].place.as_deref(), Some(root.as_path()));
+
+		std::fs::create_dir(root.join("shot")).unwrap();
+		std::fs::create_dir(&folder).unwrap();
+		// 親の見張りが shot を見つけ、shot の見張りが render を見つける
+		let mut appeared = Vec::new();
+		for _ in 0..3 {
+			appeared.extend(settle(&mut watches).1);
+			if !appeared.is_empty() {
+				break;
+			}
+		}
+		assert_eq!(appeared, vec![folder.clone()]);
+
+		std::fs::write(folder.join("f_001.png"), b"frame").unwrap();
+		let (paths, _) = settle(&mut watches);
+		assert!(paths.contains(&folder.join("f_001.png")), "{paths:?}");
+
+		std::fs::remove_dir_all(&folder).unwrap();
+		settle(&mut watches);
+		assert_eq!(watches.folders[0].place.as_deref(), Some(root.join("shot").as_path()));
+		std::fs::create_dir(&folder).unwrap();
+		assert_eq!(settle(&mut watches).1, vec![folder.clone()]);
+		std::fs::write(folder.join("f_002.png"), b"frame").unwrap();
+		assert!(settle(&mut watches).0.contains(&folder.join("f_002.png")));
+		let _ = std::fs::remove_dir_all(&root);
+	}
+
+	#[test]
+	fn reported_real_paths_turn_back_into_footage_paths() {
+		let aliases = [(PathBuf::from("/private/var/shots"), PathBuf::from("/var/shots"))];
+		assert_eq!(
+			unalias(&aliases, PathBuf::from("/private/var/shots/f_001.png")),
+			PathBuf::from("/var/shots/f_001.png")
+		);
+		assert_eq!(
+			unalias(&aliases, PathBuf::from("/other/f.png")),
+			PathBuf::from("/other/f.png")
+		);
 	}
 
 	/// Everything moved from `old` to `new`: picking one file there finds
