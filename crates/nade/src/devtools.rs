@@ -1,8 +1,10 @@
 //! Debug-only helpers for UI work.
 //!
-//! `NADE_SCREENSHOT=out.png` saves the window as a PNG once the UI settles
-//! (`NADE_SCREENSHOT_DELAY_MS`, default 2500) and quits — handy for PR
-//! screenshots. `NADE_SCREENSHOT_SCENE` stages the UI first, e.g.
+//! `NADE_SCREENSHOT=out.png` saves the interface as a PNG and quits, without
+//! opening a window — handy for PR screenshots. `NADE_SCREENSHOT_SCENE` stages
+//! the UI first (also in a window, without `NADE_SCREENSHOT`), one step after
+//! another. Then `NADE_SCREENSHOT_DELAY_MS` (default 2500) of the app's time
+//! pass, so playback and notifications have moved on. An example of a scene:
 //! `select=Title;workspace=graph;tool=t;time=1.5;loop=1;play=1;menu=2;tab=2:1;addtab=2`
 //! (`tab=AREA:INDEX` clicks a header tab, `addtab=AREA` opens the new-tab menu).
 //! Media can be staged too: `import=/path/clip.mp4;add=1;solid=1;export=/tmp/out.mp4` (`import=a.png|b.png`
@@ -16,19 +18,18 @@
 
 use std::path::PathBuf;
 
-use iced::Task;
-use iced::time::{Duration, Instant};
-use iced::window::Screenshot;
+use iced::time::Duration;
 
+use crate::app::headless::Headless;
 use crate::message::{AppPanelMessage, Message, ShellMessage};
 use crate::workspace::Workspace;
 use nade_viewer_panel::Tool;
 
+/// A picture to take instead of opening a window.
 #[derive(Debug)]
 pub struct Capture {
 	path: PathBuf,
-	due: Instant,
-	requested: bool,
+	delay: Duration,
 }
 
 impl Capture {
@@ -40,38 +41,38 @@ impl Capture {
 			.unwrap_or(2500);
 		Some(Self {
 			path: PathBuf::from(path),
-			due: Instant::now() + Duration::from_millis(delay),
-			requested: false,
+			delay: Duration::from_millis(delay),
 		})
 	}
 
-	pub fn is_pending(&self) -> bool {
-		!self.requested
-	}
-
-	/// Screenshot task once the delay has elapsed (fires only once).
-	pub fn poll(&mut self, now: Instant) -> Option<Task<Message>> {
-		if self.requested || now < self.due {
-			return None;
+	/// Runs the app without a window, stages the scene and saves the picture.
+	/// Returns whether that worked.
+	pub fn run(&self) -> bool {
+		let mut headless = Headless::start(None);
+		// 最初に描くとビューアのデバイスが決まり、以降のプレビューはウィンドウと同じく GPU で描かれる
+		headless.draw();
+		for message in scene_messages() {
+			headless.send(message);
+			headless.finish_export();
 		}
-		self.requested = true;
-		Some(
-			iced::window::latest()
-				.and_then(iced::window::screenshot)
-				.map(Message::DevScreenshot),
-		)
-	}
+		headless.advance(self.delay);
 
-	pub fn save(&self, screenshot: &Screenshot) {
-		let Some(image) =
-			image::RgbaImage::from_raw(screenshot.size.width, screenshot.size.height, screenshot.rgba.to_vec())
-		else {
-			tracing::error!("devtools: screenshot buffer size mismatch");
-			return;
-		};
-		match image.save(&self.path) {
-			Ok(()) => tracing::info!("devtools: saved screenshot to {}", self.path.display()),
-			Err(error) => tracing::error!("devtools: failed to save screenshot: {error}"),
+		let (size, pixels) = headless.draw();
+		match image::save_buffer(
+			&self.path,
+			&pixels,
+			size.width,
+			size.height,
+			image::ExtendedColorType::Rgba8,
+		) {
+			Ok(()) => {
+				tracing::info!("devtools: saved screenshot to {}", self.path.display());
+				true
+			}
+			Err(error) => {
+				tracing::error!("devtools: failed to save screenshot: {error}");
+				false
+			}
 		}
 	}
 }

@@ -3025,6 +3025,7 @@ dependencies = [
  "bytes",
  "crossbeam-channel",
  "iced",
+ "iced_runtime",
  "iced_wgpu",
  "image",
  "muda",

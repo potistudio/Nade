@@ -167,9 +167,6 @@ pub enum Message {
 	/// インライン編集へ貼り付けるクリップボードの内容
 	InlineTextPaste(Option<String>),
 	Menu(MenuMessage),
-	/// デバッグ用スクリーンショットの取得結果
-	#[cfg(debug_assertions)]
-	DevScreenshot(iced::window::Screenshot),
 	/// デバッグ用: プローブせずに取り込み中の行だけを出す
 	#[cfg(debug_assertions)]
 	DevStageImport(PathBuf),

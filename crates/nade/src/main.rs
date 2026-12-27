@@ -27,6 +27,7 @@ const DEFAULT_LOG_FILTER: &str = "Nade=info,nade=info,nade_audio=info,nade_encod
 
 const INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter/Inter_regular.otf");
 const JETBRAINS_MONO_FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf");
+const DEFAULT_FONT: iced::Font = iced::Font::with_name("Inter");
 
 /// Window icon (PNG). Embedded so that the binary does not depend on the
 /// build machine's source tree at run time.
@@ -53,6 +54,15 @@ fn main() -> iced::Result {
 	// Enable logging with a default filter. (The filter will be switched by build profile.)
 	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
 	tracing_subscriber::fmt().with_env_filter(filter).init();
+
+	// Save a picture of the interface instead of opening a window.
+	#[cfg(debug_assertions)]
+	if let Some(capture) = devtools::Capture::from_env() {
+		if !capture.run() {
+			std::process::exit(1);
+		}
+		return Ok(());
+	}
 
 	// Observe scroll phases without consuming native input events.
 	platform::install_scroll_observer();
@@ -81,7 +91,7 @@ fn main() -> iced::Result {
 		.theme(nade_constants::style::app_theme())
 		.font(INTER_FONT)
 		.font(JETBRAINS_MONO_FONT)
-		.default_font(iced::Font::with_name("Inter"))
+		.default_font(DEFAULT_FONT)
 		.title("Nade")
 		.window(window_settings)
 		// CloseRequested をアプリ側で受け取り、バックグラウンドスレッドを

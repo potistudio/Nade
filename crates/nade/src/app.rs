@@ -3,6 +3,8 @@
 //! NadeのメインUIアプリケーション実装です。
 
 mod events;
+#[cfg(any(test, debug_assertions))]
+pub(crate) mod headless;
 mod helpers;
 mod inspector;
 mod state;
@@ -50,6 +52,7 @@ use crate::panel_content::PanelContent;
 use crate::panels;
 use crate::services::export::ExportTask;
 use crate::services::footage::Rescan;
+use crate::services::host::Host;
 use crate::services::render_service::{RenderConnection, build_render_stream};
 use crate::services::render_worker::{RenderJob, RenderWorker};
 use crate::shell::menu::{self, Entry, MenuKind, OpenMenu};
@@ -63,6 +66,9 @@ const MAX_EXPOSURE_STOPS: f32 = 16.0;
 
 /// Main application state managing the UI, rendering, and project data
 pub(super) struct App {
+	/// 時刻・ファイルダイアログ・音声・メニューバー（ウィンドウなしで動かすときは代わりのもの）
+	host: Host,
+
 	/// Project data (assets, metadata, etc.)
 	project: Project,
 
@@ -111,6 +117,8 @@ pub(super) struct App {
 
 	/// ワーカーが埋まっていて捨てたレンダリング要求があるか（完了時に描き直す）
 	render_dirty: bool,
+	/// 頼んでまだ届いていないフレームの数
+	frames_pending: usize,
 	/// 直近の再生ティック時刻（実時間で再生を進めるため）
 	last_play_tick: Option<Instant>,
 	/// タイムライン上でドラッグ中のキー
@@ -167,14 +175,22 @@ pub(super) struct App {
 	audio_started: Option<(Instant, f32)>,
 	/// 最後にシークした時刻。音声を立ち上げ直すまで映像をこの位置で止める。
 	audio_seek_at: Option<Instant>,
-	/// デバッグ用スクリーンショット（`NADE_SCREENSHOT`）
-	#[cfg(debug_assertions)]
-	capture: Option<crate::devtools::Capture>,
 }
 
 //==== Iced API ================================================================
 impl App {
 	pub(super) fn new() -> (Self, Task<Message>) {
+		let (app, task) = Self::with_host(Host::desktop());
+		// `NADE_SCREENSHOT_SCENE` で指定された UI 状態を再現する
+		#[cfg(debug_assertions)]
+		let task = task.chain(Task::batch(
+			crate::devtools::scene_messages().into_iter().map(Task::done),
+		));
+		(app, task)
+	}
+
+	fn with_host(host: Host) -> (Self, Task<Message>) {
+		let now = host.clock.now();
 		let (project, main_comp, assets_folder) = Self::create_sample_project();
 		let mut project_pane = ProjectPaneState::default();
 		project_pane.expanded_ids.insert(main_comp);
@@ -191,6 +207,7 @@ impl App {
 
 		let project_for_history = project.snapshot();
 		let mut app = Self {
+			host,
 			project,
 			current_model: Model::default(),
 			timeline: TimelinePanelState::default(),
@@ -204,10 +221,11 @@ impl App {
 			render_shutdown_tx: Some(shutdown_tx),
 			render_shutdown_rx: Arc::new(std::sync::Mutex::new(shutdown_rx)),
 			render_dirty: false,
+			frames_pending: 0,
 			last_play_tick: None,
 			key_drag: None,
 			frame_count: 0,
-			fps_update_time: Instant::now(),
+			fps_update_time: now,
 			render_fps: 0.0,
 			tool: Tool::default(),
 			tool_pill: pill_animation(Tool::default().index()),
@@ -215,8 +233,8 @@ impl App {
 			loop_playback: true,
 			toast: None,
 			menu: None,
-			now: Instant::now(),
-			started: Instant::now(),
+			now,
+			started: now,
 			window_size,
 			viewer: ViewerState::default(),
 			inspector_ui: nade_inspector_panel::InspectorUi::default(),
@@ -237,8 +255,6 @@ impl App {
 			audio: nade_audio::AudioPreview::new(),
 			audio_started: None,
 			audio_seek_at: None,
-			#[cfg(debug_assertions)]
-			capture: crate::devtools::Capture::from_env(),
 		};
 
 		app.open_composition(main_comp);
@@ -251,16 +267,7 @@ impl App {
 			.and_then(iced::window::size)
 			.map(Message::WindowResized);
 
-		#[cfg(debug_assertions)]
-		let initial_size = initial_size.chain(app.dev_scene());
-
 		(app, initial_size)
-	}
-
-	/// `NADE_SCREENSHOT_SCENE` で指定された UI 状態を再現する
-	#[cfg(debug_assertions)]
-	fn dev_scene(&self) -> Task<Message> {
-		Task::batch(crate::devtools::scene_messages().into_iter().map(Task::done))
 	}
 
 	/// The selection of the composition or layer called `name`.
@@ -435,18 +442,20 @@ impl App {
 
 		let submitted = self.render_worker.try_submit(RenderJob { scene });
 		self.render_dirty = !submitted;
+		self.frames_pending += usize::from(submitted);
 		submitted
 	}
 
 	/// バックグラウンドレンダリング完了を処理する
 	fn handle_render_completed(&mut self, frame: FrameData) {
+		self.frames_pending = self.frames_pending.saturating_sub(1);
 		self.apply_core_msg(Msg::FrameRendered(frame));
 		if self.render_dirty && !self.current_model.preview.is_playing {
 			self.request_preview_refresh();
 		}
 
 		self.frame_count += 1;
-		let now = Instant::now();
+		let now = self.host.clock.now();
 		let elapsed = now.duration_since(self.fps_update_time).as_secs_f32();
 		if elapsed >= 0.5 {
 			self.render_fps = self.frame_count as f32 / elapsed;
@@ -517,7 +526,7 @@ impl App {
 		self.inspector_ui.on_selection_changed(self.selected_instance());
 		// システムメニューバーは起動完了後（最初の更新）に設置し、以降は有効状態だけ追従
 		#[cfg(target_os = "macos")]
-		if sync_menu || !shell::native_menu::is_installed() {
+		if self.host.native_menu && (sync_menu || !shell::native_menu::is_installed()) {
 			shell::native_menu::sync(|kind| self.menu_entries(kind));
 		}
 		// ドラッグ中の連続した変更は、ボタンを離した時点で 1 ステップにまとめる
@@ -534,7 +543,7 @@ impl App {
 	}
 
 	fn update_inner(&mut self, message: Message) -> Task<Message> {
-		self.now = Instant::now();
+		self.now = self.host.clock.now();
 
 		match message {
 			Message::RenderCompleted(frame) => {
@@ -641,10 +650,6 @@ impl App {
 				if self.toast.as_ref().is_some_and(|toast| !toast.is_active(self.now)) {
 					self.toast = None;
 				}
-				#[cfg(debug_assertions)]
-				if let Some(task) = self.capture.as_mut().and_then(|capture| capture.poll(self.now)) {
-					return task;
-				}
 				if self.panel_system.is_animating() {
 					self.panel_system
 						.update(PanelSystemMessage::<PanelContent, AppPanelMessage>::AnimTick);
@@ -728,14 +733,6 @@ impl App {
 					Task::none()
 				}
 			},
-
-			#[cfg(debug_assertions)]
-			Message::DevScreenshot(screenshot) => {
-				if let Some(capture) = &self.capture {
-					capture.save(&screenshot);
-				}
-				self.update(Message::CloseRequested(iced::window::Id::unique()))
-			}
 
 			Message::ProjectChosen(path) => {
 				if let Some(path) = path {
@@ -902,23 +899,24 @@ impl App {
 				self.add_solid_layer();
 				Task::none()
 			}
-			ShellMessage::ImportMedia => Self::pick_media_file(),
+			ShellMessage::ImportMedia => self.pick_media_file(),
 			ShellMessage::ReplaceFootage => self.pick_replacement(),
 			ShellMessage::ReloadFootage => {
 				self.show_toast(Icon::Import, "Reloading footage".to_string());
 				self.rescan_footage(Rescan::Reload)
 			}
-			ShellMessage::OpenProject => Task::perform(
-				async {
-					rfd::AsyncFileDialog::new()
-						.set_title("Open Project")
-						.add_filter("Nade Project", &["nade"])
-						.pick_file()
-						.await
-						.map(|handle| handle.path().to_path_buf())
-				},
-				Message::ProjectChosen,
-			),
+			ShellMessage::OpenProject => {
+				let dialogs = self.host.dialogs.clone();
+				Task::perform(
+					async move {
+						let dialog = rfd::AsyncFileDialog::new()
+							.set_title("Open Project")
+							.add_filter("Nade Project", &["nade"]);
+						dialogs.pick_file(dialog).await
+					},
+					Message::ProjectChosen,
+				)
+			}
 			ShellMessage::SaveProject if self.project.path().is_some() => {
 				match self.project.save() {
 					Ok(()) => self.show_toast(Icon::Save, format!("Saved “{}”", self.project.name())),
@@ -931,15 +929,14 @@ impl App {
 			}
 			ShellMessage::SaveProject | ShellMessage::SaveProjectAs => {
 				let name = self.project.name().to_string();
+				let dialogs = self.host.dialogs.clone();
 				Task::perform(
 					async move {
-						rfd::AsyncFileDialog::new()
+						let dialog = rfd::AsyncFileDialog::new()
 							.set_title("Save Project")
 							.set_file_name(format!("{name}.nade"))
-							.add_filter("Nade Project", &["nade"])
-							.save_file()
-							.await
-							.map(|handle| handle.path().to_path_buf())
+							.add_filter("Nade Project", &["nade"]);
+						dialogs.save_file(dialog).await
 					},
 					Message::SaveProjectTo,
 				)
@@ -953,16 +950,15 @@ impl App {
 					self.show_toast(Icon::Close, "Open a composition to export");
 					return Task::none();
 				};
+				let dialogs = self.host.dialogs.clone();
 				Task::perform(
 					async move {
-						rfd::AsyncFileDialog::new()
+						let dialog = rfd::AsyncFileDialog::new()
 							.set_title("Export Composition")
 							.set_file_name(format!("{name}.mp4"))
 							.add_filter("MPEG-4 Movie", &["mp4"])
-							.add_filter("QuickTime Movie", &["mov"])
-							.save_file()
-							.await
-							.map(|handle| handle.path().to_path_buf())
+							.add_filter("QuickTime Movie", &["mov"]);
+						dialogs.save_file(dialog).await
 					},
 					Message::ExportTo,
 				)
@@ -1226,7 +1222,7 @@ impl App {
 
 	/// 再生状態に合わせて音声を開始・停止し、シークされたら鳴らし直す
 	fn sync_audio(&mut self) {
-		if !self.current_model.preview.is_playing {
+		if !self.current_model.preview.is_playing || !self.host.sound {
 			if self.audio.is_playing() {
 				self.audio.stop();
 			}
@@ -1296,7 +1292,7 @@ impl App {
 	}
 
 	fn show_toast(&mut self, icon: Icon, text: impl Into<String>) {
-		self.toast = Some(Toast::new(icon, text));
+		self.toast = Some(Toast::new(icon, text, self.host.clock.now()));
 	}
 
 	/// UI アニメーション（パネル・ピル・トースト）が進行中か
@@ -3553,7 +3549,7 @@ impl App {
 		let tasks: Vec<Task<Message>> = requests
 			.into_iter()
 			.map(|request| match request {
-				AssetBrowserRequest::ImportMedia => Self::pick_media_file(),
+				AssetBrowserRequest::ImportMedia => self.pick_media_file(),
 				AssetBrowserRequest::NewFolder => {
 					self.create_asset_folder();
 					Task::none()
@@ -3750,6 +3746,7 @@ impl App {
 		let sequence = asset.kind() == AssetType::ImageSequence;
 		let title = format!("Replace Footage “{}”", asset.name);
 		let generation = self.project_generation;
+		let dialogs = self.host.dialogs.clone();
 		Task::perform(
 			async move {
 				let mut dialog = rfd::AsyncFileDialog::new()
@@ -3759,12 +3756,11 @@ impl App {
 					dialog = dialog.set_directory(start);
 				}
 				// 連番は 1 枚選べば同じフレーム範囲、何枚も選べばそのフレームで読む
-				let handles = if sequence {
-					dialog.pick_files().await.unwrap_or_default()
+				if sequence {
+					dialogs.pick_files(dialog).await
 				} else {
-					dialog.pick_file().await.into_iter().collect()
-				};
-				handles.into_iter().map(|handle| handle.path().to_path_buf()).collect()
+					dialogs.pick_file(dialog).await.into_iter().collect()
+				}
 			},
 			move |picked| Message::ReplacementPicked(generation, id, picked),
 		)
@@ -3855,24 +3851,18 @@ impl App {
 		}
 	}
 
-	fn pick_media_file() -> Task<Message> {
+	fn pick_media_file(&self) -> Task<Message> {
+		let dialogs = self.host.dialogs.clone();
 		Task::perform(
-			async {
-				let Some(handles) = rfd::AsyncFileDialog::new()
-					.set_title("Import Media")
-					.add_filter(
-						"Media",
-						&[
-							"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr", "mov", "mp4", "mkv",
-							"avi", "webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
-						],
-					)
-					.pick_files()
-					.await
-				else {
-					return Vec::new();
-				};
-				handles.into_iter().map(|handle| handle.path().to_path_buf()).collect()
+			async move {
+				let dialog = rfd::AsyncFileDialog::new().set_title("Import Media").add_filter(
+					"Media",
+					&[
+						"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "exr", "mov", "mp4", "mkv", "avi",
+						"webm", "m4v", "mp3", "wav", "flac", "aac", "ogg", "m4a",
+					],
+				);
+				dialogs.pick_files(dialog).await
 			},
 			Message::MediaPicked,
 		)
@@ -4313,6 +4303,11 @@ impl App {
 		}
 	}
 
+	/// Whether something needs time-based updates.
+	fn needs_tick(&self) -> bool {
+		self.current_model.preview.is_playing || self.is_ui_animating() || self.export.is_some()
+	}
+
 	pub(super) fn subscription(&self) -> Subscription<Message> {
 		let render_subscription = Subscription::run_with(
 			RenderConnection(self.render_rx.clone(), self.render_shutdown_rx.clone()),
@@ -4322,10 +4317,7 @@ impl App {
 		let events = iced::event::listen_with(on_window_event);
 
 		// Only subscribe while something needs time-based updates; idle has no timer.
-		let needs_tick = self.current_model.preview.is_playing || self.is_ui_animating() || self.export.is_some();
-		#[cfg(debug_assertions)]
-		let needs_tick = needs_tick || self.capture.as_ref().is_some_and(|capture| capture.is_pending());
-		let tick = if needs_tick {
+		let tick = if self.needs_tick() {
 			iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::Tick)
 		} else {
 			Subscription::none()

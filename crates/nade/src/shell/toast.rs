@@ -22,11 +22,11 @@ pub struct Toast {
 }
 
 impl Toast {
-	pub fn new(icon: Icon, text: impl Into<String>) -> Self {
+	pub fn new(icon: Icon, text: impl Into<String>, shown_at: Instant) -> Self {
 		Self {
 			icon,
 			text: text.into(),
-			shown_at: Instant::now(),
+			shown_at,
 		}
 	}
 

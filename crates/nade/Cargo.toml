@@ -58,6 +58,7 @@ crossbeam-channel = "0.5.17"
 tokio = { version = "1.53.2", features = ["rt", "sync", "time"] }
 bytes = "1.12.1"
 iced_wgpu = "0.14.0"
+iced_runtime = "0.14.0"
 nade_renderer = { path = "../renderer" }
 nade_media.workspace = true
 nade_audio.workspace = true
