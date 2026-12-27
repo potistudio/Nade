@@ -80,6 +80,14 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
+	/// Prepares the answer of the next dialog that has none yet.
+	#[cfg(test)]
+	pub fn answer(&self, files: Answer) {
+		if let Some(answers) = &self.answers {
+			answers.lock().unwrap().push_back(files);
+		}
+	}
+
 	pub async fn pick_file(&self, dialog: rfd::AsyncFileDialog) -> Option<PathBuf> {
 		match self.prepared() {
 			Some(files) => files.into_iter().next(),

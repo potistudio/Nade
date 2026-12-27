@@ -8,6 +8,11 @@
 //! [`App::subscription`] is the one part left out: this does by hand what it
 //! listens to, except watching footage folders.
 
+#[cfg(test)]
+mod input;
+#[cfg(test)]
+mod tests;
+
 use std::sync::Once;
 use std::time::Duration;
 

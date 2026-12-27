@@ -2203,6 +2203,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced_selector"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1442ccc30959cc48b3a624233521ef7f3bc3e06528b6fe306c3a775fbddc4fe"
+dependencies = [
+ "iced_core",
+]
+
+[[package]]
 name = "iced_tiny_skia"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3026,6 +3035,7 @@ dependencies = [
  "crossbeam-channel",
  "iced",
  "iced_runtime",
+ "iced_selector",
  "iced_wgpu",
  "image",
  "muda",
