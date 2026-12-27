@@ -18,11 +18,12 @@ mod workspace;
 use app::App;
 use tracing_subscriber::EnvFilter;
 
+// `Nade` is this crate, named after its binary; the others are the libraries.
 #[cfg(debug_assertions)]
-const DEFAULT_LOG_FILTER: &str = "nade=debug,nade_audio=debug,nade_encoder=debug,nade_engine=debug,nade_media=debug,nade_timeline_panel=debug,nade_typography=debug";
+const DEFAULT_LOG_FILTER: &str = "Nade=debug,nade=debug,nade_audio=debug,nade_encoder=debug,nade_engine=debug,nade_media=debug,nade_timeline_panel=debug,nade_typography=debug";
 
 #[cfg(not(debug_assertions))]
-const DEFAULT_LOG_FILTER: &str = "nade=info,nade_audio=info,nade_encoder=info,nade_engine=info,nade_media=info,nade_timeline_panel=info,nade_typography=info";
+const DEFAULT_LOG_FILTER: &str = "Nade=info,nade=info,nade_audio=info,nade_encoder=info,nade_engine=info,nade_media=info,nade_timeline_panel=info,nade_typography=info";
 
 const INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter/Inter_regular.otf");
 const JETBRAINS_MONO_FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf");
