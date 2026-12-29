@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nade_core::Affine;
+use nade_typography::color_font::MAX_BITMAP_SIDE;
 use nade_typography::{BLACK, LaidOutGlyph, Rect};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, roxmltree};
@@ -18,7 +19,8 @@ use crate::cache::GlyphMaskCache;
 /// Parsed copies kept per glyph (one per set of colors), so a glyph in a few palettes is not
 /// parsed again and again. Glyphs of a cacheable size are not even parsed for every picture.
 const KEPT_TREES: usize = 4;
-/// Heap bytes of a parsed tree per byte of its text, roughly.
+/// Heap bytes of a parsed tree per byte of its text, roughly (embedded images are kept as they
+/// are).
 const TREE_BYTES_PER_BYTE: usize = 10;
 /// Largest document accepted, unpacked.
 const MAX_DOCUMENT_BYTES: u64 = 64 << 20;
@@ -31,6 +33,9 @@ pub(crate) struct SvgDocument {
 	text: String,
 	/// The glyphs' elements, in document order.
 	elements: Vec<GlyphElement>,
+	/// Where the root element takes the text color: after its tag name. `None` when it has a
+	/// `color` of its own.
+	color_at: Option<usize>,
 }
 
 /// An element with an id of the form `glyphN`.
@@ -58,6 +63,8 @@ struct SvgTree {
 pub(crate) struct SvgSource {
 	/// The font's document without its other glyphs.
 	text: String,
+	/// See [`SvgDocument`].
+	color_at: Option<usize>,
 	/// Element id of the glyph.
 	id: String,
 	upem: f32,
@@ -95,6 +102,8 @@ impl SvgSource {
 		entries.dedup();
 		let mut source = Self {
 			text,
+			// Glyphs are only cut out below the root element.
+			color_at: document.color_at,
 			id,
 			upem: f32::from(font.head().ok()?.units_per_em().max(1)),
 			entries,
@@ -117,7 +126,9 @@ impl SvgSource {
 
 	/// Approximate heap bytes, parsed trees included.
 	pub fn bytes(&self) -> usize {
-		self.text.len() * (1 + KEPT_TREES * TREE_BYTES_PER_BYTE)
+		let images = embedded_bytes(&self.text);
+		let tree = (self.text.len() - images) * TREE_BYTES_PER_BYTE + images;
+		self.text.len() + KEPT_TREES * tree
 	}
 
 	/// Em box of the glyph; `None` when the document does not draw it.
@@ -198,18 +209,28 @@ impl SvgSource {
 	}
 
 	fn parse(&self, colors: &EntryColors) -> Option<SvgTree> {
-		let text = replace_colors(&self.text, 0, &mut |entry| {
+		let mut color = |entry: u16| {
 			let index = colors.binary_search_by_key(&entry, |(entry, _)| *entry).ok()?;
 			let [r, g, b, a] = colors[index].1;
 			let byte = |value: f32| (value * 255.0).round() as u8;
 			Some(format!("rgba({}, {}, {}, {a})", byte(r), byte(g), byte(b)))
-		});
+		};
+		let (head, tail) = self.text.split_at(self.color_at.unwrap_or(0));
+		let mut text = replace_colors(head, 0, &mut color);
+		// What `currentColor` stands for, unless an element further down has another `color`.
+		if self.color_at.is_some()
+			&& let Some(foreground) = color(FOREGROUND)
+		{
+			text.push_str(&format!(" color=\"{foreground}\""));
+		}
+		text.push_str(&replace_colors(tail, 0, &mut color));
 		let mut options = usvg::Options {
 			default_size: usvg::Size::from_wh(self.upem, self.upem)?,
 			..usvg::Options::default()
 		};
 		// Fonts are untrusted: a document never reads files.
 		options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+		options.image_href_resolver.resolve_data = embedded_image_resolver();
 		let tree = match usvg::Tree::from_str(&text, &options) {
 			Ok(tree) => tree,
 			Err(error) => {
@@ -261,6 +282,11 @@ impl SvgDocument {
 		let document = roxmltree::Document::parse_with_options(&text, options)
 			.inspect_err(|error| tracing::debug!("Unreadable SVG glyph document: {error}"))
 			.ok()?;
+		let root = document.root_element();
+		let color_at = match root.has_attribute("color") {
+			true => None,
+			false => Some(root.range().start + 1 + tag_name(&text[root.range()])?.len()),
+		};
 		let mut elements = Vec::new();
 		// Index into `elements` by node, and nodes by their id.
 		let mut by_node = HashMap::new();
@@ -278,17 +304,17 @@ impl SvgDocument {
 				continue;
 			}
 			let range = node.range();
-			let tag = text.get(range.start + 1..range.end)?;
-			let end = tag.find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '>'))?;
 			by_node.insert(node.id(), elements.len());
 			elements.push(GlyphElement {
 				id: id.value().to_string(),
-				tag: tag[..end].to_string(),
+				tag: tag_name(text.get(range.clone())?)?.to_string(),
 				range,
 				id_range: id.range(),
 				is_shared: false,
 			});
 		}
+		// Elements referred to from outside of them.
+		let mut targets: Vec<Range<usize>> = Vec::new();
 		// `url(#id)`, `href="#id"`; a color like `#fff` hardly ever is an id, and does no harm.
 		for (at, _) in text.match_indices('#') {
 			let rest = &text[at + 1..];
@@ -298,6 +324,9 @@ impl SvgDocument {
 			let Some(target) = by_id.get(&rest[..end]) else {
 				continue;
 			};
+			if !target.range().contains(&at) {
+				targets.push(target.range());
+			}
 			for node in target.ancestors() {
 				if let Some(index) = by_node.get(&node.id()) {
 					let element: &mut GlyphElement = &mut elements[*index];
@@ -307,7 +336,22 @@ impl SvgDocument {
 		}
 		drop(by_id);
 		drop(document);
-		Some(Self { text, elements })
+		// Whoever refers to an element needs the glyphs inside of it, too. Both lists are in
+		// document order and elements nest, so the target reaching furthest tells.
+		targets.sort_unstable_by_key(|range| range.start);
+		let mut targets = targets.into_iter().peekable();
+		let mut end = 0;
+		for element in &mut elements {
+			while let Some(target) = targets.next_if(|target| target.start <= element.range.start) {
+				end = end.max(target.end);
+			}
+			element.is_shared |= element.range.end <= end;
+		}
+		Some(Self {
+			text,
+			elements,
+			color_at,
+		})
 	}
 
 	/// Approximate heap bytes.
@@ -355,6 +399,39 @@ impl SvgDocument {
 	}
 }
 
+/// Accepts the images a font has to be able to embed, PNG and JPEG, up to [`MAX_BITMAP_SIDE`]
+/// (decoding takes memory by their size, not by that of the file), and SVG.
+fn embedded_image_resolver() -> usvg::ImageHrefDataResolverFn<'static> {
+	let resolve = usvg::ImageHrefResolver::default_data_resolver();
+	Box::new(move |mime, data, options| {
+		let kind = resolve(mime, data, options)?;
+		let is_accepted = match &kind {
+			usvg::ImageKind::PNG(data) | usvg::ImageKind::JPEG(data) => {
+				imagesize::blob_size(data).is_ok_and(|size| size.width.max(size.height) <= MAX_BITMAP_SIDE as usize)
+			}
+			usvg::ImageKind::SVG(_) => true,
+			usvg::ImageKind::GIF(_) | usvg::ImageKind::WEBP(_) => false,
+		};
+		is_accepted.then_some(kind)
+	})
+}
+
+/// Bytes of `text` in base64 encoded images.
+fn embedded_bytes(text: &str) -> usize {
+	text.match_indices(";base64,")
+		.map(|(at, token)| {
+			let data = &text[at + token.len()..];
+			data.find(['"', '\'', ')']).unwrap_or(data.len())
+		})
+		.sum()
+}
+
+/// Name, with its prefix, of the element starting `text`.
+fn tag_name(text: &str) -> Option<&str> {
+	let tag = text.strip_prefix('<')?;
+	Some(&tag[..tag.find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '>'))?])
+}
+
 /// The document's `<svg …>` start tag.
 fn root_tag(text: &str) -> &str {
 	let Some(start) = text.find("<svg") else {
@@ -383,33 +460,44 @@ fn attribute<'t>(tag: &'t str, name: &str) -> Option<&'t str> {
 }
 
 /// `text` with the colors only the font knows written out: `var(--colorN, fallback)` becomes
-/// `color(N)`, and `currentColor` / `context-fill` / `context-stroke` become
-/// `color(FOREGROUND)`. Where `color` has none, the fallback (or the keyword) stays.
+/// `color(N)`, and `context-fill` / `context-stroke` become `color(FOREGROUND)`. Where `color`
+/// has none, the fallback (or the keyword) stays. `currentColor` also asks for the foreground,
+/// but stays for `usvg` to resolve, spelled the way it knows.
 ///
 /// Fallbacks nested deeper than [`MAX_FALLBACK_DEPTH`] (`depth` is that of `text`) become `none`.
 fn replace_colors(text: &str, depth: usize, color: &mut dyn FnMut(u16) -> Option<String>) -> String {
-	const KEYWORDS: [&str; 3] = ["currentColor", "context-fill", "context-stroke"];
 	const VARIABLE: &str = "var(";
+	const CURRENT: &str = "currentColor";
+	const TOKENS: [&str; 4] = [VARIABLE, CURRENT, "context-fill", "context-stroke"];
+	let next_token = |text: &str| {
+		text.match_indices(['v', 'c', 'C']).find_map(|(at, _)| {
+			let tail = &text.as_bytes()[at..];
+			let is_next = |token: &&str| {
+				tail.get(..token.len())
+					.is_some_and(|start| start.eq_ignore_ascii_case(token.as_bytes()))
+			};
+			Some((at, TOKENS.into_iter().find(|token| is_next(token))?))
+		})
+	};
 	let mut result = String::with_capacity(text.len());
 	let mut rest = text;
 	loop {
-		let next = KEYWORDS
-			.iter()
-			.chain([&VARIABLE])
-			.filter_map(|token| rest.find(token).map(|at| (at, *token)))
-			.min_by_key(|(at, _)| *at);
-		let Some((at, token)) = next else {
+		let Some((at, token)) = next_token(rest) else {
 			result.push_str(rest);
 			return result;
 		};
 		result.push_str(&rest[..at]);
 		let after = &rest[at + token.len()..];
 		if token != VARIABLE {
+			let found = &rest[at..at + token.len()];
 			// `context-fill-opacity` is another property.
-			let whole = !after.starts_with(|ch: char| ch == '-' || ch.is_alphanumeric());
-			match whole.then(|| color(FOREGROUND)).flatten() {
-				Some(replacement) => result.push_str(&replacement),
-				None => result.push_str(token),
+			let is_whole = !after.starts_with(|ch: char| ch == '-' || ch.is_alphanumeric());
+			match is_whole.then(|| color(FOREGROUND)) {
+				// `color="currentColor"` is the color of the parent, which `usvg` calls `inherit`.
+				Some(_) if token == CURRENT && sets_color(&result) => result.push_str("inherit"),
+				Some(_) if token == CURRENT => result.push_str(CURRENT),
+				Some(Some(replacement)) => result.push_str(&replacement),
+				_ => result.push_str(found),
 			}
 			rest = after;
 			continue;
@@ -435,6 +523,14 @@ fn replace_colors(text: &str, depth: usize, color: &mut dyn FnMut(u16) -> Option
 		}
 		rest = &after[end + 1..];
 	}
+}
+
+/// `text` ends where the value of the attribute or property `color` starts.
+fn sets_color(text: &str) -> bool {
+	let text = text.trim_end().trim_end_matches(['"', '\'']).trim_end();
+	text.strip_suffix(['=', ':'])
+		.and_then(|text| text.trim_end().strip_suffix("color"))
+		.is_some_and(|text| !text.ends_with(|ch: char| ch == '-' || ch.is_alphanumeric()))
 }
 
 /// Index of the `)` closing a parenthesis opened just before `text`.
@@ -467,11 +563,14 @@ mod tests {
 		assert_eq!(replace("var( --color0 )"), "P0");
 		assert_eq!(replace("var(--color7, rgb(1, 2, 3));x"), "rgb(1, 2, 3);x");
 		assert_eq!(replace("var(--color7, var(--color0))"), "P0");
-		assert_eq!(replace("var(--color7,currentColor)"), "FG");
+		assert_eq!(replace("var(--color7,context-fill)"), "FG");
+		assert_eq!(replace("var(--color7,CURRENTCOLOR)"), "currentColor");
+		assert_eq!(replace("color=\"currentColor\""), "color=\"inherit\"");
+		assert_eq!(replace("stop-color: currentcolor"), "stop-color: currentColor");
 		assert_eq!(replace("var(--color7)"), "none");
 		assert_eq!(
-			replace("fill:currentColor;context-fill-opacity"),
-			"fill:FG;context-fill-opacity"
+			replace("fill:currentColor;fill:context-stroke;context-fill-opacity"),
+			"fill:currentColor;fill:FG;context-fill-opacity"
 		);
 		assert_eq!(replace("broken var(--color0"), "broken var(--color0");
 	}
@@ -516,6 +615,42 @@ mod tests {
 				<g><g id=\"glyph3\"><path  opacity='.5' fill='url(#lg)'/></g></g></svg>"
 			)
 		);
+	}
+
+	/// A glyph needs what is inside of the elements it refers to, other glyphs included.
+	#[test]
+	fn glyphs_inside_a_shared_element_are_kept() {
+		let base = "<g id='base'><path id='glyph1'/><g id='glyph2'><path id='glyph3'/></g></g>";
+		let text = format!("<svg>{base}<g id='glyph4'><use href='#base'/></g><g id='glyph5'/></svg>");
+		let document = SvgDocument::parse(text).unwrap();
+		assert_eq!(
+			document.glyph_text("glyph4"),
+			format!("<svg>{base}<g id='glyph4'><use href='#base'/></g></svg>")
+		);
+	}
+
+	#[test]
+	fn only_images_of_a_sane_size_are_decoded() {
+		let png = |side: u32| {
+			let mut data = b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR".to_vec();
+			data.extend(side.to_be_bytes());
+			data.extend(side.to_be_bytes());
+			data.extend([8, 0, 0, 0, 0, 0, 0, 0, 0]);
+			Arc::new(data)
+		};
+		let resolve = embedded_image_resolver();
+		let options = usvg::Options::default();
+		assert!(resolve("image/png", png(MAX_BITMAP_SIDE), &options).is_some());
+		assert!(resolve("image/png", png(MAX_BITMAP_SIDE + 1), &options).is_none());
+		assert!(resolve("text/plain", png(60_000), &options).is_none());
+		assert!(resolve("image/png", Arc::new(b"no image".to_vec()), &options).is_none());
+		assert!(resolve("image/gif", Arc::new(b"GIF89a\x01\0\x01\0".to_vec()), &options).is_none());
+	}
+
+	#[test]
+	fn embedded_images_are_counted_apart() {
+		assert_eq!(embedded_bytes("<image href=\"data:image/png;base64,AAAA\"/>"), 4);
+		assert_eq!(embedded_bytes("<path/>"), 0);
 	}
 
 	#[test]

@@ -318,7 +318,7 @@ fn color_glyphs_follow_every_transform() {
 fn cached_color_glyphs_are_bit_identical() {
 	for (font, text) in [
 		("colr.ttf", "ABCDEFGHIJKLM"),
-		("svg.ttf", "ABCD"),
+		("svg.ttf", "ABCDEFGH"),
 		("sbix.ttf", "AA"),
 		("cbdt.ttf", "AA"),
 	] {
@@ -429,4 +429,23 @@ fn animated_palettes_stay_within_the_cache_budget() {
 	}
 	assert!(masks.picture_stats().bytes <= 1 << 20);
 	assert!(masks.outline_stats().bytes <= 1 << 18);
+}
+
+/// `currentColor` is the `color` of the elements around it, and the text color without any.
+#[test]
+fn svg_colors_are_inherited() {
+	let mut document = document("svg.ttf", "E");
+	document.appearance.fill = FillStyle::Solid(GREEN);
+	render(&document).expect(LEFT, BLUE);
+	document.appearance.color_glyphs.palette = 1.0;
+	render(&document).expect(LEFT, YELLOW);
+}
+
+#[test]
+fn svg_glyphs_draw_the_glyphs_they_refer_to() {
+	let mut document = document("svg.ttf", "H");
+	document.appearance.fill = FillStyle::Solid(GREEN);
+	let rendered = render(&document);
+	rendered.expect(LEFT, RED);
+	rendered.expect(RIGHT, GREEN);
 }
