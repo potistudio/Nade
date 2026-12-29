@@ -76,11 +76,17 @@ def line(*stops):
 
 
 def colr():
-    base = "ABCDEFGHI"
+    base = "ABCDEFGHIJKLM"
     shapes = {ch: None for ch in base}
     # "A" is a plain glyph, "B" also has a monochrome outline.
     shapes.update({"A": FULL, "B": FULL, "full": FULL, "left": LEFT, "right": RIGHT})
     builder = font("Nade Test COLR", shapes, {ch: ch for ch in base})
+    # "J" has no outline but a line that gives it a box, as many color fonts do.
+    pen = TTGlyphPen(None)
+    pen.moveTo((100, 0))
+    pen.lineTo((900, 800))
+    pen.closePath()
+    builder.font["glyf"]["J"] = pen.glyph()
     linear = {
         "Format": ot.PaintFormat.PaintLinearGradient,
         "ColorLine": line((0.0, 0), (1.0, 1)),
@@ -118,6 +124,20 @@ def colr():
                 "Paint": glyph("left", solid(2)),
             },
             "I": glyph("full", solid(0, 0.5)),
+            "J": glyph("full", solid(0)),
+            # Gradients with all of their stops in one place.
+            "K": glyph("full", {**linear, "ColorLine": line((0.5, 0))}),
+            "L": glyph("full", {**radial, "ColorLine": line((0.5, 0), (0.5, 1))}),
+            # Red without red, inside one outline: nothing.
+            "M": glyph(
+                "full",
+                {
+                    "Format": ot.PaintFormat.PaintComposite,
+                    "CompositeMode": "src_out",
+                    "SourcePaint": solid(0),
+                    "BackdropPaint": solid(1),
+                },
+            ),
         },
         glyphMap=builder.font.getReverseGlyphMap(),
     )
@@ -126,7 +146,7 @@ def colr():
 
 
 def svg():
-    builder = font("Nade Test SVG", {ch: None for ch in "ABC"}, {ch: ch for ch in "ABC"})
+    builder = font("Nade Test SVG", {ch: None for ch in "ABCD"}, {ch: ch for ch in "ABCD"})
     builder.font["CPAL"] = buildCPAL([[RED, BLUE], [GREEN, YELLOW]])
     # y grows downwards from the baseline. Glyphs 1 and 2 share a (compressed) document.
     shared = (
@@ -141,11 +161,13 @@ def svg():
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
         '<rect id="glyph3" x="1" y="-8" width="8" height="8" fill="lime"/></svg>'
     )
-    table = builder.font["SVG "] = newTable("SVG ")
-    table.compressed = False
-    table.docList = [(gzip.compress(shared.encode(), mtime=0), 1, 2), (scaled, 3, 3)]
-    # fontTools writes str documents; hand it the compressed one as is.
-    data = compile_svg(table.docList)
+    # The id, and an effect, right on a shape.
+    faded = (
+        '<svg xmlns="http://www.w3.org/2000/svg">'
+        '<path id="glyph4" opacity="0.5" d="M100 -800H900V0H100Z" fill="red"/></svg>'
+    )
+    # fontTools only writes str documents; one of these is compressed.
+    data = compile_svg([(gzip.compress(shared.encode(), mtime=0), 1, 2), (scaled, 3, 3), (faded, 4, 4)])
     raw = newTable("SVG ")
     raw.compile = lambda _font: data
     builder.font["SVG "] = raw

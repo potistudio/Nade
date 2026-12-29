@@ -15,6 +15,10 @@ use super::blend::composite;
 use super::{map_rect, to_bytes};
 use crate::rasterizer::{CommandPen, command_points, intersect, pixel_rect};
 
+/// Memory the layers and clips of one glyph may take at once. Real glyphs nest a few layers, 4K
+/// ones included; only a broken or hostile paint graph asks for more.
+const MAX_CANVAS_BYTES: usize = 1 << 30;
+
 /// A `COLR` glyph of a face at one variable font location.
 #[derive(Debug)]
 pub(crate) struct ColrSource {
@@ -75,13 +79,18 @@ impl ColrSource {
 				rect: region,
 				coverage: None,
 			}],
-			layers: vec![Layer::new(region)],
+			layers: vec![Layer::new(region, 0)],
 			scratch: zeno::Scratch::new(),
+			is_too_big: false,
 		};
 		font.color_glyphs()
 			.get(self.glyph)?
 			.paint(&location, &mut canvas)
 			.ok()?;
+		if canvas.is_too_big {
+			tracing::debug!("Color glyph {} nests too many layers", self.glyph);
+			return None;
+		}
 		let layer = canvas.layers.into_iter().next()?;
 		Some(layer.pixels.into_iter().map(to_bytes).collect())
 	}
@@ -234,13 +243,17 @@ struct Clip {
 /// Premultiplied sRGB pixels over `rect`.
 struct Layer {
 	rect: [i32; 4],
+	/// Index of the clip the finished layer is merged through. Its own content is only clipped
+	/// by what is pushed after it, so no edge is anti-aliased twice.
+	clip: usize,
 	pixels: Vec<[f32; 4]>,
 }
 
 impl Layer {
-	fn new(rect: [i32; 4]) -> Self {
+	fn new(rect: [i32; 4], clip: usize) -> Self {
 		Self {
 			rect,
+			clip,
 			pixels: vec![[0.0; 4]; width(rect) * (rect[3] - rect[1]) as usize],
 		}
 	}
@@ -265,6 +278,8 @@ struct Canvas<'a> {
 	/// Never empty.
 	layers: Vec<Layer>,
 	scratch: zeno::Scratch,
+	/// [`MAX_CANVAS_BYTES`] was not enough; nothing more is drawn.
+	is_too_big: bool,
 }
 
 impl Canvas<'_> {
@@ -281,6 +296,25 @@ impl Canvas<'_> {
 		[color[0] * alpha, color[1] * alpha, color[2] * alpha, alpha]
 	}
 
+	/// `rect` when another `pixel_bytes` per pixel of it fit into [`MAX_CANVAS_BYTES`], else an
+	/// empty one.
+	fn affordable(&mut self, rect: [i32; 4], pixel_bytes: usize) -> [i32; 4] {
+		let area = |rect: [i32; 4]| width(rect) * (rect[3] - rect[1]) as usize;
+		let layers: usize = self.layers.iter().map(|layer| size_of_val(&*layer.pixels)).sum();
+		let clips: usize = self
+			.clips
+			.iter()
+			.filter_map(|clip| clip.coverage.as_deref())
+			.map(size_of_val)
+			.sum();
+		self.is_too_big |= layers + clips + area(rect) * pixel_bytes > MAX_CANVAS_BYTES;
+		if self.is_too_big {
+			[rect[0], rect[1], rect[0], rect[1]]
+		} else {
+			rect
+		}
+	}
+
 	/// Narrows the clip to `path` (px).
 	fn clip(&mut self, path: &[Command]) {
 		let parent = &self.clips[self.clips.len() - 1];
@@ -293,6 +327,12 @@ impl Canvas<'_> {
 			});
 			return;
 		};
+		let rect = self.affordable(rect, size_of::<f32>());
+		if rect[0] == rect[2] {
+			self.clips.push(Clip { rect, coverage: None });
+			return;
+		}
+		let parent = &self.clips[self.clips.len() - 1];
 		let mut mask = vec![0_u8; width(rect) * (rect[3] - rect[1]) as usize];
 		Mask::with_scratch(path, &mut self.scratch)
 			.transform(Some(zeno::Transform::translation(-rect[0] as f32, -rect[1] as f32)))
@@ -407,6 +447,13 @@ impl ColorPainter for Canvas<'_> {
 				let line = self.color_line(color_stops, extend);
 				let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
 				let length = dx * dx + dy * dy;
+				if length <= 0.0 {
+					// All stops at one offset: nothing tells the two sides apart any more.
+					if let Some((_, color)) = line.stops.last().copied() {
+						self.paint(|_| Some(color));
+					}
+					return;
+				}
 				self.paint(|[x, y]| {
 					let t = ((x - p0.x) * dx + (y - p0.y) * dy) / length;
 					line.at(t)
@@ -427,6 +474,17 @@ impl ColorPainter for Canvas<'_> {
 					shift: [c1.x - c0.x, c1.y - c0.y],
 					growth: r1 - r0,
 				};
+				if circles.shift == [0.0, 0.0] && circles.growth == 0.0 {
+					// All stops at one offset: the first color inside that circle, the last outside.
+					let (Some(first), Some(last)) = (line.stops.first().copied(), line.stops.last().copied()) else {
+						return;
+					};
+					self.paint(|[x, y]| {
+						let is_inside = (x - c0.x).hypot(y - c0.y) < r0;
+						Some(if is_inside { first.1 } else { last.1 })
+					});
+					return;
+				}
 				self.paint(|point| line.at(circles.t(point)?));
 			}
 			Brush::SweepGradient {
@@ -454,8 +512,10 @@ impl ColorPainter for Canvas<'_> {
 	}
 
 	fn push_layer(&mut self, _: CompositeMode) {
-		let rect = self.clips[self.clips.len() - 1].rect;
-		self.layers.push(Layer::new(rect));
+		let clip = self.clips.len() - 1;
+		let rect = self.affordable(self.clips[clip].rect, size_of::<[f32; 4]>());
+		self.layers.push(Layer::new(rect, clip));
+		self.clips.push(Clip { rect, coverage: None });
 	}
 
 	fn pop_layer_with_mode(&mut self, mode: CompositeMode) {
@@ -465,16 +525,24 @@ impl ColorPainter for Canvas<'_> {
 		let Some(source) = self.layers.pop() else {
 			return;
 		};
+		self.clips.truncate(source.clip + 1);
+		let clip = &self.clips[source.clip];
 		let last = self.layers.len() - 1;
 		let backdrop = &mut self.layers[last];
-		// Fills are clipped as they are painted, so layers merge as they are.
 		let Some(rect) = intersect(source.rect, backdrop.rect) else {
 			return;
 		};
 		for y in rect[1]..rect[3] {
 			for x in rect[0]..rect[2] {
 				let pixel = &mut backdrop.pixels[index(backdrop.rect, x, y)];
-				*pixel = composite(mode, source.pixels[index(source.rect, x, y)], *pixel);
+				let coverage = clip.coverage.as_ref().map_or(1.0, |mask| mask[index(clip.rect, x, y)]);
+				if coverage <= 0.0 {
+					continue;
+				}
+				let mixed = composite(mode, source.pixels[index(source.rect, x, y)], *pixel);
+				for (value, mixed) in pixel.iter_mut().zip(mixed) {
+					*value += (mixed - *value) * coverage;
+				}
 			}
 		}
 	}

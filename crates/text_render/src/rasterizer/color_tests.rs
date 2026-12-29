@@ -317,7 +317,7 @@ fn color_glyphs_follow_every_transform() {
 #[test]
 fn cached_color_glyphs_are_bit_identical() {
 	for (font, text) in [
-		("colr.ttf", "ABCDEFGHI"),
+		("colr.ttf", "ABCDEFGHIJKLM"),
 		("svg.ttf", "ABC"),
 		("sbix.ttf", "AA"),
 		("cbdt.ttf", "AA"),
@@ -351,4 +351,23 @@ fn cached_color_glyphs_are_bit_identical() {
 		masks.clear();
 		assert_eq!(masks.picture_stats().entries, 0);
 	}
+}
+
+#[test]
+fn gradients_with_all_stops_in_one_place_are_drawn() {
+	let linear = render(&document("colr.ttf", "K"));
+	linear.expect(LEFT, RED);
+	linear.expect(RIGHT, RED);
+	// Red up to half of the radius, blue beyond.
+	let radial = render(&document("colr.ttf", "L"));
+	radial.expect([0.45, -0.4], RED);
+	radial.expect([0.8, -0.4], BLUE);
+}
+
+/// The edge of an outline is anti-aliased once, not once per layer painted inside.
+#[test]
+fn layers_inside_an_outline_share_its_edge() {
+	let rendered = render_with(&document("colr.ttf", "M"), 0.0, Affine::translate(100.5, 100.5));
+	let ink = rendered.layer.iter().flat_map(|layer| &layer.pixels);
+	assert!(ink.map(|pixel| pixel[3]).fold(0.0, f32::max) < 0.01);
 }

@@ -10,6 +10,8 @@ use super::map_rect;
 
 /// Largest accepted bitmap side, px.
 const MAX_SIDE: u32 = 4096;
+/// Samples averaged per pixel along a direction shrunk more than the other one.
+const MAX_SAMPLES: usize = 16;
 
 #[derive(Debug)]
 pub(crate) struct BitmapSource {
@@ -94,8 +96,15 @@ impl BitmapSource {
 	pub fn draw(&self, matrix: &Affine, region: [i32; 4]) -> Option<Vec<[u8; 4]>> {
 		let to_bitmap = matrix.then_apply(self.placement).inverse()?;
 		// The smallest copy that still has a pixel for every drawn one.
-		let step = to_bitmap.max_scale().max(1.0);
+		// Squeezed in one direction only, the other one keeps its detail: the copy follows the
+		// smaller step, and the larger one is averaged over several samples.
+		let steps = [
+			to_bitmap.a.hypot(to_bitmap.b).max(1.0),
+			to_bitmap.c.hypot(to_bitmap.d).max(1.0),
+		];
+		let step = steps[0].min(steps[1]).max(steps[0].max(steps[1]) / MAX_SAMPLES as f32);
 		let index = (step.log2().floor() as usize).min(self.levels.len() - 1);
+		let samples = steps.map(|step| ((step / (1_u64 << index) as f32) as usize).clamp(1, MAX_SAMPLES * 2));
 		let level = &self.levels[index];
 		let base = &self.levels[0];
 		let shrink = [
@@ -105,8 +114,21 @@ impl BitmapSource {
 		let mut pixels = Vec::with_capacity((region[2] - region[0]) as usize * (region[3] - region[1]) as usize);
 		for y in region[1]..region[3] {
 			for x in region[0]..region[2] {
-				let [u, v] = to_bitmap.apply([x as f32 + 0.5, y as f32 + 0.5]);
-				pixels.push(level.sample(u * shrink[0], v * shrink[1]));
+				let mut sum = [0.0_f32; 4];
+				for row in 0..samples[1] {
+					for column in 0..samples[0] {
+						let [u, v] = to_bitmap.apply([
+							x as f32 + (column as f32 + 0.5) / samples[0] as f32,
+							y as f32 + (row as f32 + 0.5) / samples[1] as f32,
+						]);
+						let sample = level.sample(u * shrink[0], v * shrink[1]);
+						for (sum, value) in sum.iter_mut().zip(sample) {
+							*sum += value;
+						}
+					}
+				}
+				let count = (samples[0] * samples[1]) as f32;
+				pixels.push(sum.map(|value| (value / count).round() as u8));
 			}
 		}
 		Some(pixels)
@@ -140,10 +162,10 @@ impl Level {
 	}
 
 	/// Bilinear sample at `(u, v)` px; transparent outside.
-	fn sample(&self, u: f32, v: f32) -> [u8; 4] {
+	fn sample(&self, u: f32, v: f32) -> [f32; 4] {
 		let (u, v) = (u - 0.5, v - 0.5);
 		if !(u > -1.0 && v > -1.0 && u < self.width as f32 && v < self.height as f32) {
-			return [0; 4];
+			return [0.0; 4];
 		}
 		let (left, top) = (u.floor(), v.floor());
 		let (fx, fy) = (u - left, v - top);
@@ -163,7 +185,7 @@ impl Level {
 				*sum += f32::from(value) * weight;
 			}
 		}
-		sum.map(|value| value.round() as u8)
+		sum
 	}
 }
 
@@ -201,4 +223,43 @@ fn decode_png(data: &[u8]) -> Option<Level> {
 		height: height as usize,
 		pixels,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Rows of alternating red and blue, squeezed to a quarter of their width: still red and blue.
+	#[test]
+	fn squeezing_one_direction_keeps_the_other_sharp() {
+		const SIZE: usize = 16;
+		let level = Level {
+			width: SIZE,
+			height: SIZE,
+			pixels: (0..SIZE * SIZE)
+				.map(|index| {
+					if (index / SIZE).is_multiple_of(2) {
+						[255, 0, 0, 255]
+					} else {
+						[0, 0, 255, 255]
+					}
+				})
+				.collect(),
+		};
+		let mut levels = vec![level];
+		while let Some(half) = levels.last().and_then(Level::halved) {
+			levels.push(half);
+		}
+		let source = BitmapSource {
+			levels,
+			placement: Affine::IDENTITY,
+			bounds: Rect::new(0.0, 0.0, SIZE as f32, SIZE as f32),
+		};
+		let squeezed = source.draw(&Affine::scale(0.25, 1.0), [0, 0, 4, 16]).unwrap();
+		assert_eq!(squeezed[4 * 4 + 1], [255, 0, 0, 255]);
+		assert_eq!(squeezed[4 * 5 + 1], [0, 0, 255, 255]);
+		// Shrunk evenly, they mix.
+		let small = source.draw(&Affine::scale(0.25, 0.25), [0, 0, 4, 4]).unwrap();
+		assert_eq!(small[5], [128, 0, 128, 255]);
+	}
 }
