@@ -111,16 +111,13 @@ impl ColorFontInfo {
 		let mut plain_faces = Vec::new();
 		let mut seen = BTreeSet::new();
 		let mut palette_face = None;
-		let mut is_colored = false;
+		let mut colored = 0;
 		let mut info = Self::default();
 		let mut entries = BTreeSet::new();
 		for glyph in &layout.glyphs {
 			let face = (glyph.font_bytes.address(), glyph.face_index);
 			if plain_faces.contains(&face) || !seen.insert((face, glyph.glyph_id)) {
 				continue;
-			}
-			if seen.len() > MAX_INFO_GLYPHS {
-				break;
 			}
 			let Some(font) = glyph.font_ref().filter(has_color_tables) else {
 				plain_faces.push(face);
@@ -129,7 +126,10 @@ impl ColorFontInfo {
 			let Some(format) = ColorGlyphFormat::of(&font, glyph.glyph_id) else {
 				continue;
 			};
-			is_colored = true;
+			colored += 1;
+			if colored > MAX_INFO_GLYPHS {
+				break;
+			}
 			let palettes = font.color_palettes();
 			if palettes.is_empty() || *palette_face.get_or_insert(face) != face {
 				continue;
@@ -157,7 +157,7 @@ impl ColorFontInfo {
 				.filter_map(|entry| Some((*entry, palette_color(&font, style, *entry)?)))
 				.collect();
 		}
-		is_colored.then_some(info)
+		(colored > 0).then_some(info)
 	}
 }
 

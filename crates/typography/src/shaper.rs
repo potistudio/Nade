@@ -706,8 +706,11 @@ impl FontFuncs for VerticalOriginFuncs {
 /// [`FontCatalog::resolve_for_char_with_primary`]), the previous run's font for whitespace /
 /// invisible characters it covers (except the em wide spaces of emoji fonts), a color emoji font
 /// for emoji, otherwise the catalog fallback.
-/// An emoji variation selector (U+FE0F) asks for an emoji even where the primary font has a text
-/// glyph, unless the primary font is an emoji font itself; U+FE0E asks for the text glyph.
+///
+/// Emoji are characters shown as one by default and those with the variation selector U+FE0F: they
+/// get the emoji font even where the primary font has a text glyph, unless it is an emoji font or
+/// draws the character in color itself. U+FE0E asks for the text glyph, wherever there is one.
+///
 /// The flag is set when no font covers the grapheme (it is drawn with the primary font's
 /// `.notdef`). Fallback lookup reuses the resolved primary face, so it never re-resolves the
 /// [`FontSpec`] or touches the file system.
@@ -725,21 +728,28 @@ fn pick_font(
 	if visible.iter().all(|ch| ch.is_whitespace())
 		&& let Some(previous) = previous
 		&& visible.iter().all(|ch| previous.has_glyph(*ch))
-		&& !catalog.primary_can_draw(previous, EMOJI_SAMPLE)
+		&& !catalog.is_emoji_font(previous)
 	{
 		return (previous.clone(), false);
 	}
-	let emoji_requested = chars.contains(&EMOJI_PRESENTATION);
+	let is_text = chars.contains(&TEXT_PRESENTATION);
+	let is_emoji =
+		chars.contains(&EMOJI_PRESENTATION) || (!is_text && visible.iter().any(|ch| has_emoji_presentation(*ch)));
 	if visible
 		.iter()
 		.all(|ch| ch.is_control() || catalog.primary_can_draw(&primary.data, *ch))
-		&& (!emoji_requested || catalog.primary_can_draw(&primary.data, EMOJI_SAMPLE))
 	{
-		return (primary.data.clone(), false);
+		if is_text
+			&& primary.data.draws_in_color(first)
+			&& let Some(font) = catalog.resolve_text_form(first, &primary.data, fallback_families)
+		{
+			return (font, false);
+		}
+		if !is_emoji || primary.data.draws_in_color(first) || catalog.is_emoji_font(&primary.data) {
+			return (primary.data.clone(), false);
+		}
 	}
-	let emoji = emoji_requested
-		|| (!chars.contains(&TEXT_PRESENTATION) && visible.iter().any(|ch| has_emoji_presentation(*ch)));
-	if emoji && let Some(font) = catalog.resolve_emoji(&visible, fallback_families) {
+	if is_emoji && let Some(font) = catalog.resolve_emoji(&visible, fallback_families) {
 		return (font, false);
 	}
 	match catalog.resolve_for_char_with_primary(first, &primary.data, fallback_families) {
@@ -748,8 +758,6 @@ fn pick_font(
 	}
 }
 
-/// A font that draws this one is an emoji font.
-const EMOJI_SAMPLE: char = '\u{1F600}';
 /// Variation selector 15: the text form of the character before it.
 const TEXT_PRESENTATION: char = '\u{FE0E}';
 /// Variation selector 16: the emoji form of the character before it.
