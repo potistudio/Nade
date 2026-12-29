@@ -409,6 +409,31 @@ fn strokes_do_not_show_through_translucent_glyphs() {
 	}
 }
 
+/// Where glyphs overlap, strokes do not change which one shows.
+#[test]
+fn strokes_keep_the_fill_of_overlapping_glyphs() {
+	// "I" is translucent red; "H" is green, on the right half only; "A" is a plain glyph.
+	for (text, right) in [("IH", GREEN), ("HI", GREEN), ("IA", WHITE), ("AI", WHITE)] {
+		let mut document = document("colr.ttf", text);
+		document.default_style.tracking = -1000.0;
+		// Between two pixels: the edges are partly covered.
+		let matrix = Affine::translate(100.5, 100.5);
+		let plain = render_with(&document, 0.0, matrix);
+		plain.expect(RIGHT, right);
+		// Drawn, but too faint to see.
+		document.appearance.add_stroke(stroke([0.0, 0.0, 1.0, 0.01], 4.0));
+		let stroked = render_with(&document, 0.0, matrix);
+		for step in 0..=100 {
+			let em = [step as f32 / 100.0, -0.4];
+			let (a, b) = (plain.at(0, em), stroked.at(0, em));
+			assert!(
+				a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02),
+				"{text} at {em:?}: {a:?}, {b:?}"
+			);
+		}
+	}
+}
+
 /// Colors that change all the time neither keep old documents alive nor parse whole fonts.
 #[test]
 fn animated_palettes_stay_within_the_cache_budget() {

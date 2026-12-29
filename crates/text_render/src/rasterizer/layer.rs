@@ -86,7 +86,8 @@
 //!
 //! **Color glyphs** (color fonts, emoji) go through the same passes: the alpha of the drawn glyph
 //! is its fill coverage, its strokes run around the outline traced from that alpha (and end there,
-//! even where the glyph is translucent). Their color
+//! even where the glyph is translucent). Where glyphs overlap, the one with the most ink (coverage
+//! times alpha) shows, with strokes or without. Their color
 //! is chosen per pixel by [`ColorGlyphPaint`]: the font's own (with the opacity of the fill), the
 //! font's multiplied by the fill, or the fill alone. An animated `fill_color` is part of the
 //! fill, so it tints `Multiply` and `Fill` and leaves the font's own colors alone (except the
@@ -686,19 +687,29 @@ impl GlyphPassContext<'_> {
 
 		// The glyph part `p = max_g o_g·m_g` of every pixel (see the module docs).
 		let mut part = vec![0.0_f32; size];
+		// Overlapping color glyphs: the one with the most ink shows, as it does without strokes,
+		// even if a more translucent one covers more of the pixel. Its ink and its own `o_g·m_g`.
+		let mut shown = vec![[0.0_f32; 2]; if has_colors { size } else { 0 }];
 		for (index, _, prepared, animated) in self.visible() {
 			let opacity = glyph_opacity(animated);
 			prepared.rasterize_fill(target.rect, true, &mut raster, self.masks, |pixel, value, color| {
 				let p = opacity * f32::from(value) / 255.0;
-				if p > part[pixel] {
-					part[pixel] = p;
-					if needs_owner {
-						owner[pixel] = index as u32;
+				let shows = match shown.get_mut(pixel) {
+					Some(shown) => {
+						let ink = p * color.map_or(1.0, |color| color[3]);
+						let shows = ink > shown[0];
+						if shows {
+							*shown = [ink, p];
+							colors[pixel] = color.unwrap_or_default();
+						}
+						shows
 					}
-					if has_colors {
-						colors[pixel] = color.unwrap_or_default();
-					}
+					None => p > part[pixel],
+				};
+				if shows && needs_owner {
+					owner[pixel] = index as u32;
 				}
+				part[pixel] = part[pixel].max(p);
 			});
 		}
 		let shade_fill = self.glyph_shader(&owner, &colors);
@@ -761,8 +772,10 @@ impl GlyphPassContext<'_> {
 					}
 				}
 				Pass::Fill => target.for_each(|index, _, position| {
-					if part[index] > 0.0 {
-						blend(&mut inside[index], shade_fill(index, position), 1.0);
+					let p = part[index];
+					if p > 0.0 {
+						let amount = shown.get(index).map_or(1.0, |[_, own]| own / p);
+						blend(&mut inside[index], shade_fill(index, position), amount);
 					}
 				}),
 			}
