@@ -26,8 +26,8 @@ pub use animation::{
 	SourceTextKey, SourceTextTrack, TextAnimation, TextAnimator, TextPropertyChannel,
 };
 pub use appearance::{
-	BLACK, BackgroundScope, FillStyle, GradientScope, GradientStop, PaintOrder, StrokeJoin, StrokePosition,
-	TextAppearance, TextBackground, TextStroke, WHITE, sample_stops,
+	BLACK, BackgroundScope, ColorGlyphPaint, ColorGlyphStyle, FillStyle, GradientScope, GradientStop, PaintOrder,
+	PaletteOverride, StrokeJoin, StrokePosition, TextAppearance, TextBackground, TextStroke, WHITE, sample_stops,
 };
 pub use document::{EvaluatedText, TextDocument, TextKeyRef};
 pub use editing::KERNING_EPSILON;

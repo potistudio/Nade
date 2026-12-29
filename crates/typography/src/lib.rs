@@ -8,6 +8,7 @@
 //! (coverage + paint + effects). [`interactive`] adds hit testing, carets, selection rects and
 //! cursor movement on a [`TextLayout`]; [`TextDocument`] has the matching grapheme-safe rich
 //! text editing API.
+//! [`color_font`] finds the color glyphs and palettes of a font.
 //! [`animator`] evaluates per-character [`TextAnimator`]s on a [`TextLayout`] into per-glyph
 //! transforms, opacity and color blends.
 //! [`cache`] holds the bounded [`TextLayoutCache`] that keeps real-time playback from re-shaping
@@ -15,6 +16,7 @@
 
 pub mod animator;
 pub mod cache;
+pub mod color_font;
 pub mod font_catalog;
 pub mod interactive;
 pub mod layout;
@@ -30,6 +32,7 @@ pub use animator::{
 pub use cache::{
 	CacheStats, DEFAULT_LAYOUT_CACHE_BYTES, DEFAULT_LAYOUT_CACHE_ENTRIES, LayoutCacheKey, TextLayoutCache,
 };
+pub use color_font::{ColorFontInfo, ColorGlyphFormat, palette_color};
 pub use font_catalog::{
 	FontBytes, FontCatalog, FontFamilyNames, FontKey, FontVariantInfo, ResolvedFont, ResolvedFontData, VariableAxisInfo,
 };

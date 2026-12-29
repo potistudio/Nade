@@ -291,7 +291,7 @@ impl TextDocument {
 		self.source_text.toggle_key_at(time, &self.text, &self.spans)
 	}
 
-	/// Static value of a layer property channel. `None` for a missing stroke, a gradient fill or
+	/// Static value of a layer property channel. `None` for a missing stroke or palette override, a gradient fill or
 	/// a color component `>= 4`. An unset variation axis reads as `0.0` (as evaluation does).
 	pub fn property_base(&self, channel: TextPropertyChannel) -> Option<f32> {
 		match channel {
@@ -304,6 +304,10 @@ impl TextDocument {
 				self.appearance.stroke(id)?.color.get(component).copied()
 			}
 			TextPropertyChannel::Variation(tag) => Some(self.default_style.font.variation(tag).unwrap_or_default()),
+			TextPropertyChannel::Palette => Some(self.appearance.color_glyphs.palette),
+			TextPropertyChannel::PaletteColor(entry, component) => {
+				self.appearance.color_glyphs.override_of(entry)?.get(component).copied()
+			}
 		}
 	}
 
@@ -329,6 +333,13 @@ impl TextDocument {
 				_ => return false,
 			},
 			TextPropertyChannel::Variation(tag) => self.default_style.font.set_variation(tag, value),
+			TextPropertyChannel::Palette => self.appearance.color_glyphs.palette = value.max(0.0),
+			TextPropertyChannel::PaletteColor(entry, component) => {
+				match self.appearance.color_glyphs.override_mut(entry) {
+					Some(color) if component < 4 => color[component] = value,
+					_ => return false,
+				}
+			}
 		}
 		true
 	}
@@ -341,7 +352,9 @@ impl TextDocument {
 			.curve(channel)
 			.map_or(base, |curve| curve.evaluate(base, time));
 		Some(match channel {
-			TextPropertyChannel::FontSize | TextPropertyChannel::StrokeWidth(_) => value.max(0.0),
+			TextPropertyChannel::FontSize | TextPropertyChannel::StrokeWidth(_) | TextPropertyChannel::Palette => {
+				value.max(0.0)
+			}
 			_ => value,
 		})
 	}
@@ -459,6 +472,30 @@ mod tests {
 		animator.selector.offset_curve = linear(&[(0.0, 0.0), (1.0, 100.0)]);
 		document.add_animator(animator);
 		document
+	}
+
+	#[test]
+	fn palette_and_overrides_are_keyframed() {
+		let mut document = TextDocument::new("A");
+		let color = TextPropertyChannel::palette_color(3);
+		assert!(!document.toggle_property_key(color[0], 0.0), "no override to key yet");
+		document.appearance.color_glyphs.set_override(3, [0.0, 0.0, 0.0, 1.0]);
+		assert!(document.toggle_property_key(color[0], 0.0));
+		assert!(document.set_property_at(color[0], 1.0, 1.0));
+		assert!(document.toggle_property_key(TextPropertyChannel::Palette, 0.0));
+		assert!(document.set_property_at(TextPropertyChannel::Palette, 1.0, 1.0));
+
+		let end = document.evaluate(1.0).appearance.color_glyphs;
+		assert_eq!((end.palette, end.override_of(3)), (1.0, Some([1.0, 0.0, 0.0, 1.0])));
+		let middle = document.evaluate(0.5).appearance.color_glyphs;
+		assert!(middle.palette > 0.0 && middle.palette < 1.0);
+		let red = middle.override_of(3).unwrap()[0];
+		assert!(red > 0.0 && red < 1.0);
+
+		let json = serde_json::to_string(&document).unwrap();
+		assert_eq!(serde_json::from_str::<TextDocument>(&json).unwrap(), document);
+		document.animation.remove_palette_override(3);
+		assert!(!document.animation.is_animated(color[0]));
 	}
 
 	#[test]
