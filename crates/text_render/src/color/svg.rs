@@ -438,15 +438,13 @@ fn embedded_bytes(text: &str) -> usize {
 	bytes
 }
 
-/// Ids in the `url(#id)`s of an attribute value or a style sheet, quoted or not.
+/// Ids in the `url(#id)`s of an attribute value or a style sheet, quoted or not. Those in comments
+/// count, too: a needless one does no harm, and an unfinished one never hides the next.
 fn url_references(text: &str) -> impl Iterator<Item = &str> {
-	let mut rest = text;
-	std::iter::from_fn(move || {
-		let (url, after) = rest.split_once("url(")?.1.split_once(')')?;
-		rest = after;
-		Some(url)
-	})
-	.filter_map(|url| url.trim().trim_matches(['"', '\'']).trim().strip_prefix('#'))
+	text.split("url(")
+		.skip(1)
+		.filter_map(|rest| rest.split_once(')'))
+		.filter_map(|(url, _)| url.trim().trim_matches(['"', '\'']).trim().strip_prefix('#'))
 }
 
 /// Name, with its prefix, of the element starting `text`.
@@ -685,6 +683,7 @@ mod tests {
 		let ids = |text| url_references(text).collect::<Vec<_>>();
 		assert_eq!(ids("fill:url(#a);mask: url( '#b' ) url(\"#c\")"), ["a", "b", "c"]);
 		assert!(ids("#a url(b) url(#c").is_empty());
+		assert_eq!(ids("/* url( */ .a{fill:url(#a)}"), ["a"]);
 		// Written with a character reference, and in a style sheet.
 		for reference in [
 			"<use id='glyph2' href='#gl&#121;ph1'/>",
