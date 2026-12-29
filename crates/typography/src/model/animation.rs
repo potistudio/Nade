@@ -119,6 +119,10 @@ pub struct TextAnimation {
 	pub stroke_colors: Vec<(u32, [AnimationCurve; 4])>,
 	/// Variable font axes of the default style.
 	pub variations: Vec<(FontTag, AnimationCurve)>,
+	/// [`super::ColorGlyphStyle::palette`].
+	pub palette: AnimationCurve,
+	/// RGBA per overridden palette entry ([`super::PaletteOverride::entry`]).
+	pub palette_colors: Vec<(u16, [AnimationCurve; 4])>,
 }
 
 /// Styles with [`TextAnimation`] applied at one time.
@@ -146,6 +150,10 @@ pub enum TextPropertyChannel {
 	StrokeColor(u32, usize),
 	/// Variable font axis of the default style.
 	Variation(FontTag),
+	/// Palette of the color glyphs.
+	Palette,
+	/// RGBA component (`0..4`) of the override of this palette entry.
+	PaletteColor(u16, usize),
 }
 
 impl TextPropertyChannel {
@@ -162,6 +170,11 @@ impl TextPropertyChannel {
 		std::array::from_fn(|component| Self::StrokeColor(id, component))
 	}
 
+	/// The four channels of a palette entry's override.
+	pub fn palette_color(entry: u16) -> [Self; 4] {
+		std::array::from_fn(|component| Self::PaletteColor(entry, component))
+	}
+
 	pub fn label(self) -> &'static str {
 		match self {
 			Self::FontSize => "Font Size",
@@ -171,6 +184,8 @@ impl TextPropertyChannel {
 			Self::StrokeWidth(_) => "Stroke Width",
 			Self::StrokeColor(..) => "Stroke Color",
 			Self::Variation(_) => "Variation",
+			Self::Palette => "Palette",
+			Self::PaletteColor(..) => "Palette Color",
 		}
 	}
 }
@@ -187,6 +202,11 @@ impl CurveSet for TextAnimation {
 			.flat_map(|(_, curves)| curves.iter())
 			.for_each(&mut *visit);
 		self.variations.iter().for_each(|(_, curve)| visit(curve));
+		visit(&self.palette);
+		self.palette_colors
+			.iter()
+			.flat_map(|(_, curves)| curves.iter())
+			.for_each(&mut *visit);
 	}
 
 	fn for_each_curve_mut(&mut self, visit: &mut dyn FnMut(&mut AnimationCurve)) {
@@ -200,6 +220,11 @@ impl CurveSet for TextAnimation {
 			.flat_map(|(_, curves)| curves.iter_mut())
 			.for_each(&mut *visit);
 		self.variations.iter_mut().for_each(|(_, curve)| visit(curve));
+		visit(&mut self.palette);
+		self.palette_colors
+			.iter_mut()
+			.flat_map(|(_, curves)| curves.iter_mut())
+			.for_each(&mut *visit);
 	}
 }
 
@@ -251,6 +276,13 @@ impl TextAnimation {
 				stroke.color = evaluate_color(curves, stroke.color, time);
 			}
 		}
+		let color_glyphs = &mut appearance.color_glyphs;
+		color_glyphs.palette = self.palette.evaluate(color_glyphs.palette, time).max(0.0);
+		for (entry, curves) in &self.palette_colors {
+			if let Some(color) = color_glyphs.override_mut(*entry) {
+				*color = evaluate_color(curves, *color, time);
+			}
+		}
 
 		AnimatedStyles {
 			default_style: style,
@@ -295,7 +327,19 @@ impl TextAnimation {
 		&mut self.variations[index].1
 	}
 
-	/// Curve of a channel, if it exists (stroke and variation curves are created on demand by
+	/// Color curves of a palette entry's override, created on demand.
+	pub fn palette_color_curves_mut(&mut self, entry: u16) -> &mut [AnimationCurve; 4] {
+		let index = match self.palette_colors.iter().position(|(other, _)| *other == entry) {
+			Some(index) => index,
+			None => {
+				self.palette_colors.push((entry, Default::default()));
+				self.palette_colors.len() - 1
+			}
+		};
+		&mut self.palette_colors[index].1
+	}
+
+	/// Curve of a channel, if it exists (stroke, palette and variation curves are created on demand by
 	/// [`Self::curve_mut`]; color components must be `< 4`).
 	pub fn curve(&self, channel: TextPropertyChannel) -> Option<&AnimationCurve> {
 		match channel {
@@ -318,6 +362,12 @@ impl TextAnimation {
 				.iter()
 				.find(|(axis, _)| *axis == tag)
 				.map(|(_, curve)| curve),
+			TextPropertyChannel::Palette => Some(&self.palette),
+			TextPropertyChannel::PaletteColor(entry, component) => self
+				.palette_colors
+				.iter()
+				.find(|(other, _)| *other == entry)
+				.and_then(|(_, curves)| curves.get(component)),
 		}
 	}
 
@@ -334,6 +384,11 @@ impl TextAnimation {
 			}
 			TextPropertyChannel::StrokeColor(..) => None,
 			TextPropertyChannel::Variation(tag) => Some(self.variation_curve_mut(tag)),
+			TextPropertyChannel::Palette => Some(&mut self.palette),
+			TextPropertyChannel::PaletteColor(entry, component) if component < 4 => {
+				Some(&mut self.palette_color_curves_mut(entry)[component])
+			}
+			TextPropertyChannel::PaletteColor(..) => None,
 		}
 	}
 
@@ -356,6 +411,11 @@ impl TextAnimation {
 	pub fn remove_stroke(&mut self, id: u32) {
 		self.stroke_widths.retain(|(stroke, _)| *stroke != id);
 		self.stroke_colors.retain(|(stroke, _)| *stroke != id);
+	}
+
+	/// Drops the tracks of a removed palette override.
+	pub fn remove_palette_override(&mut self, entry: u16) {
+		self.palette_colors.retain(|(other, _)| *other != entry);
 	}
 
 	pub fn shift_times(&mut self, delta: f32) {

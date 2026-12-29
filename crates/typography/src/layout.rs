@@ -1655,7 +1655,8 @@ pub(crate) fn note_outline_read() {
 	OUTLINE_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
-/// Ink bounds of a glyph in layer px (outline control box through the glyph transform).
+/// Ink bounds of a glyph in layer px (outline control box through the glyph transform). `None`
+/// for a glyph without an outline, color glyphs included.
 pub fn glyph_ink_bounds(glyph: &LaidOutGlyph) -> Option<Rect> {
 	if glyph.font_size <= 0.0 {
 		return None;

@@ -209,6 +209,46 @@ mod tests {
 		assert!(min_x < 120 && max_x > 120, "column {min_x}..{max_x}");
 	}
 
+	/// Color glyphs keep their colors through the scene, on both backends.
+	#[test]
+	fn color_glyphs_render_through_the_scene() {
+		for (font, text) in [
+			("colr.ttf", "B"),
+			("svg.ttf", "A"),
+			("sbix.ttf", "A"),
+			("cbdt.ttf", "A"),
+		] {
+			let mut document = nade_typography::TextDocument::new(text);
+			let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../typography/tests/fonts");
+			document.default_style.font.custom_path = Some(fonts.join(font));
+			document.default_style.font_size = 100.0;
+			document.appearance.fill = nade_typography::FillStyle::Solid([0.0, 1.0, 0.0, 1.0]);
+			document.appearance.add_stroke(nade_typography::TextStroke {
+				color: WHITE,
+				width: 4.0,
+				..nade_typography::TextStroke::default()
+			});
+			let scene = text_scene(document, 1.0);
+			let image = crate::render_scene(&scene);
+			let count = |color: [u8; 4]| image.pixels().filter(|pixel| pixel.0 == color).count();
+			// Half of the glyph's 80 x 80 px each; the second half of the SVG glyph is in the text color.
+			let second = if font == "svg.ttf" {
+				[0, 255, 0, 255]
+			} else {
+				[0, 0, 255, 255]
+			};
+			for color in [[255, 0, 0, 255], second] {
+				assert!(
+					(2800..=3300).contains(&count(color)),
+					"{font}: {} of {color:?}",
+					count(color)
+				);
+			}
+			assert!(count([255; 4]) > 900, "{font}: stroke");
+			crate::gpu::tests::assert_same(&scene, &image, 2);
+		}
+	}
+
 	#[test]
 	fn semi_transparent_text_composites_once() {
 		// Negative tracking overlaps the glyphs; the overlap must not get denser than one glyph.

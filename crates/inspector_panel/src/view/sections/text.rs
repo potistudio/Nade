@@ -25,7 +25,7 @@ use crate::target::LayerTarget;
 use crate::view::font_picker::FontPicker;
 use crate::view::sections::key_cluster::{RowKeys, key_cluster};
 use crate::view::sections::text_animators::animator_rows;
-use crate::view::sections::text_appearance::appearance_groups;
+use crate::view::sections::text_appearance::{appearance_groups, color_font_info, color_glyph_rows};
 use crate::view::{CONTROL_CONTENT_HEIGHT, LABEL_WIDTH, ROW_HEIGHT, keyed, labelled, property_name};
 use crate::{InspectorMessage, OpenTypeFeatureKind, TextEdit, TextPropertyKeyGroup};
 
@@ -133,14 +133,12 @@ pub(crate) fn text_rows<'a>(
 	// Synthetic styling is not a font feature, so it follows every font-backed control and
 	// gets its own captioned group.
 	groups.push(synthetic_rows(style));
-	groups.extend(appearance_groups(
-		document,
-		&style.decoration,
-		selected_fill,
-		ui,
-		time,
-		keyframed,
-	));
+	let mut appearance = appearance_groups(document, &style.decoration, selected_fill, ui, time, keyframed);
+	// Right after the fill, which color glyphs answer to.
+	if let Some(info) = color_font_info(document, time) {
+		appearance.insert(1, color_glyph_rows(document, &info, time));
+	}
+	groups.extend(appearance);
 	groups.push(vec![animator_rows(document, layer.instance.id(), time, ui)]);
 
 	let mut rows = column![].spacing(SPACE_1);
@@ -301,7 +299,7 @@ pub(crate) fn property_key_cluster<'a>(
 /// Whether `group`'s key cluster is shown. Character groups (size, tracking, axes, fill) only
 /// key the layer's default style, so they hide it while text is selected (`keyframed` false:
 /// the row then shows the selection's static span style); layer-level groups (leading,
-/// strokes) never change with the selection and always show it.
+/// strokes, palettes) never change with the selection and always show it.
 pub(crate) fn shows_key_cluster(group: TextPropertyKeyGroup, keyframed: bool) -> bool {
 	keyframed
 		|| matches!(
@@ -309,6 +307,8 @@ pub(crate) fn shows_key_cluster(group: TextPropertyKeyGroup, keyframed: bool) ->
 			TextPropertyKeyGroup::LineHeight
 				| TextPropertyKeyGroup::StrokeWidth(_)
 				| TextPropertyKeyGroup::StrokeColor(_)
+				| TextPropertyKeyGroup::Palette
+				| TextPropertyKeyGroup::PaletteColor(_)
 		)
 }
 

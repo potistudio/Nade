@@ -3286,9 +3286,14 @@ dependencies = [
 name = "nade_text_render"
 version = "0.0.1"
 dependencies = [
+ "flate2",
+ "imagesize",
  "nade_core",
  "nade_typography",
+ "png 0.18.1",
+ "resvg",
  "skrifa 0.44.0",
+ "tracing",
  "zeno",
 ]
 
@@ -3317,6 +3322,7 @@ dependencies = [
  "tracing",
  "unicode-bidi",
  "unicode-linebreak",
+ "unicode-properties",
  "unicode-segmentation",
 ]
 

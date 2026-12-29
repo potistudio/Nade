@@ -182,10 +182,27 @@ VerticalRl (縦書き: 上→下, 行送り 右→左)
 2. **第 3 優先（縦書きテーブル欠落時のフォールバック）**:
    欧文フォントなど縦書きテーブルを持たない場合、`x = builtin.advance_width(glyph) / 2`、`y = ascent_units`（`skrifa` メトリクスの `ascent`）を縦書き原点として返し、em ボックスがペン位置からぶら下がり行中心軸上に揃うよう配置する。
 
-#### `FontCatalog`（安全な `memmap2` ゼロコピー & ビットマップ専用絵文字除外）
+#### `FontCatalog`（安全な `memmap2` ゼロコピー & 描画可能検査）
 
 - **メモリマップ (`FontBytes::from_file`)**: ファイルを 1 回だけオープンし、`canonicalize()` でパスを解決して判定する（`canonicalize()` に失敗した場合は未解決パスを `is_system_readonly_font_path` へ渡さず、即座に `read_whole_file` によるヒープ読込へフォールバックする）。実行中のファイル切詰め/上書きによる未定義動作を防ぐため、長寿命の `memmap2::Mmap` 読み取り専用マップは **OS 管理の読み取り専用システムフォントディレクトリ**（`is_system_readonly_font_path`: macOS `/System/Library/Fonts`・`/System/Library/AssetsV2`、Linux `/usr/share/fonts`・`/usr/local/share/fonts`、Windows `%SystemRoot%\Fonts`）かつ **ファイルサイズ `>= MIN_MAPPED_FONT_BYTES`（`16 MiB`）** のみに限定される（`fontdb::Database::with_face_data` はフォールバック charmap 検査時に一時的なマップのみを使用）。カスタムフォント（`custom_path`）・ユーザー書き込み可能ディレクトリのフォント・16 MiB 未満のファイルおよびマップ失敗時はすべて `read_whole_file`（初期予約上限 `MAX_RESERVE = 256 MiB`）でヒープへ読み込まれる。バンドル 3 フォント（`Rubik/Rubik_regular.ttf`, `Inter/Inter_regular.otf`, `JetBrainsMono/JetBrainsMono-Regular.ttf`）は `include_bytes!` による静的バイナリ共有ビュー（`EMBEDDED_FONTS`）として常に利用可能。
-- **描画可能輪郭検査と競合安全キャッシュ (`FontCatalog::{face_bytes, load_path_bytes, custom_face}`, `ResolvedFontData::can_draw` / `FontCatalog::primary_can_draw`)**: `face_bytes`・`load_path_bytes`・`custom_face` はそれぞれ `write_lock(...).entry(...).or_insert(...).clone()` を用いた原子的な挿入・取得を行い、初回ロードでスレッド競合が起きても全呼び出し元がカタログ保持の一意な `FontBytes`（および `CustomFace`）を共有して `FontBytes::address()` の安定性を保証する。`font_has_bitmap_or_color_tables` で `sbix` / `CBDT` / `EBDT` / `COLR` / `SVG ` テーブルの有無を判定し、これらのテーブルを持たない純粋なモノクロベクタフォントでは、マップ済みグリフすべて（`U+2800` Braille Pattern Blank 等の意図的な空グリフを含む）を描画可能として受け入れる。一方、ビットマップ/カラーテーブルを持つフォントでは `is_inkless(ch)` または `glyph_has_outline`（`skrifa::outline_glyphs` 上で `line_to` / `quad_to` / `curve_to` を持つこと）を要求し、輪郭を持たないビットマップ専用カラー絵文字（Apple Color Emoji、Noto Color Emoji 等）をスキップして `TextLayout::has_missing_font` を立てる。判定結果は `FontBytes::address()`（共有バイト列のアドレス）ベースの `drawable_cache` (`(address, face_index, ch)`) および `color_table_cache` (`(address, face_index)`) でキャッシュするため、`primary_can_draw` の `primary` は `FontCatalog` が生涯保持する `FontBytes` 由来のフェイスであることが前提となる。
+- **描画可能輪郭検査と競合安全キャッシュ (`FontCatalog::{face_bytes, load_path_bytes, custom_face}`, `ResolvedFontData::can_draw` / `FontCatalog::primary_can_draw`)**: `face_bytes`・`load_path_bytes`・`custom_face` はそれぞれ `write_lock(...).entry(...).or_insert(...).clone()` を用いた原子的な挿入・取得を行い、初回ロードでスレッド競合が起きても全呼び出し元がカタログ保持の一意な `FontBytes`（および `CustomFace`）を共有して `FontBytes::address()` の安定性を保証する。`font_has_bitmap_or_color_tables` で `sbix` / `CBDT` / `EBDT` / `COLR` / `SVG ` テーブルの有無を判定し、これらのテーブルを持たない純粋なモノクロベクタフォントでは、マップ済みグリフすべて（`U+2800` Braille Pattern Blank 等の意図的な空グリフを含む）を描画可能として受け入れる。一方、ビットマップ/カラーテーブルを持つフォントでは `is_inkless(ch)` 、`glyph_has_outline`（`skrifa::outline_glyphs` 上で `line_to` / `quad_to` / `curve_to` を持つこと）、または `ColorGlyphFormat::of`（`COLR` / `SVG ` / `sbix` / `CBDT` のカラーグリフを持つこと）を要求し、どれも持たないグリフ（モノクロの `EBDT` ビットマップのみ等）をスキップして `TextLayout::has_missing_font` を立てる。判定結果は `FontBytes::address()`（共有バイト列のアドレス）ベースの `drawable_cache` (`(address, face_index, ch)`) および `color_table_cache` (`(address, face_index)`) でキャッシュするため、`primary_can_draw` の `primary` は `FontCatalog` が生涯保持する `FontBytes` 由来のフェイスであることが前提となる。
+
+- **絵文字のフォント選択 (`pick_font`, `FontCatalog::{primary_draws_emoji, resolve_emoji, resolve_text_form}`)**:
+  - **絵文字**: 既定で絵文字として表示する文字（`Emoji_Presentation`、`⌚` や `⭐` も含む）と `U+FE0F` 付きの文字。主フォントに文字用グリフがあっても絵文字フォントで描く。ただし主フォント自体が絵文字フォントか、その文字をカラーで描けるときは主フォントのまま。フォントは、ユーザーのフォールバックファミリのうちその文字をカラーで描けるものか絵文字フォント → OS のカラー絵文字フォント（Apple Color Emoji / Segoe UI Emoji / Noto Color Emoji 等）の順に探す。
+  - **文字**: `U+FE0E` 付きの文字と、既定で文字として表示する記号（`✈` 等）。フォールバックはカラーでないグリフを先に探し、カラー絵文字は最後の手段にする。`U+FE0E` のない記号では、ユーザーがフォールバックに選んだフォント（絵文字フォントを除く）ならカラーでも使う。`U+FE0E` 付きなら、主フォントがグリフを持たないときも、カラーグリフしか持たないときも、文字用グリフを持つフォントをどのカラーフォントよりも先に使う。
+  - **絵文字フォントの判定 (`is_emoji_font`)**: `😀` をカラーで描けるか、`😀` を持ちファミリ名に「emoji」を含む（モノクロの Noto Emoji 等）。`😀` を持つだけの本文用フォントは含めない。
+  - **キーキャップと国旗**: 部品（数字、`U+20E3`、地域指示子）のグリフが空で、合字だけに絵があるフォントが多い。部品を単独で描けないときは、書記素全体を整形して何か描かれるかで判定する (`draws_emoji`)。空の部品がそのまま残るフォント（国旗の片方だけを描くもの等）は使わない。
+  - 判定結果は、書記素とフォールバックファミリをキーにキャッシュする。
+  - 絵文字フォントの空白は幅が広いので、絵文字の後ろの空白は引き継がず主フォントで組む。
+
+#### カラーグリフ (`color_font`, `ColorGlyphStyle`)
+
+描画は [text-rendering.md](text-rendering.md#9-カラーグリフ) を参照。モデル側は `TextAppearance::color_glyphs` を持つ。
+
+- **`paint`**: `Font`（既定。フォントの色のまま、Fill は不透明度だけ効く）/ `Multiply`（フォントの色 × Fill。グラデーションとアニメーターの色も掛かる）/ `Fill`（形だけを Fill で塗る）。
+- **`palette`**: `CPAL` パレット番号。小数は隣り合うパレットの中間色で、キーフレームで滑らかに切り替わる。
+- **`overrides`**: パレットの色番号ごとの差し替え。RGBA をキーフレームできる。
+- **インスペクター**: レイアウトにカラーグリフがあるとき（`ColorFontInfo::of`）だけ「Emoji」の行を出し、`Original` / `Tint` / `Fill`、パレット、そのテキストが使う色を並べる。`SVG ` は使う色が分からないので、パレットの全色を（最大 64 色まで）並べる。
 
 ### 2.3 `TextOrientation` と縦中横（Tate-Chu-Yoko）
 
@@ -796,7 +813,7 @@ pub struct TextAnimator {
 
 1. **L1 `FontCatalog` (`nade_typography::font_catalog`)**:
    - システムフォント・`assets/fonts` バンドルフォント・組み込みバイナリ（`EMBEDDED_FONTS`）を `fontdb::Database` とファミリ/パス索引で管理し、`FontBytes`（1 回オープン後に `canonicalize()` 解決で判定し、失敗時は `read_whole_file` へ直行、OS 管理読み取り専用システムフォント領域かつ `>= MIN_MAPPED_FONT_BYTES` (16 MiB) のみ長寿命 `memmap2::Mmap`、その他は `read_whole_file` による最大 256 MiB 初期予約でのヒープコピー。`fontdb::Database::with_face_data` は一時マップのみ使用）を `entry(...).or_insert(...).clone()` で共有する。
-   - `char_cache`・`drawable_cache`・`color_table_cache`（後者 2 つはカタログ生涯保持の `FontBytes::address()` と `face_index` でキー付け）・`scan_cache` で文字単位のフォールバック解決と描画可能輪郭検査（純粋ベクタフォントは空輪郭を含む全マップ済みグリフ可、ビットマップ/カラーテーブル保有フォントは `is_inkless` または非空輪郭必須）をキャッシュする。
+   - `char_cache`・`drawable_cache`・`color_table_cache`（後者 2 つはカタログ生涯保持の `FontBytes::address()` と `face_index` でキー付け）・`scan_cache` で文字単位のフォールバック解決と描画可能輪郭検査（純粋ベクタフォントは空輪郭を含む全マップ済みグリフ可、ビットマップ/カラーテーブル保有フォントは `is_inkless`・非空輪郭・カラーグリフのいずれか必須）をキャッシュする。
 2. **L2 `TextLayoutCache` (`nade_typography::cache`)**:
    - **キャッシュキー (`LayoutCacheKey`)**: `catalog.id()` と `EvaluatedText` のレイアウト影響フィールド（`text`, `default_style`, `spans`, `kerning_overrides`, `paragraph`）の正規化バイト列（浮動小数は `-0.0` → `+0.0` および NaN を単一ビット列へ正規化する `canonical_bits` で厳密比較）。
    - `time`, `appearance`（グラデーション/ストローク/座布団）, `animators` をキーに含めないため、レイヤー移動・回転・不透明度変更・ストローク色アニメーション・テキストアニメーター再生中も **L2 キャッシュがヒットし再シェーピングしない**。
@@ -805,6 +822,7 @@ pub struct TextAnimator {
    - **2 系統の LRU**:
      - `outlines` (`OutlineKey`: `FaceKey` + `glyph_id` + `render_size` + `glyph_linear` + `variations`): デコード済み `GlyphOutline` を保持。上限 `2048` エントリ、マスク予算の 1/4（デフォルト **8 MiB**）。
      - `masks` (`GlyphMaskKey`: `OutlineKey` + `residual_linear` + `MaskStyleKey` + **`phase: [u8; 2]`**): ラスタライズ済み `GlyphMask` を保持。上限 **`DEFAULT_GLYPH_MASK_ENTRIES = 2048`** エントリ、**`DEFAULT_GLYPH_MASK_BYTES = 32 MiB`**（`32 << 20`）。
+     - カラーグリフ用に、描画済み RGBA 画像 `pictures`（マスクと同じ上限。キーにパレットの色を含む）、使う色と境界だけの `color_infos`（8192 エントリ、予算の 1/8）、フォントから読んだデータ `color_sources` と SVG 文書 `svg_documents`（各 512 エントリ、予算の 1/2）を別に持つ。画像からなぞった輪郭は `outlines` に入る。
    - **1/4 px サブピクセル位相 (`PHASE_STEPS = 4.0`)**: グリフのキャンバス配置座標の小数部を 1/4 px 単位（4×4 位相）で量子化してキャッシュするため、平行移動するタイトルやパン操作ではフレーム間でマスクを再利用できる。
    - **巨大マスクのキャッシュバイパス**: 単一マスクの推定サイズが **`MAX_CACHED_MASK_BYTES = 256 KiB`**（`256 << 10`、約 512×512 px）を超える巨大ズーム文字はキャッシュへ格納せず、可視領域へクリップして直接ラスタライズ（`rasterize_into`）する。
 

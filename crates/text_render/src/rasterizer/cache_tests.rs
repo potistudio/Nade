@@ -289,7 +289,7 @@ fn giant_glyphs_bypass_the_mask_cache() {
 	};
 	let glyph = &layout.glyphs[0];
 	let key = crate::cache::GlyphMaskKey {
-		outline: crate::cache::OutlineKey::new(glyph, 1.0, &Affine::IDENTITY),
+		outline: crate::cache::OutlineKey::new(glyph, 1.0, &Affine::IDENTITY, None),
 		linear: [0; 4],
 		style: crate::cache::MaskStyleKey::Fill { faux_bold: None },
 		phase: [0, 0],

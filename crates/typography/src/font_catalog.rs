@@ -12,8 +12,10 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
-pub use crate::model::font::font_family_from_legacy_path;
+pub use crate::color_font::{ColorGlyphFormat, has_color_tables};
+use crate::model::font::font_family_from_legacy_path;
 use crate::model::font::{DEFAULT_FONT_FAMILY, FontSpec, FontTag, is_bundled_font_path};
+use crate::shaper::{is_default_ignorable, shape_glyph_ids};
 
 /// Shared, immutable font file contents.
 ///
@@ -232,6 +234,17 @@ const COMMON_FALLBACK_FAMILIES: &[&str] = &[
 	"Noto Color Emoji",
 ];
 
+/// Families tried first for characters shown as emoji ([`FontCatalog::resolve_emoji`]).
+const EMOJI_FALLBACK_FAMILIES: &[&str] = &[
+	"Apple Color Emoji",
+	"Segoe UI Emoji",
+	"Noto Color Emoji",
+	"Twemoji",
+	"Twitter Color Emoji",
+	"JoyPixels",
+	"OpenMoji Color",
+];
+
 /// Identity of a loaded face, stable for the lifetime of a catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FontKey {
@@ -263,11 +276,16 @@ impl ResolvedFontData {
 		self.glyph_id(ch).is_some()
 	}
 
-	/// The face has a glyph for `ch` that the vector rasterizer can draw: a non-empty outline,
-	/// or any glyph for characters drawn without ink ([`is_inkless`]). Bitmap-only glyphs
-	/// (`sbix` / `CBDT` / `EBDT` color emoji with empty or missing outlines) do not count.
+	/// The face has a glyph for `ch` that the text renderer can draw: a non-empty outline, a
+	/// color glyph ([`ColorGlyphFormat`]), or any glyph for characters drawn without ink
+	/// ([`is_inkless`]). Monochrome bitmap glyphs (`EBDT`) without an outline do not count.
 	pub fn can_draw(&self, ch: char) -> bool {
 		self.font_ref().is_some_and(|font| can_draw(&font, ch))
+	}
+
+	/// The face draws `ch` in colors of its own.
+	pub fn draws_in_color(&self, ch: char) -> bool {
+		self.font_ref().is_some_and(|font| draws_in_color(&font, ch))
 	}
 }
 
@@ -349,6 +367,15 @@ struct CharCacheKey {
 	ch: char,
 }
 
+/// `(FontBytes::address, face index, emoji)`.
+type FaceEmojiKey = (usize, u32, Box<[char]>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EmojiCacheKey {
+	chars: Box<[char]>,
+	fallback_families: Box<[String]>,
+}
+
 /// Every font the app can use: system fonts plus the bundled `assets/fonts`.
 ///
 /// Thread safe; lookups cache font bytes, custom files and fallback decisions.
@@ -371,7 +398,16 @@ pub struct FontCatalog {
 	drawable_cache: RwLock<HashMap<(usize, u32, char), bool>>,
 	/// [`font_has_bitmap_or_color_tables`] per `(FontBytes::address, face index)`.
 	color_table_cache: RwLock<HashMap<(usize, u32), bool>>,
-	scan_cache: RwLock<HashMap<char, Option<ID>>>,
+	/// [`FontCatalog::resolve_text_form`] results.
+	text_form_cache: RwLock<HashMap<CharCacheKey, Option<ResolvedFontData>>>,
+	/// [`FontCatalog::resolve_emoji`] results per emoji and fallback families.
+	emoji_cache: RwLock<HashMap<EmojiCacheKey, Option<ResolvedFontData>>>,
+	/// [`draws_emoji`] of primary faces.
+	emoji_drawable_cache: RwLock<HashMap<FaceEmojiKey, bool>>,
+	/// First face covering a character, with color glyphs (`true`) or without.
+	scan_cache: RwLock<HashMap<(char, bool), Option<ID>>>,
+	/// [`FontCatalog::is_emoji_font`] per `(FontBytes::address, face index)`.
+	emoji_font_cache: RwLock<HashMap<(usize, u32), bool>>,
 	scan_order: OnceLock<Vec<ID>>,
 	/// `wght` axis range of each face looked at so far (`None`: no weight axis).
 	weight_ranges: RwLock<HashMap<ID, Option<(u16, u16)>>>,
@@ -485,6 +521,10 @@ impl FontCatalog {
 			drawable_cache: RwLock::new(HashMap::new()),
 			color_table_cache: RwLock::new(HashMap::new()),
 			scan_cache: RwLock::new(HashMap::new()),
+			emoji_font_cache: RwLock::new(HashMap::new()),
+			text_form_cache: RwLock::new(HashMap::new()),
+			emoji_cache: RwLock::new(HashMap::new()),
+			emoji_drawable_cache: RwLock::new(HashMap::new()),
 			scan_order: OnceLock::new(),
 			weight_ranges: RwLock::new(HashMap::new()),
 		}
@@ -607,9 +647,8 @@ impl FontCatalog {
 
 	/// A face that can draw `ch` ([`ResolvedFontData::can_draw`]): the primary font, its
 	/// `fallback_families`, well known system / bundled families, then any font in the catalog.
-	/// `None` if nothing covers `ch` with a drawable outline (bitmap-only color emoji faces are
-	/// skipped: the vector rasterizer would draw them invisible). Control characters always map
-	/// to the primary font.
+	/// `None` if nothing covers `ch` with a glyph the text renderer can draw. Control characters
+	/// always map to the primary font.
 	///
 	/// Resolves `primary` first (which may touch the file system for custom paths); callers that
 	/// already hold the resolved face should use [`FontCatalog::resolve_for_char_with_primary`].
@@ -643,6 +682,102 @@ impl FontCatalog {
 		let found = self.find_fallback(ch, fallback_families, weight, italic);
 		write_lock(&self.char_cache).insert(key, found.clone());
 		found
+	}
+
+	/// A face drawing `chars` (one emoji: a base with its modifiers, selectors and joiners) as an
+	/// emoji: those of the user's `fallback_families` that draw it in color or are emoji fonts,
+	/// then the color emoji fonts of the system. `None` when no such font is installed; callers
+	/// then fall back like for any other character. Decisions are cached.
+	pub fn resolve_emoji(&self, chars: &[char], fallback_families: &[String]) -> Option<ResolvedFontData> {
+		let key = EmojiCacheKey {
+			chars: chars.into(),
+			fallback_families: fallback_families.into(),
+		};
+		if let Some(cached) = read_lock(&self.emoji_cache).get(&key) {
+			return cached.clone();
+		}
+		let found = self.find_emoji(chars, fallback_families);
+		write_lock(&self.emoji_cache).insert(key, found.clone());
+		found
+	}
+
+	fn find_emoji(&self, chars: &[char], fallback_families: &[String]) -> Option<ResolvedFontData> {
+		let draws_all = |id: &ID| self.check_face(*id, |font| draws_emoji(font, chars));
+		let chosen = fallback_families
+			.iter()
+			.filter_map(|family| self.best_face_id(family, 400, false))
+			.filter(draws_all)
+			.filter_map(|id| self.face_data_for(id))
+			.find(|font| chars.iter().any(|ch| font.draws_in_color(*ch)) || self.is_emoji_font(font));
+		chosen.or_else(|| {
+			EMOJI_FALLBACK_FAMILIES
+				.iter()
+				.filter_map(|family| self.best_face_id(family, 400, false))
+				.find(draws_all)
+				.and_then(|id| self.face_data_for(id))
+		})
+	}
+
+	/// The primary face draws `chars` (one emoji, see [`Self::resolve_emoji`]) as an emoji: it is
+	/// an emoji font or draws the base in color. `primary` as in [`Self::primary_can_draw`].
+	pub fn primary_draws_emoji(&self, primary: &ResolvedFontData, chars: &[char]) -> bool {
+		let has_emoji = |base: &char| primary.draws_in_color(*base) || self.is_emoji_font(primary);
+		if !chars.first().is_some_and(has_emoji) {
+			return false;
+		}
+		let key = (primary.data.address(), primary.face_index, chars.into());
+		if let Some(cached) = read_lock(&self.emoji_drawable_cache).get(&key) {
+			return *cached;
+		}
+		let drawable = primary.font_ref().is_some_and(|font| draws_emoji(&font, chars));
+		write_lock(&self.emoji_drawable_cache).insert(key, drawable);
+		drawable
+	}
+
+	/// A face drawing `ch` as text (not in color), for a primary font that only has an emoji.
+	/// Decisions are cached.
+	pub fn resolve_text_form(
+		&self,
+		ch: char,
+		primary: &ResolvedFontData,
+		fallback_families: &[String],
+	) -> Option<ResolvedFontData> {
+		let key = CharCacheKey {
+			primary: primary.key.clone(),
+			primary_index: primary.face_index,
+			fallback_families: fallback_families.to_vec(),
+			ch,
+		};
+		if let Some(cached) = read_lock(&self.text_form_cache).get(&key) {
+			return cached.clone();
+		}
+		let (weight, italic) = self.face_style(&primary.key);
+		let found = self
+			.fallback_families(ch, fallback_families)
+			.filter_map(|family| self.best_face_id(family, weight, italic))
+			.find(|id| self.face_draws_plain(*id, ch))
+			.or_else(|| self.scan_for_char(ch, false))
+			.and_then(|id| self.face_data_for(id));
+		write_lock(&self.text_form_cache).insert(key, found.clone());
+		found
+	}
+
+	/// The font is made for emoji: it draws them in color, or is named after them (such as the
+	/// monochrome "Noto Emoji"). Text fonts that happen to have a few are not.
+	pub fn is_emoji_font(&self, font: &ResolvedFontData) -> bool {
+		const SAMPLE: char = '\u{1F600}';
+		let face = (font.data.address(), font.face_index);
+		if let Some(known) = read_lock(&self.emoji_font_cache).get(&face) {
+			return *known;
+		}
+		let is_named_emoji = || {
+			let font = font.font_ref()?;
+			let name = localized(&font, StringId::FAMILY_NAME)?;
+			Some(name.to_lowercase().contains("emoji"))
+		};
+		let is_emoji = font.draws_in_color(SAMPLE) || (font.can_draw(SAMPLE) && is_named_emoji().unwrap_or_default());
+		write_lock(&self.emoji_font_cache).insert(face, is_emoji);
+		is_emoji
 	}
 
 	/// [`ResolvedFontData::can_draw`] of a primary face. Pure vector faces decide from the
@@ -702,29 +837,47 @@ impl FontCatalog {
 		weight: u16,
 		italic: bool,
 	) -> Option<ResolvedFontData> {
-		let preferred = if is_cjk(ch) {
+		let best = |family: &str| self.best_face_id(family, weight, italic);
+		// A color font the user picked is fine for anything but the emoji form of a symbol.
+		let chosen = fallback_families
+			.iter()
+			.filter_map(|family| best(family))
+			.filter(|id| self.face_has_glyph(*id, ch))
+			.filter_map(|id| self.face_data_for(id))
+			.find(|font| !font.draws_in_color(ch) || !self.is_emoji_font(font));
+		if chosen.is_some() {
+			return chosen;
+		}
+		// Emoji ask for their font first (`resolve_emoji`); here an emoji is the last resort.
+		let id = self
+			.fallback_families(ch, &[])
+			.filter_map(best)
+			.find(|id| self.face_draws_plain(*id, ch))
+			.or_else(|| self.scan_for_char(ch, false))
+			.or_else(|| {
+				self.fallback_families(ch, fallback_families)
+					.filter_map(best)
+					.find(|id| self.face_has_glyph(*id, ch))
+			})
+			.or_else(|| self.scan_for_char(ch, true))?;
+		self.face_data_for(id)
+	}
+
+	/// The user's families, then the usual ones for `ch`.
+	fn fallback_families<'a>(&self, ch: char, chosen: &'a [String]) -> impl Iterator<Item = &'a str> + use<'a> {
+		let preferred: &'static [&'static str] = if is_cjk(ch) {
 			CJK_FALLBACK_FAMILIES
 		} else {
 			COMMON_FALLBACK_FAMILIES
 		};
-		let candidates = fallback_families
-			.iter()
-			.map(String::as_str)
-			.chain(preferred.iter().copied());
-		for family in candidates {
-			if let Some(id) = self.best_face_id(family, weight, italic)
-				&& self.face_has_glyph(id, ch)
-			{
-				return self.face_data_for(id);
-			}
-		}
-		let id = self.scan_for_char(ch)?;
-		self.face_data_for(id)
+		chosen.iter().map(String::as_str).chain(preferred.iter().copied())
 	}
 
-	/// First face (in a deterministic order) covering `ch`, cached per character.
-	fn scan_for_char(&self, ch: char) -> Option<ID> {
-		if let Some(cached) = read_lock(&self.scan_cache).get(&ch) {
+	/// First face (in a deterministic order) covering `ch`, cached per character. Faces that draw
+	/// it in color only count with `allow_color`.
+	fn scan_for_char(&self, ch: char, allow_color: bool) -> Option<ID> {
+		let key = (ch, allow_color);
+		if let Some(cached) = read_lock(&self.scan_cache).get(&key) {
 			return *cached;
 		}
 		let order = self.scan_order.get_or_init(|| {
@@ -739,8 +892,14 @@ impl FontCatalog {
 			});
 			faces.into_iter().map(|face| face.id).collect()
 		});
-		let found = order.iter().copied().find(|id| self.face_has_glyph(*id, ch));
-		write_lock(&self.scan_cache).insert(ch, found);
+		let found = order.iter().copied().find(|id| {
+			if allow_color {
+				self.face_has_glyph(*id, ch)
+			} else {
+				self.face_draws_plain(*id, ch)
+			}
+		});
+		write_lock(&self.scan_cache).insert(key, found);
 		found
 	}
 
@@ -879,16 +1038,26 @@ impl FontCatalog {
 		self.font_for_id(id).map(|font| font.data)
 	}
 
-	/// Fallback candidate check ([`can_draw`]) without caching the font bytes (`fontdb` memory
-	/// maps file sources for the duration of the check).
+	/// Fallback candidate check ([`can_draw`]).
 	fn face_has_glyph(&self, id: ID, ch: char) -> bool {
+		self.check_face(id, |font| can_draw(font, ch))
+	}
+
+	/// [`Self::face_has_glyph`], and not in color.
+	fn face_draws_plain(&self, id: ID, ch: char) -> bool {
+		self.check_face(id, |font| can_draw(font, ch) && !draws_in_color(font, ch))
+	}
+
+	/// `check` of a face, without caching the font bytes (`fontdb` memory maps file sources for
+	/// the duration of the check).
+	fn check_face(&self, id: ID, check: impl Fn(&FontRef<'_>) -> bool) -> bool {
 		if let Some(data) = read_lock(&self.data_by_id).get(&id).cloned() {
 			let index = self.db.face(id).map_or(0, |face| face.index);
-			return FontRef::from_index(&data, index).is_ok_and(|font| can_draw(&font, ch));
+			return FontRef::from_index(&data, index).is_ok_and(|font| check(&font));
 		}
 		self.db
 			.with_face_data(id, |data, index| {
-				FontRef::from_index(data, index).is_ok_and(|font| can_draw(&font, ch))
+				FontRef::from_index(data, index).is_ok_and(|font| check(&font))
 			})
 			.unwrap_or(false)
 	}
@@ -978,22 +1147,54 @@ fn nominal_glyph(font: &FontRef<'_>, ch: char) -> Option<u32> {
 		.filter(|glyph| *glyph != 0)
 }
 
-/// `ch` maps to a glyph the vector rasterizer can draw. In a pure vector font every mapped glyph
+/// `ch` maps to a glyph the text renderer can draw. In a pure vector font every mapped glyph
 /// counts (an empty outline is that glyph's intended rendering, e.g. U+2800 BRAILLE PATTERN
-/// BLANK); a font with bitmap or color tables needs a non-empty outline, or a character drawn
-/// without ink, since its outlines may be empty placeholders for bitmaps.
+/// BLANK); a font with bitmap or color tables needs a non-empty outline, a color glyph, or a
+/// character drawn without ink, since its outlines may be empty placeholders for bitmaps.
 fn can_draw(font: &FontRef<'_>, ch: char) -> bool {
 	let Some(glyph) = nominal_glyph(font, ch) else {
 		return false;
 	};
-	!font_has_bitmap_or_color_tables(font) || is_inkless(ch) || glyph_has_outline(font, glyph)
+	!font_has_bitmap_or_color_tables(font)
+		|| is_inkless(ch)
+		|| glyph_has_outline(font, glyph)
+		|| ColorGlyphFormat::of(font, glyph).is_some()
+}
+
+/// The font draws `chars`, one emoji with its modifiers, selectors and joiners. Emoji fonts often
+/// leave the parts of keycaps and flags empty and only draw the ligature, so parts that cannot be
+/// drawn on their own are shaped together. None of them may be left over as its empty glyph: half
+/// a flag is no flag.
+fn draws_emoji(font: &FontRef<'_>, chars: &[char]) -> bool {
+	let mut visible = chars.iter().filter(|ch| !is_default_ignorable(**ch));
+	if visible.clone().all(|ch| can_draw(font, *ch)) {
+		return true;
+	}
+	if !visible.all(|ch| nominal_glyph(font, *ch).is_some()) {
+		return false;
+	}
+	let mut is_drawn = false;
+	for (glyph, index) in shape_glyph_ids(font, chars) {
+		if glyph_has_outline(font, glyph) || ColorGlyphFormat::of(font, glyph).is_some() {
+			is_drawn = true;
+		} else if chars
+			.get(index)
+			.is_some_and(|ch| !is_default_ignorable(*ch) && nominal_glyph(font, *ch) == Some(glyph))
+		{
+			return false;
+		}
+	}
+	is_drawn
 }
 
 /// The face carries bitmap (`sbix` / `CBDT` / `EBDT`) or color (`COLR` / `SVG `) glyph tables.
 fn font_has_bitmap_or_color_tables(font: &FontRef<'_>) -> bool {
-	[*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
-		.iter()
-		.any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
+	has_color_tables(font) || font.table_data(skrifa::Tag::new(b"EBDT")).is_some()
+}
+
+/// The nominal glyph of `ch` has colors of its own.
+fn draws_in_color(font: &FontRef<'_>, ch: char) -> bool {
+	has_color_tables(font) && nominal_glyph(font, ch).is_some_and(|glyph| ColorGlyphFormat::of(font, glyph).is_some())
 }
 
 /// The glyph has at least one outline drawing command (`glyf` / `CFF` / `CFF2`). Bitmap-only
@@ -1496,56 +1697,250 @@ mod tests {
 			}
 		}
 		assert!(blank > 0, "a bundled font maps a blank, non-inkless glyph");
+	}
 
-		// Bitmap / color emoji faces still need real outlines.
-		let catalog = FontCatalog::global();
-		for family in ["Apple Color Emoji", "Noto Color Emoji"] {
-			if let Some(id) = catalog.best_face_id(family, 400, false)
-				&& let Some(data) = catalog.face_data_for(id)
-				&& let Some(font) = data.font_ref()
-			{
-				assert!(font_has_bitmap_or_color_tables(&font), "{family}");
-				assert!(!can_draw(&font, '😀'), "{family}");
-			}
-		}
+	/// The color test font `name` (see `tests/fonts/generate.py`), loaded as a custom font file.
+	fn color_font(catalog: &FontCatalog, name: &str) -> ResolvedFontData {
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts").join(name);
+		let font = catalog.resolve_font(&FontSpec {
+			custom_path: Some(path),
+			..FontSpec::default()
+		});
+		assert!(!font.is_missing && font.family.starts_with("Nade Test"), "{name}");
+		font.data
 	}
 
 	#[test]
-	fn bitmap_only_emoji_never_resolve_silently() {
+	fn color_glyphs_are_drawable_without_an_outline() {
+		let catalog = catalog();
+		for (name, ch, format) in [
+			("colr.ttf", 'C', ColorGlyphFormat::Colr),
+			("svg.ttf", 'A', ColorGlyphFormat::Svg),
+			("sbix.ttf", 'A', ColorGlyphFormat::Sbix),
+			("cbdt.ttf", 'A', ColorGlyphFormat::Cbdt),
+		] {
+			let data = color_font(&catalog, name);
+			let font = data.font_ref().unwrap();
+			let glyph = nominal_glyph(&font, ch).unwrap();
+			assert!(!glyph_has_outline(&font, glyph), "{name}");
+			assert_eq!(ColorGlyphFormat::of(&font, glyph), Some(format), "{name}");
+			assert!(data.can_draw(ch) && catalog.primary_can_draw(&data, ch), "{name}");
+			assert!(!data.can_draw('Z'), "{name}");
+		}
+		// The plain glyph of a color font is an ordinary outline.
+		let data = color_font(&catalog, "colr.ttf");
+		let font = data.font_ref().unwrap();
+		assert_eq!(ColorGlyphFormat::of(&font, nominal_glyph(&font, 'A').unwrap()), None);
+	}
+
+	/// Emoji fonts leave the parts of keycaps and flags empty and only draw their ligatures.
+	#[test]
+	fn keycaps_and_flags_are_drawn_as_ligatures() {
+		let mut catalog = catalog();
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/emoji.ttf");
+		let as_primary = FontSpec {
+			custom_path: Some(path.clone()),
+			..FontSpec::default()
+		};
+		let ids = catalog.db.load_font_source(Source::File(path));
+		catalog
+			.family_index
+			.insert(normalize_family("Nade Test Emoji"), ids.to_vec());
+		let as_fallback = FontSpec {
+			fallback_families: vec!["Nade Test Emoji".into()],
+			..FontSpec::default()
+		};
+		for spec in [as_primary, as_fallback] {
+			for (text, is_covered) in [
+				("😀", true),
+				("1\u{FE0F}\u{20E3}", true),
+				("🇯🇵", true),
+				// No ligature, nothing to see.
+				("🇯🇽", false),
+				// Half a flag.
+				("🇯🇼", false),
+			] {
+				let mut document = crate::model::document::TextDocument::new(text);
+				document.default_style.font = spec.clone();
+				let layout = crate::layout::layout_text(&document.evaluate(0.0), &catalog);
+				assert_eq!(layout.has_missing_font, !is_covered, "{text}");
+				if is_covered {
+					let glyph = &layout.glyphs[0];
+					let format = ColorGlyphFormat::of(&glyph.font_ref().unwrap(), glyph.glyph_id);
+					assert_eq!(
+						(layout.glyphs.len(), format),
+						(1, Some(ColorGlyphFormat::Colr)),
+						"{text}"
+					);
+				}
+			}
+			// A plain digit stays with the text.
+			let one = catalog.resolve_for_char('1', &spec).unwrap();
+			assert!(one.can_draw('1') && !catalog.is_emoji_font(&one));
+		}
+	}
+
+	/// U+FE0E finds a plain glyph before the color fonts among the user's fallbacks. Without it,
+	/// the user's choice counts.
+	#[test]
+	fn text_forms_prefer_plain_fallbacks() {
+		let mut catalog = catalog();
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/colr.ttf");
+		let ids = catalog.db.load_font_source(Source::File(path));
+		catalog
+			.family_index
+			.insert(normalize_family("Nade Test COLR"), ids.to_vec());
+		let spec = FontSpec {
+			fallback_families: vec!["Nade Test COLR".into()],
+			..FontSpec::default()
+		};
+		assert!(!catalog.resolve_font(&spec).data.has_glyph('❤'));
+		for (text, in_color) in [("❤\u{FE0E}", false), ("❤", true)] {
+			let mut document = crate::model::document::TextDocument::new(text);
+			document.default_style.font = spec.clone();
+			let layout = crate::layout::layout_text(&document.evaluate(0.0), &catalog);
+			let glyph = &layout.glyphs[0];
+			let format = ColorGlyphFormat::of(&glyph.font_ref().unwrap(), glyph.glyph_id);
+			assert_eq!((format.is_some(), layout.has_missing_font), (in_color, false), "{text}");
+		}
+	}
+
+	/// Bitmaps the renderer has no use for do not keep a character from other fonts.
+	#[test]
+	fn grey_bitmaps_do_not_count_as_color_glyphs() {
+		let catalog = catalog();
+		let data = color_font(&catalog, "cbdt.ttf");
+		assert!(data.has_glyph('B') && !data.can_draw('B'));
+		assert!(!catalog.primary_can_draw(&data, 'B'));
+	}
+
+	/// Family of the font `text` is set in on this machine, with `fallback` families.
+	fn family_of(text: &str, fallback: &[&str]) -> String {
 		let catalog = FontCatalog::global();
-		let primary = FontSpec::default();
-		// Whatever the system has: a face that resolves really draws the character with
-		// outlines, and a bitmap-only color emoji face is never picked.
-		for ch in ['😀', '🎉', '♥'] {
-			let resolved = catalog.resolve_for_char(ch, &primary);
-			if let Some(data) = &resolved {
+		let mut document = crate::model::document::TextDocument::new(text);
+		document.default_style.font.fallback_families = fallback.iter().map(ToString::to_string).collect();
+		let layout = crate::layout::layout_text(&document.evaluate(0.0), catalog);
+		let FontKey::Database(id) = &layout.glyphs[0].font_key else {
+			panic!("a font file");
+		};
+		catalog.db.face(*id).unwrap().families[0].0.clone()
+	}
+
+	/// Symbols stay text unless they are asked for as emoji, and the other way around.
+	#[test]
+	fn emoji_and_text_forms_choose_their_fonts() {
+		let catalog = FontCatalog::global();
+		let Some(emoji) = catalog.resolve_emoji(&['😀'], &[]) else {
+			return;
+		};
+		let FontKey::Database(id) = &emoji.key else {
+			panic!("a font file");
+		};
+		let emoji_family = catalog.db.face(*id).unwrap().families[0].0.clone();
+		assert_eq!(family_of("✈\u{FE0F}", &[]), emoji_family);
+		if catalog.scan_for_char('✈', false).is_some() {
+			assert_ne!(family_of("✈", &[]), emoji_family);
+			assert_ne!(family_of("✈\u{FE0E}", &[]), emoji_family);
+			// Even if the emoji font is the user's fallback, or the font of the text.
+			assert_ne!(family_of("✈\u{FE0E}", &[&emoji_family]), emoji_family);
+			let text = catalog.resolve_text_form('✈', &emoji, &[]).unwrap();
+			assert!(text.can_draw('✈') && !text.draws_in_color('✈'));
+		}
+		// A text font's own symbol does not replace a requested emoji ("Inter" is bundled).
+		let inter = catalog.resolve_family("Inter", 400, false).unwrap().data;
+		assert!(inter.can_draw('❤') && !catalog.is_emoji_font(&inter));
+		assert_eq!(family_of("❤\u{FE0F}", &["Inter"]), emoji_family);
+		assert_eq!(family_of("❤", &["Inter"]), "Inter");
+		assert!(catalog.is_emoji_font(&emoji));
+	}
+
+	#[test]
+	fn color_font_info_lists_the_entries_of_the_text() {
+		use crate::color_font::ColorFontInfo;
+		use crate::model::appearance::ColorGlyphStyle;
+		let catalog = catalog();
+		let mut style = ColorGlyphStyle::default();
+		let info = |font: &str, text: &str, style: &ColorGlyphStyle| {
+			let mut document = crate::model::document::TextDocument::new(text);
+			document.default_style.font.custom_path =
+				Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts").join(font));
+			ColorFontInfo::of(&crate::layout::layout_text(&document.evaluate(0.0), &catalog), style)
+		};
+		let (red, blue, green) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+		// Plain glyphs of a color font have no colors.
+		assert_eq!(info("colr.ttf", "AA", &style), None);
+		let entries = |entries: &[(u16, [f32; 4])]| {
+			Some(ColorFontInfo {
+				palettes: 2,
+				entries: entries.to_vec(),
+			})
+		};
+		assert_eq!(info("colr.ttf", "AH", &style), entries(&[(2, green)]));
+		assert_eq!(info("colr.ttf", "GCB", &style), entries(&[(0, red), (1, blue)]));
+		assert_eq!(info("svg.ttf", "A", &style), entries(&[(0, red), (1, blue)]));
+		assert_eq!(info("cbdt.ttf", "A", &style), Some(ColorFontInfo::default()));
+		style.palette = 1.0;
+		style.set_override(1, red);
+		assert_eq!(info("colr.ttf", "B", &style), entries(&[(0, green), (1, red)]));
+	}
+
+	#[test]
+	fn palette_colors_blend_and_yield_to_overrides() {
+		use crate::color_font::palette_color;
+		use crate::model::appearance::ColorGlyphStyle;
+		let data = color_font(&catalog(), "colr.ttf");
+		let font = data.font_ref().unwrap();
+		let color = |palette: f32, entry: u16| {
+			let mut style = ColorGlyphStyle {
+				palette,
+				..ColorGlyphStyle::default()
+			};
+			style.set_override(2, [0.1, 0.2, 0.3, 0.4]);
+			palette_color(&font, &style, entry)
+		};
+		assert_eq!(color(0.0, 0), Some([1.0, 0.0, 0.0, 1.0]));
+		assert_eq!(color(1.0, 0), Some([0.0, 1.0, 0.0, 1.0]));
+		assert_eq!(color(0.5, 0), Some([0.5, 0.5, 0.0, 1.0]));
+		// Out of range indices stay on the last / first palette.
+		assert_eq!(color(9.0, 0), color(1.0, 0));
+		assert_eq!(color(f32::NAN, 0), color(0.0, 0));
+		assert_eq!(color(1.0, 2), Some([0.1, 0.2, 0.3, 0.4]));
+		assert_eq!(color(0.0, 3), None);
+	}
+
+	#[test]
+	fn emoji_never_resolve_silently_blank() {
+		let catalog = FontCatalog::global();
+		let emoji_font = catalog.resolve_emoji(&['😀'], &[]);
+		for text in ["😀", "🎉", "♥", "❤️", "1️⃣", "👍🏽", "🇯🇵"] {
+			let layout =
+				crate::layout::layout_text(&crate::model::document::TextDocument::new(text).evaluate(0.0), catalog);
+			// Either it is flagged missing, or every glyph can be drawn.
+			for glyph in layout.glyphs.iter().filter(|_| !layout.has_missing_font) {
+				let font = glyph.font_ref().unwrap();
 				assert!(
-					data.can_draw(ch),
-					"{ch} resolved to a face without an outline: {data:?}"
+					glyph_has_outline(&font, glyph.glyph_id) || ColorGlyphFormat::of(&font, glyph.glyph_id).is_some(),
+					"{text}: invisible but not flagged missing"
 				);
 			}
-			let mut document = crate::model::document::TextDocument::new(ch.to_string());
-			document.default_style.font_size = 64.0;
-			let evaluated = document.evaluate(0.0);
-			let layout = crate::layout::layout_text(&evaluated, catalog);
-			// Either it is flagged missing, or it has an outline to draw.
-			let has_ink = layout
-				.glyphs
-				.iter()
-				.filter_map(crate::layout::glyph_ink_bounds)
-				.any(|bounds| !bounds.is_empty());
-			assert!(
-				layout.has_missing_font || has_ink,
-				"{ch}: invisible but not flagged missing"
-			);
-			assert_eq!(layout.has_missing_font, resolved.is_none(), "{ch}");
-		}
-		// The bitmap-only emoji family itself, when installed, cannot draw an emoji.
-		for family in ["Apple Color Emoji", "Noto Color Emoji"] {
-			if let Some(id) = catalog.best_face_id(family, 400, false) {
-				assert!(!catalog.face_has_glyph(id, '😀'), "{family} draws 😀 with outlines?");
+			// An installed color emoji font wins over monochrome symbol fonts; "♥" alone is text.
+			if let Some(emoji_font) = &emoji_font
+				&& text != "♥"
+			{
+				assert!(!layout.has_missing_font, "{text}");
+				assert!(
+					layout.glyphs.iter().all(|glyph| glyph.font_key == emoji_font.key),
+					"{text} is not drawn as an emoji"
+				);
 			}
 		}
+		// Spaces after an emoji stay those of the text font.
+		let layout = crate::layout::layout_text(
+			&crate::model::document::TextDocument::new("a 😀 b").evaluate(0.0),
+			catalog,
+		);
+		let space = |glyph: usize| (&layout.glyphs[glyph].font_key, layout.glyphs[glyph].advance);
+		assert_eq!(space(1), space(3));
 	}
 
 	#[test]

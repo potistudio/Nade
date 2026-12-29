@@ -20,12 +20,15 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use harfrust::font::{BuiltinFontFuncs, FontFuncs};
-use harfrust::{Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation};
+use harfrust::{
+	BufferClusterLevel, Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation,
+};
 use skrifa::instance::{Location, Size};
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::layout::LangSys;
 use skrifa::{FontRef, MetadataProvider};
 use unicode_bidi::{BidiClass, BidiInfo, Level};
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::font_catalog::{FontCatalog, FontKey, ResolvedFont, ResolvedFontData};
@@ -701,9 +704,15 @@ impl FontFuncs for VerticalOriginFuncs {
 	}
 }
 
-/// Font for one grapheme: the primary font when it can draw every character (a bitmap-only
-/// glyph does not count: see [`FontCatalog::resolve_for_char_with_primary`]), the previous run's
-/// font for whitespace / invisible characters it covers, otherwise the catalog fallback.
+/// Font for one grapheme: the primary font when it can draw every character (see
+/// [`FontCatalog::resolve_for_char_with_primary`]), the previous run's font for whitespace /
+/// invisible characters it covers (except the em wide spaces of emoji fonts), a color emoji font
+/// for emoji, otherwise the catalog fallback.
+///
+/// Emoji are characters shown as one by default and those with the variation selector U+FE0F: they
+/// get the emoji font even where the primary font has a text glyph, unless it is an emoji font or
+/// draws the character in color itself. U+FE0E asks for the text glyph, wherever there is one.
+///
 /// The flag is set when no font covers the grapheme (it is drawn with the primary font's
 /// `.notdef`). Fallback lookup reuses the resolved primary face, so it never re-resolves the
 /// [`FontSpec`] or touches the file system.
@@ -721,8 +730,26 @@ fn pick_font(
 	if visible.iter().all(|ch| ch.is_whitespace())
 		&& let Some(previous) = previous
 		&& visible.iter().all(|ch| previous.has_glyph(*ch))
+		&& !catalog.is_emoji_font(previous)
 	{
 		return (previous.clone(), false);
+	}
+	let is_text = chars.contains(&TEXT_PRESENTATION);
+	let is_emoji =
+		chars.contains(&EMOJI_PRESENTATION) || (!is_text && visible.iter().any(|ch| has_emoji_presentation(*ch)));
+	if is_emoji {
+		if catalog.primary_draws_emoji(&primary.data, chars) {
+			return (primary.data.clone(), false);
+		}
+		if let Some(font) = catalog.resolve_emoji(chars, fallback_families) {
+			return (font, false);
+		}
+	}
+	if is_text
+		&& (primary.data.draws_in_color(first) || !catalog.primary_can_draw(&primary.data, first))
+		&& let Some(font) = catalog.resolve_text_form(first, &primary.data, fallback_families)
+	{
+		return (font, false);
 	}
 	if visible
 		.iter()
@@ -736,8 +763,42 @@ fn pick_font(
 	}
 }
 
+/// Glyphs of `chars` shaped on their own with the default features, each with the index of its
+/// (first) character.
+pub(crate) fn shape_glyph_ids(font: &FontRef<'_>, chars: &[char]) -> Vec<(u32, usize)> {
+	let mut buffer = UnicodeBuffer::new();
+	buffer.set_cluster_level(BufferClusterLevel::Characters);
+	for (index, ch) in chars.iter().enumerate() {
+		buffer.add(*ch, index as u32);
+	}
+	buffer.guess_segment_properties();
+	let data = ShaperData::new(font);
+	let output = data.shaper(font).build().shape(buffer, ShapeOptions::new());
+	output
+		.glyph_infos()
+		.iter()
+		.map(|info| (info.glyph_id, info.cluster as usize))
+		.collect()
+}
+
+/// Variation selector 15: the text form of the character before it.
+const TEXT_PRESENTATION: char = '\u{FE0E}';
+/// Variation selector 16: the emoji form of the character before it.
+const EMOJI_PRESENTATION: char = '\u{FE0F}';
+
+/// Shown as an emoji unless a variation selector says otherwise (`Emoji_Presentation`).
+fn has_emoji_presentation(ch: char) -> bool {
+	matches!(
+		ch.emoji_status(),
+		EmojiStatus::EmojiPresentation
+			| EmojiStatus::EmojiPresentationAndModifierBase
+			| EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+			| EmojiStatus::EmojiPresentationAndEmojiComponent
+	)
+}
+
 /// Joiners, variation selectors and tag characters: shaped with their base, never matched alone.
-fn is_default_ignorable(ch: char) -> bool {
+pub(crate) fn is_default_ignorable(ch: char) -> bool {
 	matches!(
 		u32::from(ch),
 		0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF

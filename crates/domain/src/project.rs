@@ -555,7 +555,9 @@ impl Project {
 ///    alpha is read (`color.alpha`); older files play sequences at the composition rate and
 ///    read alpha as Auto, and older versions refuse these files instead of retiming such
 ///    layers or showing their edges wrong.
-const PROJECT_FORMAT: u32 = 11;
+/// 12: text layers may set how color glyphs are drawn (`color_glyphs`) and animate their palette;
+///    older versions refuse these files instead of silently dropping the palette.
+const PROJECT_FORMAT: u32 = 12;
 
 /// Upper bound on the node count a project file may declare (each one is allocated on open).
 const MAX_PROJECT_NODES: usize = 1_000_000;

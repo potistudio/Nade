@@ -5,9 +5,9 @@ use nade_core::color::{AlphaMode, InputColorSpace, Look, ViewTransform};
 use nade_core::{BlendMode, CompositionId, InstanceId};
 use nade_domain::{EffectKind, EffectStack, Instance, TransformProperty};
 use nade_typography::{
-	AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, FillStyle, FontTag, GradientScope,
-	LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, PaintOrder, RangeShape, RangeUnit, StrokeJoin,
-	StrokePosition, TextAlign, TextAnimatorPreset, TextEffectScope, TextOrientation, TextPropertyChannel,
+	AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, ColorGlyphPaint, FillStyle, FontTag,
+	GradientScope, LineBreakMode, LineHeightMode, OpenTypeFeatures, OverflowMode, PaintOrder, RangeShape, RangeUnit,
+	StrokeJoin, StrokePosition, TextAlign, TextAnimatorPreset, TextEffectScope, TextOrientation, TextPropertyChannel,
 	TextTransform, WritingMode,
 };
 
@@ -232,6 +232,10 @@ pub enum TextPropertyKeyGroup {
 	StrokeWidth(u32),
 	/// The RGBA channels of the stroke with this id.
 	StrokeColor(u32),
+	/// Palette of the color glyphs.
+	Palette,
+	/// The RGBA channels of this palette entry's override.
+	PaletteColor(u16),
 	/// One variable font axis of the default style.
 	Variation(FontTag),
 }
@@ -246,6 +250,8 @@ impl TextPropertyKeyGroup {
 			Self::FillColor => TextPropertyChannel::FILL_COLOR.to_vec(),
 			Self::StrokeWidth(id) => vec![TextPropertyChannel::StrokeWidth(id)],
 			Self::StrokeColor(id) => TextPropertyChannel::stroke_color(id).to_vec(),
+			Self::Palette => vec![TextPropertyChannel::Palette],
+			Self::PaletteColor(entry) => TextPropertyChannel::palette_color(entry).to_vec(),
 			Self::Variation(tag) => vec![TextPropertyChannel::Variation(tag)],
 		}
 	}
@@ -258,6 +264,8 @@ impl TextPropertyKeyGroup {
 			Self::FillColor => "Fill Color",
 			Self::StrokeWidth(_) => "Stroke Width",
 			Self::StrokeColor(_) => "Stroke Color",
+			Self::Palette => "Palette",
+			Self::PaletteColor(_) => "Palette Color",
 			Self::Variation(_) => "Variation",
 		}
 	}
@@ -554,6 +562,18 @@ pub enum TextEdit {
 	AddGradientStop,
 	RemoveGradientStop(usize),
 
+	// Appearance: color glyphs (color fonts, emoji).
+	SetColorGlyphPaint(ColorGlyphPaint),
+	/// `CPAL` palette; a fraction blends two neighbors.
+	SetPalette(f32),
+	/// Color a palette entry is replaced with (adds the override when there is none).
+	SetPaletteColor {
+		entry: u16,
+		color: [f32; 4],
+	},
+	/// Back to the font's color.
+	RemovePaletteColor(u16),
+
 	// Appearance: strokes.
 	/// Append a black, 4 px, outside, round stroke.
 	AddStroke,
@@ -759,6 +779,8 @@ mod tests {
 			TextPropertyKeyGroup::FillColor,
 			TextPropertyKeyGroup::StrokeWidth(1),
 			TextPropertyKeyGroup::StrokeColor(1),
+			TextPropertyKeyGroup::Palette,
+			TextPropertyKeyGroup::PaletteColor(1),
 			TextPropertyKeyGroup::Variation(FontTag::WEIGHT),
 		];
 		let mut seen: Vec<TextPropertyChannel> = Vec::new();

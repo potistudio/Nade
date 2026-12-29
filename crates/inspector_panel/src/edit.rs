@@ -493,6 +493,26 @@ fn edit_text(
 				stops.remove(index.min(stops.len() - 1));
 			}
 		}
+		TextEdit::SetColorGlyphPaint(paint) => document.appearance.color_glyphs.paint = paint,
+		TextEdit::SetPalette(palette) => {
+			if palette.is_finite() {
+				document.set_property_at(TextPropertyChannel::Palette, time, palette.max(0.0));
+			}
+		}
+		TextEdit::SetPaletteColor { entry, color } => {
+			let color = clamp_color(color);
+			if document.appearance.color_glyphs.override_of(entry).is_none() {
+				document.appearance.color_glyphs.set_override(entry, color);
+			}
+			for (channel, value) in TextPropertyChannel::palette_color(entry).into_iter().zip(color) {
+				document.set_property_at(channel, time, value);
+			}
+		}
+		TextEdit::RemovePaletteColor(entry) => {
+			let overrides = &mut document.appearance.color_glyphs.overrides;
+			overrides.retain(|over| over.entry != entry);
+			document.animation.remove_palette_override(entry);
+		}
 		TextEdit::AddStroke => {
 			document.appearance.add_stroke(TextStroke::default());
 		}
@@ -1403,9 +1423,9 @@ mod tests {
 	use nade_core::{InstanceId, NodeId};
 	use nade_domain::EffectKind;
 	use nade_typography::{
-		AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, LineBreakMode, OverflowMode, PaintOrder,
-		RangeShape, RangeUnit, StrokeJoin, StrokePosition, TextAlign, TextAnimatorPreset, TextOrientation,
-		TextTransform, WritingMode,
+		AnchorGrouping, AnimatorChannel, BackgroundScope, BlockAlign, BoxMode, ColorGlyphPaint, LineBreakMode,
+		OverflowMode, PaintOrder, RangeShape, RangeUnit, StrokeJoin, StrokePosition, TextAlign, TextAnimatorPreset,
+		TextOrientation, TextTransform, WritingMode,
 	};
 
 	fn layer() -> Instance {
@@ -2673,6 +2693,55 @@ mod tests {
 		let doc = document(&obj);
 		assert!(!doc.animation.is_animated(width));
 		assert!(!doc.animation.is_animated(TextPropertyChannel::StrokeColor(id, 0)));
+	}
+
+	/// Color glyph edits: the paint mode is static, the palette and its overrides key like any
+	/// property, and a removed override drops its tracks.
+	#[test]
+	fn color_glyph_edits_follow_their_keys() {
+		let mut obj = text_layer();
+		edit(&mut obj, TextEdit::SetColorGlyphPaint(ColorGlyphPaint::Multiply));
+		edit(&mut obj, TextEdit::SetPalette(-3.0));
+		edit(&mut obj, TextEdit::SetPalette(f32::NAN));
+		let style = &document(&obj).appearance.color_glyphs;
+		assert_eq!((style.paint, style.palette), (ColorGlyphPaint::Multiply, 0.0));
+
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::Palette),
+			0.0,
+		);
+		text_edit_at(&mut obj, TextEdit::SetPalette(1.0), 2.0);
+		let doc = document(&obj);
+		let halfway = doc.property_at(TextPropertyChannel::Palette, 1.0).unwrap();
+		assert!((halfway - 0.5).abs() < 1e-4, "{halfway}");
+		assert_eq!(doc.appearance.color_glyphs.palette, 0.0);
+
+		let color = [1.0, 0.5, 0.0, 1.0];
+		text_edit_at(&mut obj, TextEdit::SetPaletteColor { entry: 3, color }, 1.0);
+		assert_eq!(document(&obj).appearance.color_glyphs.override_of(3), Some(color));
+		text_edit_at(
+			&mut obj,
+			TextEdit::TogglePropertyKey(TextPropertyKeyGroup::PaletteColor(3)),
+			1.0,
+		);
+		text_edit_at(
+			&mut obj,
+			TextEdit::SetPaletteColor {
+				entry: 3,
+				color: [0.0, 9.0, 0.0, 1.0],
+			},
+			2.0,
+		);
+		let doc = document(&obj);
+		assert_eq!(doc.appearance.color_glyphs.override_of(3), Some(color));
+		let evaluated = doc.evaluate(2.0).appearance.color_glyphs;
+		assert_eq!(evaluated.override_of(3), Some([0.0, 1.0, 0.0, 1.0]));
+
+		text_edit_at(&mut obj, TextEdit::RemovePaletteColor(3), 2.0);
+		let doc = document(&obj);
+		assert!(doc.appearance.color_glyphs.overrides.is_empty());
+		assert!(!doc.animation.is_animated(TextPropertyChannel::PaletteColor(3, 0)));
 	}
 
 	/// Variable axis edits key the axis once its row is animated.

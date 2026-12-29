@@ -84,6 +84,15 @@
 //!   the layer-wide stroke order. A glyph whose animated width is zero has no stroke and no drop
 //!   silhouette. Shrink-to-fit scales stroke widths (after the animators) and offsets.
 //!
+//! **Color glyphs** (color fonts, emoji) go through the same passes: the alpha of the drawn glyph
+//! is its fill coverage, its strokes run around the outline traced from that alpha (and end there,
+//! even where the glyph is translucent). Where glyphs overlap, the one with the most ink (coverage
+//! times alpha) shows, with strokes or without. Their color
+//! is chosen per pixel by [`ColorGlyphPaint`]: the font's own (with the opacity of the fill), the
+//! font's multiplied by the fill, or the fill alone. An animated `fill_color` is part of the
+//! fill, so it tints `Multiply` and `Fill` and leaves the font's own colors alone (except the
+//! parts the font draws in the text color).
+//!
 //! Decorations follow their clusters (span and block offset through the animated matrix) and
 //! fade with them; background boxes stay static, like the layout box the gizmos show.
 //!
@@ -96,10 +105,11 @@ use super::shader::{Shader, premultiply};
 use super::shape::{ScreenMap, box_coverage, canvas_bounds};
 use super::{GlyphShape, PreparedGlyph, RasterBuffers, intersect, pixel_rect};
 use crate::cache::GlyphMaskCache;
+use crate::color::ColorPaint;
 use nade_typography::animator::{GlyphEvalTransform, evaluate_cluster_animators};
 use nade_typography::layout::{LaidOutCluster, LaidOutGlyph, Rect, TextLayout};
 use nade_typography::model::appearance::{
-	BackgroundScope, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition,
+	BackgroundScope, ColorGlyphPaint, FillStyle, GradientScope, PaintOrder, StrokeJoin, StrokePosition, WHITE,
 };
 use nade_typography::model::document::EvaluatedText;
 use nade_typography::model::paragraph::BoxMode;
@@ -258,7 +268,7 @@ pub fn render_text_coverage(
 	let animates_stroke_color = animates(|animated| animated.stroke_color.is_some());
 	let animates_stroke_width = animates(|animated| animated.stroke_width.is_some());
 
-	let glyphs: Vec<Option<PreparedGlyph>> = layout
+	let glyphs: Vec<Option<PreparedGlyph<'_>>> = layout
 		.glyphs
 		.iter()
 		.map(|glyph| {
@@ -270,10 +280,14 @@ pub fn render_text_coverage(
 				// Fully transparent (e.g. not yet typed): neither fill nor strokes.
 				return None;
 			}
+			let color = Some(ColorPaint {
+				style: &appearance.color_glyphs,
+				foreground: foreground_color(glyph, animated, evaluated),
+			});
 			if animated.matrix == Affine::IDENTITY {
-				PreparedGlyph::new(glyph, matrix, masks)
+				PreparedGlyph::new(glyph, matrix, color, masks)
 			} else {
-				PreparedGlyph::with_transform(glyph, matrix, &animated.glyph_transform(glyph), masks)
+				PreparedGlyph::with_transform(glyph, matrix, &animated.glyph_transform(glyph), color, masks)
 			}
 		})
 		.collect();
@@ -587,7 +601,7 @@ impl GlyphTarget {
 struct GlyphPassContext<'a> {
 	layout: &'a TextLayout,
 	evaluated: &'a EvaluatedText,
-	glyphs: &'a [Option<PreparedGlyph>],
+	glyphs: &'a [Option<PreparedGlyph<'a>>],
 	animation: Option<&'a [GlyphEvalTransform]>,
 	strokes: &'a [StrokePass],
 	base: &'a Shader,
@@ -606,7 +620,7 @@ impl GlyphPassContext<'_> {
 	}
 
 	/// Visible glyphs: `(index, layout glyph, prepared glyph, animator result)`.
-	fn visible(&self) -> impl Iterator<Item = (usize, &LaidOutGlyph, &PreparedGlyph, &GlyphEvalTransform)> {
+	fn visible(&self) -> impl Iterator<Item = (usize, &LaidOutGlyph, &PreparedGlyph<'_>, &GlyphEvalTransform)> {
 		self.layout
 			.glyphs
 			.iter()
@@ -631,31 +645,29 @@ impl GlyphPassContext<'_> {
 		let mut raster = RasterBuffers::default();
 		let size = target.size;
 		let mut owner = vec![u32::MAX; if needs_owner { size } else { 0 }];
+		// Straight color of every pixel whose coverage comes from a color glyph (else alpha 0).
+		let has_colors = self.glyphs.iter().flatten().any(PreparedGlyph::is_colored);
+		let mut colors = vec![[0.0_f32; 4]; if has_colors { size } else { 0 }];
 
 		if self.strokes.is_empty() {
 			// Fast path: the faded fill alone (max-union), straight onto the layer (through the clip).
 			let mut fill_coverage = vec![0_u8; size];
 			for (index, _, prepared, animated) in self.visible() {
 				let opacity = glyph_opacity(animated);
-				prepared.rasterize(
-					GlyphShape::Fill,
-					[0.0, 0.0],
-					target.rect,
-					target.rect,
-					&mut raster,
-					self.masks,
-					|pixel, value| {
-						let value = fade(value, opacity);
-						if value > fill_coverage[pixel] {
-							fill_coverage[pixel] = value;
-							if needs_owner {
-								owner[pixel] = index as u32;
-							}
+				prepared.rasterize_fill(target.rect, false, &mut raster, self.masks, |pixel, value, color| {
+					let value = fade(value, opacity);
+					if value > fill_coverage[pixel] {
+						fill_coverage[pixel] = value;
+						if needs_owner {
+							owner[pixel] = index as u32;
 						}
-					},
-				);
+						if has_colors {
+							colors[pixel] = color.unwrap_or_default();
+						}
+					}
+				});
 			}
-			let shade_fill = self.fill_shader(&owner);
+			let shade_fill = self.glyph_shader(&owner, &colors);
 			target.for_each(|index, pixel, position| {
 				let value = fill_coverage[index];
 				if value == 0 {
@@ -675,27 +687,32 @@ impl GlyphPassContext<'_> {
 
 		// The glyph part `p = max_g o_g·m_g` of every pixel (see the module docs).
 		let mut part = vec![0.0_f32; size];
+		// Overlapping color glyphs: the one with the most ink shows, as it does without strokes,
+		// even if a more translucent one covers more of the pixel. Its ink and its own `o_g·m_g`.
+		let mut shown = vec![[0.0_f32; 2]; if has_colors { size } else { 0 }];
 		for (index, _, prepared, animated) in self.visible() {
 			let opacity = glyph_opacity(animated);
-			prepared.rasterize(
-				GlyphShape::Fill,
-				[0.0, 0.0],
-				target.rect,
-				target.rect,
-				&mut raster,
-				self.masks,
-				|pixel, value| {
-					let p = opacity * f32::from(value) / 255.0;
-					if p > part[pixel] {
-						part[pixel] = p;
-						if needs_owner {
-							owner[pixel] = index as u32;
+			prepared.rasterize_fill(target.rect, true, &mut raster, self.masks, |pixel, value, color| {
+				let p = opacity * f32::from(value) / 255.0;
+				let shows = match shown.get_mut(pixel) {
+					Some(shown) => {
+						let ink = p * color.map_or(1.0, |color| color[3]);
+						let shows = ink > shown[0];
+						if shows {
+							*shown = [ink, p];
+							colors[pixel] = color.unwrap_or_default();
 						}
+						shows
 					}
-				},
-			);
+					None => p > part[pixel],
+				};
+				if shows && needs_owner {
+					owner[pixel] = index as u32;
+				}
+				part[pixel] = part[pixel].max(p);
+			});
 		}
-		let shade_fill = self.fill_shader(&owner);
+		let shade_fill = self.glyph_shader(&owner, &colors);
 
 		// A visible glyph fades: strokes are split by every glyph's own opacity against `p`.
 		let fades = self.visible().any(|(_, _, _, animated)| glyph_opacity(animated) < 1.0);
@@ -755,8 +772,10 @@ impl GlyphPassContext<'_> {
 					}
 				}
 				Pass::Fill => target.for_each(|index, _, position| {
-					if part[index] > 0.0 {
-						blend(&mut inside[index], shade_fill(index, position), 1.0);
+					let p = part[index];
+					if p > 0.0 {
+						let amount = shown.get(index).map_or(1.0, |[_, own]| own / p);
+						blend(&mut inside[index], shade_fill(index, position), amount);
 					}
 				}),
 			}
@@ -827,7 +846,7 @@ impl GlyphPassContext<'_> {
 		&self,
 		stroke: &StrokePass,
 		target: GlyphTarget,
-		prepared: &PreparedGlyph,
+		prepared: &PreparedGlyph<'_>,
 		animated: &GlyphEvalTransform,
 		scratch: &mut Vec<u8>,
 		raster: &mut RasterBuffers,
@@ -952,6 +971,31 @@ impl GlyphPassContext<'_> {
 		match glyph.map(|glyph| self.animated(glyph)) {
 			Some(animated) if animated.stroke_color.is_some() => premultiply(animated.apply_stroke_color(stroke.color)),
 			_ => premultiply(stroke.color),
+		}
+	}
+
+	/// Premultiplied color of the glyph interior at target pixel `index`: the fill, or for a
+	/// color glyph's pixel (`colors`, straight) what [`ColorGlyphPaint`] makes of both.
+	fn glyph_shader<'s>(
+		&'s self,
+		owner: &'s [u32],
+		colors: &'s [[f32; 4]],
+	) -> impl Fn(usize, [i32; 2]) -> [f32; 4] + 's {
+		let fill = self.fill_shader(owner);
+		let paint = self.evaluated.appearance.color_glyphs.paint;
+		move |index: usize, position: [i32; 2]| {
+			let fill = fill(index, position);
+			match colors.get(index) {
+				Some([r, g, b, alpha]) if *alpha > 0.0 => {
+					let [red, green, blue, opacity] = fill.map(|value| value * alpha);
+					match paint {
+						ColorGlyphPaint::Font => [r * opacity, g * opacity, b * opacity, opacity],
+						ColorGlyphPaint::Multiply => [r * red, g * green, b * blue, opacity],
+						ColorGlyphPaint::Fill => [red, green, blue, opacity],
+					}
+				}
+				_ => fill,
+			}
 		}
 	}
 
@@ -1108,6 +1152,19 @@ fn animation_of(animation: Option<&[GlyphEvalTransform]>, cluster: usize) -> &Gl
 	animation
 		.and_then(|clusters| clusters.get(cluster))
 		.unwrap_or(&GlyphEvalTransform::IDENTITY)
+}
+
+/// Text color for the parts a color font draws in it: the glyph's fill, opaque (its opacity
+/// applies to the whole glyph) and at the middle of a gradient. Multiplied glyphs get the fill
+/// afterwards, so theirs is white.
+fn foreground_color(glyph: &LaidOutGlyph, animated: &GlyphEvalTransform, evaluated: &EvaluatedText) -> [f32; 4] {
+	let appearance = &evaluated.appearance;
+	if appearance.color_glyphs.paint != ColorGlyphPaint::Font {
+		return WHITE;
+	}
+	let fill = glyph.fill_color.unwrap_or_else(|| appearance.fill.sample(0.5));
+	let [r, g, b, _] = animated.apply_fill_color(fill);
+	[r, g, b, 1.0]
 }
 
 /// Animated opacity factor, `0..=1`.

@@ -199,11 +199,74 @@ impl Default for TextBackground {
 	}
 }
 
+/// How glyphs with colors of their own (color fonts, emoji) use the fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColorGlyphPaint {
+	/// The font's colors; only the opacity of the fill applies.
+	#[default]
+	Font,
+	/// The font's colors multiplied by the fill.
+	Multiply,
+	/// The fill alone, like any other glyph.
+	Fill,
+}
+
+/// Replacement of one `CPAL` palette entry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PaletteOverride {
+	pub entry: u16,
+	pub color: [f32; 4],
+}
+
+/// How color glyphs are drawn.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGlyphStyle {
+	pub paint: ColorGlyphPaint,
+	/// `CPAL` palette index. A fraction blends the two palettes around it, so the palette can be
+	/// animated smoothly.
+	pub palette: f32,
+	/// Colors replacing palette entries, whatever the palette. At most one per entry.
+	pub overrides: Vec<PaletteOverride>,
+}
+
+impl ColorGlyphStyle {
+	fn is_default(&self) -> bool {
+		self == &Self::default()
+	}
+
+	pub fn override_of(&self, entry: u16) -> Option<[f32; 4]> {
+		self.overrides
+			.iter()
+			.find(|over| over.entry == entry)
+			.map(|over| over.color)
+	}
+
+	pub fn override_mut(&mut self, entry: u16) -> Option<&mut [f32; 4]> {
+		self.overrides
+			.iter_mut()
+			.find(|over| over.entry == entry)
+			.map(|over| &mut over.color)
+	}
+
+	/// Overrides `entry` with `color`, keeping the list sorted by entry.
+	pub fn set_override(&mut self, entry: u16, color: [f32; 4]) {
+		if let Some(current) = self.override_mut(entry) {
+			*current = color;
+			return;
+		}
+		self.overrides.push(PaletteOverride { entry, color });
+		self.overrides.sort_by_key(|over| over.entry);
+	}
+}
+
 /// Everything about how glyphs are painted (not positioned).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextAppearance {
 	pub fill: FillStyle,
+	#[serde(skip_serializing_if = "ColorGlyphStyle::is_default")]
+	pub color_glyphs: ColorGlyphStyle,
 	pub strokes: Vec<TextStroke>,
 	pub paint_order: PaintOrder,
 	pub background: TextBackground,
