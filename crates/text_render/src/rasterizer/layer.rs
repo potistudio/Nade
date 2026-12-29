@@ -85,7 +85,8 @@
 //!   silhouette. Shrink-to-fit scales stroke widths (after the animators) and offsets.
 //!
 //! **Color glyphs** (color fonts, emoji) go through the same passes: the alpha of the drawn glyph
-//! is its fill coverage, its strokes run around the outline traced from that alpha. Their color
+//! is its fill coverage, its strokes run around the outline traced from that alpha (and end there,
+//! even where the glyph is translucent). Their color
 //! is chosen per pixel by [`ColorGlyphPaint`]: the font's own (with the opacity of the fill), the
 //! font's multiplied by the fill, or the fill alone. An animated `fill_color` is part of the
 //! fill, so it tints `Multiply` and `Fill` and leaves the font's own colors alone (except the
@@ -643,18 +644,16 @@ impl GlyphPassContext<'_> {
 		let mut raster = RasterBuffers::default();
 		let size = target.size;
 		let mut owner = vec![u32::MAX; if needs_owner { size } else { 0 }];
-		// Straight color of every pixel whose coverage comes from a color glyph (alpha 1).
-		let has_colors = self.evaluated.appearance.color_glyphs.paint != ColorGlyphPaint::Fill
-			&& self.glyphs.iter().flatten().any(PreparedGlyph::is_colored);
+		// Straight color of every pixel whose coverage comes from a color glyph (else alpha 0).
+		let has_colors = self.glyphs.iter().flatten().any(PreparedGlyph::is_colored);
 		let mut colors = vec![[0.0_f32; 4]; if has_colors { size } else { 0 }];
-		let glyph_color = |color: Option<[f32; 3]>| color.map_or([0.0; 4], |[r, g, b]| [r, g, b, 1.0]);
 
 		if self.strokes.is_empty() {
 			// Fast path: the faded fill alone (max-union), straight onto the layer (through the clip).
 			let mut fill_coverage = vec![0_u8; size];
 			for (index, _, prepared, animated) in self.visible() {
 				let opacity = glyph_opacity(animated);
-				prepared.rasterize_fill(target.rect, &mut raster, self.masks, |pixel, value, color| {
+				prepared.rasterize_fill(target.rect, false, &mut raster, self.masks, |pixel, value, color| {
 					let value = fade(value, opacity);
 					if value > fill_coverage[pixel] {
 						fill_coverage[pixel] = value;
@@ -662,7 +661,7 @@ impl GlyphPassContext<'_> {
 							owner[pixel] = index as u32;
 						}
 						if has_colors {
-							colors[pixel] = glyph_color(color);
+							colors[pixel] = color.unwrap_or_default();
 						}
 					}
 				});
@@ -689,7 +688,7 @@ impl GlyphPassContext<'_> {
 		let mut part = vec![0.0_f32; size];
 		for (index, _, prepared, animated) in self.visible() {
 			let opacity = glyph_opacity(animated);
-			prepared.rasterize_fill(target.rect, &mut raster, self.masks, |pixel, value, color| {
+			prepared.rasterize_fill(target.rect, true, &mut raster, self.masks, |pixel, value, color| {
 				let p = opacity * f32::from(value) / 255.0;
 				if p > part[pixel] {
 					part[pixel] = p;
@@ -697,7 +696,7 @@ impl GlyphPassContext<'_> {
 						owner[pixel] = index as u32;
 					}
 					if has_colors {
-						colors[pixel] = glyph_color(color);
+						colors[pixel] = color.unwrap_or_default();
 					}
 				}
 			});
@@ -963,7 +962,7 @@ impl GlyphPassContext<'_> {
 	}
 
 	/// Premultiplied color of the glyph interior at target pixel `index`: the fill, or for a
-	/// color glyph's pixel (`colors`, straight, alpha 1) what [`ColorGlyphPaint`] makes of both.
+	/// color glyph's pixel (`colors`, straight) what [`ColorGlyphPaint`] makes of both.
 	fn glyph_shader<'s>(
 		&'s self,
 		owner: &'s [u32],
@@ -974,12 +973,13 @@ impl GlyphPassContext<'_> {
 		move |index: usize, position: [i32; 2]| {
 			let fill = fill(index, position);
 			match colors.get(index) {
-				Some([r, g, b, colored]) if *colored > 0.0 => {
-					let tint = match paint {
-						ColorGlyphPaint::Multiply => [fill[0], fill[1], fill[2]],
-						ColorGlyphPaint::Font | ColorGlyphPaint::Fill => [fill[3]; 3],
-					};
-					[r * tint[0], g * tint[1], b * tint[2], fill[3]]
+				Some([r, g, b, alpha]) if *alpha > 0.0 => {
+					let [red, green, blue, opacity] = fill.map(|value| value * alpha);
+					match paint {
+						ColorGlyphPaint::Font => [r * opacity, g * opacity, b * opacity, opacity],
+						ColorGlyphPaint::Multiply => [r * red, g * green, b * blue, opacity],
+						ColorGlyphPaint::Fill => [red, green, blue, opacity],
+					}
 				}
 				_ => fill,
 			}

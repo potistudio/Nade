@@ -353,6 +353,16 @@ fn cached_color_glyphs_are_bit_identical() {
 	}
 }
 
+/// Fonts whose glyphs only have a line for an outline are filled along the drawn shape.
+#[test]
+fn placeholder_outlines_do_not_hide_the_glyph() {
+	let mut document = document("colr.ttf", "J");
+	document.appearance.fill = FillStyle::Solid(GREEN);
+	render(&document).expect(LEFT, RED);
+	document.appearance.color_glyphs.paint = ColorGlyphPaint::Fill;
+	render(&document).expect(LEFT, GREEN);
+}
+
 #[test]
 fn gradients_with_all_stops_in_one_place_are_drawn() {
 	let linear = render(&document("colr.ttf", "K"));
@@ -375,4 +385,48 @@ fn layers_inside_an_outline_share_its_edge() {
 #[test]
 fn svg_effects_on_a_shape_with_the_glyph_id_are_kept() {
 	render(&document("svg.ttf", "D")).expect(LEFT, [0.5, 0.0, 0.0, 0.5]);
+}
+
+/// A translucent glyph hides the inner half of its strokes like a translucent fill does.
+#[test]
+fn strokes_do_not_show_through_translucent_glyphs() {
+	for (font, text) in [("colr.ttf", "I"), ("svg.ttf", "D")] {
+		for paint in [ColorGlyphPaint::Font, ColorGlyphPaint::Multiply] {
+			// Below and above the size limit of the cached pictures.
+			for size in [100.0, 700.0] {
+				let mut document = document(font, text);
+				document.default_style.font_size = size;
+				document.appearance.color_glyphs.paint = paint;
+				document.appearance.add_stroke(stroke(GREEN, 0.06 * size));
+				let rendered = render_with(&document, 0.0, Affine::translate(10.3, 0.3 * size));
+				let bottom = if size > 500.0 { -0.55 } else { -0.4 };
+				for em in [[0.12, bottom], [0.15, bottom], [0.3, bottom]] {
+					rendered.expect(em, [0.5, 0.0, 0.0, 0.5]);
+				}
+				rendered.expect([0.07, bottom], GREEN);
+			}
+		}
+	}
+}
+
+/// Colors that change all the time neither keep old documents alive nor parse whole fonts.
+#[test]
+fn animated_palettes_stay_within_the_cache_budget() {
+	let masks = GlyphMaskCache::new(4096, 1 << 20);
+	let mut document = document("svg.ttf", "AB");
+	document.appearance.add_stroke(stroke(GREEN, 3.0));
+	for frame in 0..100 {
+		document.appearance.color_glyphs.palette = frame as f32 / 100.0;
+		let evaluated = document.evaluate(0.0);
+		let layout = layout_text(&evaluated, catalog());
+		render_text_layer_cached(
+			&layout,
+			&evaluated,
+			&Affine::translate(20.0, 100.0),
+			CANVAS,
+			Some(&masks),
+		);
+	}
+	assert!(masks.picture_stats().bytes <= 1 << 20);
+	assert!(masks.outline_stats().bytes <= 1 << 18);
 }
