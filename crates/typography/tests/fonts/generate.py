@@ -1,0 +1,222 @@
+"""Builds the color fonts the tests draw. Run from this directory:
+
+    uv run --no-project --with fonttools --with pillow python generate.py
+
+Every font has 1000 units per em. Glyph shapes are rectangles, so tests can name the color a
+pixel must have.
+"""
+
+import gzip
+import io
+
+from fontTools.colorLib.builder import buildCOLR, buildCPAL
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import newTable
+from fontTools.ttLib.tables import otTables as ot
+from fontTools.ttLib.tables.BitmapGlyphMetrics import SmallGlyphMetrics
+from fontTools.ttLib.tables.C_B_D_T_ import cbdt_bitmap_format_17
+from fontTools.ttLib.tables.E_B_L_C_ import (
+    BitmapSizeTable,
+    SbitLineMetrics,
+    Strike,
+    eblc_index_sub_table_1,
+)
+from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
+from fontTools.ttLib.tables.sbixStrike import Strike as SbixStrike
+from PIL import Image
+
+RED, GREEN, BLUE = (1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1)
+YELLOW, BLACK = (1, 1, 0, 1), (0, 0, 0, 1)
+FOREGROUND = 0xFFFF
+FULL = (100, 0, 900, 800)
+LEFT = (100, 0, 500, 800)
+RIGHT = (500, 0, 900, 800)
+
+
+def rect(box):
+    pen = TTGlyphPen(None)
+    if box:
+        x0, y0, x1, y1 = box
+        pen.moveTo((x0, y0))
+        pen.lineTo((x0, y1))
+        pen.lineTo((x1, y1))
+        pen.lineTo((x1, y0))
+        pen.closePath()
+    return pen.glyph()
+
+
+def font(family, shapes, cmap):
+    order = [".notdef", *shapes]
+    builder = FontBuilder(1000, isTTF=True)
+    builder.setupGlyphOrder(order)
+    builder.setupCharacterMap({ord(ch): name for ch, name in cmap.items()})
+    builder.setupGlyf({name: rect(shapes.get(name)) for name in order})
+    builder.setupHorizontalMetrics({name: (1000, (shapes.get(name) or [0])[0]) for name in order})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable({"familyName": family, "styleName": "Regular"})
+    builder.setupOS2(sTypoAscender=800, sTypoDescender=-200, usWinAscent=800, usWinDescent=200)
+    builder.setupPost()
+    # Same bytes on every run.
+    builder.font.recalcTimestamp = False
+    builder.font["head"].created = builder.font["head"].modified = 0
+    return builder
+
+
+def solid(index, alpha=1.0):
+    return {"Format": ot.PaintFormat.PaintSolid, "PaletteIndex": index, "Alpha": alpha}
+
+
+def glyph(name, paint):
+    return {"Format": ot.PaintFormat.PaintGlyph, "Glyph": name, "Paint": paint}
+
+
+def line(*stops):
+    return {"Extend": "pad", "ColorStop": [{"StopOffset": at, "PaletteIndex": index, "Alpha": 1.0} for at, index in stops]}
+
+
+def colr():
+    base = "ABCDEFGHI"
+    shapes = {ch: None for ch in base}
+    # "A" is a plain glyph, "B" also has a monochrome outline.
+    shapes.update({"A": FULL, "B": FULL, "full": FULL, "left": LEFT, "right": RIGHT})
+    builder = font("Nade Test COLR", shapes, {ch: ch for ch in base})
+    linear = {
+        "Format": ot.PaintFormat.PaintLinearGradient,
+        "ColorLine": line((0.0, 0), (1.0, 1)),
+        "x0": 100, "y0": 0, "x1": 900, "y1": 0, "x2": 100, "y2": 800,
+    }
+    radial = {
+        "Format": ot.PaintFormat.PaintRadialGradient,
+        "ColorLine": line((0.0, 0), (1.0, 1)),
+        "x0": 500, "y0": 400, "r0": 0, "x1": 500, "y1": 400, "r1": 400,
+    }
+    # Counter-clockwise from +x: red in the first quarter turn, then green, then blue.
+    sweep = {
+        "Format": ot.PaintFormat.PaintSweepGradient,
+        "ColorLine": line((0.0, 0), (0.25, 0), (0.25, 2), (0.5, 2), (0.5, 1), (1.0, 1)),
+        "centerX": 500, "centerY": 400, "startAngle": 0, "endAngle": 360,
+    }
+    builder.font["COLR"] = buildCOLR(
+        {
+            "B": [("left", 0), ("right", 1)],
+            "C": glyph("full", linear),
+            "D": glyph("full", radial),
+            "E": glyph("full", sweep),
+            # The full square minus its left half.
+            "F": {
+                "Format": ot.PaintFormat.PaintComposite,
+                "CompositeMode": "src_out",
+                "SourcePaint": glyph("full", solid(0)),
+                "BackdropPaint": glyph("left", solid(1)),
+            },
+            "G": [("left", FOREGROUND), ("right", 1)],
+            # The left half moved onto the right half.
+            "H": {
+                "Format": ot.PaintFormat.PaintTranslate,
+                "dx": 400, "dy": 0,
+                "Paint": glyph("left", solid(2)),
+            },
+            "I": glyph("full", solid(0, 0.5)),
+        },
+        glyphMap=builder.font.getReverseGlyphMap(),
+    )
+    builder.font["CPAL"] = buildCPAL([[RED, BLUE, GREEN], [GREEN, YELLOW, BLACK]])
+    builder.save("colr.ttf")
+
+
+def svg():
+    builder = font("Nade Test SVG", {ch: None for ch in "ABC"}, {ch: ch for ch in "ABC"})
+    builder.font["CPAL"] = buildCPAL([[RED, BLUE], [GREEN, YELLOW]])
+    # y grows downwards from the baseline. Glyphs 1 and 2 share a (compressed) document.
+    shared = (
+        '<svg xmlns="http://www.w3.org/2000/svg">'
+        '<g id="glyph1"><rect x="100" y="-800" width="400" height="800" fill="var(--color0, #000)"/>'
+        '<rect x="500" y="-800" width="400" height="800" fill="currentColor"/></g>'
+        '<g transform="translate(100 -800)"><path id="glyph2" d="M0 0H800V800H0Z" fill="#00f"/></g>'
+        "</svg>"
+    )
+    # A document of its own size, scaled to the em square: one unit is 100 font units.
+    scaled = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">'
+        '<rect id="glyph3" x="1" y="-8" width="8" height="8" fill="lime"/></svg>'
+    )
+    table = builder.font["SVG "] = newTable("SVG ")
+    table.compressed = False
+    table.docList = [(gzip.compress(shared.encode(), mtime=0), 1, 2), (scaled, 3, 3)]
+    # fontTools writes str documents; hand it the compressed one as is.
+    data = compile_svg(table.docList)
+    raw = newTable("SVG ")
+    raw.compile = lambda _font: data
+    builder.font["SVG "] = raw
+    builder.save("svg.ttf")
+
+
+def compile_svg(documents):
+    import struct
+
+    entries, blobs = b"", b""
+    start = 2 + 12 * len(documents)
+    for document, first, last in documents:
+        blob = document if isinstance(document, bytes) else document.encode()
+        entries += struct.pack(">HHLL", first, last, start + len(blobs), len(blob))
+        blobs += blob
+    return struct.pack(">HLL", 0, 10, 0) + struct.pack(">H", len(documents)) + entries + blobs
+
+
+def png(size):
+    """Red left half, blue right half."""
+    image = Image.new("RGBA", (size, size), (255, 0, 0, 255))
+    image.paste((0, 0, 255, 255), (size // 2, 0, size, size))
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def sbix():
+    builder = font("Nade Test sbix", {"A": None}, {"A": "A"})
+    table = builder.font["sbix"] = newTable("sbix")
+    for ppem in (20, 100):
+        strike = SbixStrike(ppem=ppem, resolution=72)
+        # 80 % of an em, one tenth in from the left, on the baseline.
+        strike.glyphs["A"] = SbixGlyph(
+            glyphName="A", graphicType="png ", originOffsetX=ppem // 10, originOffsetY=0, imageData=png(ppem * 8 // 10)
+        )
+        strike.glyphs[".notdef"] = SbixGlyph(glyphName=".notdef")
+        table.strikes[ppem] = strike
+    builder.save("sbix.ttf")
+
+
+def cbdt():
+    builder = font("Nade Test CBDT", {"A": None}, {"A": "A"})
+    ppem, size = 100, 80
+    metrics = SmallGlyphMetrics()
+    metrics.height = metrics.width = metrics.BearingY = size
+    metrics.BearingX, metrics.Advance = 10, ppem
+    bitmap = cbdt_bitmap_format_17(None, None)
+    bitmap.metrics, bitmap.imageData = metrics, png(size)
+    data = builder.font["CBDT"] = newTable("CBDT")
+    data.version, data.strikeData = 3.0, [{"A": bitmap}]
+
+    index = eblc_index_sub_table_1(None, None)
+    index.names, index.indexFormat, index.imageFormat = ["A"], 1, 17
+    strike = Strike()
+    strike.indexSubTables = [index]
+    table = strike.bitmapSizeTable = BitmapSizeTable()
+    for side in ("hori", "vert"):
+        lines = SbitLineMetrics()
+        for name in (
+            "ascender", "descender", "widthMax", "caretSlopeNumerator", "caretSlopeDenominator",
+            "caretOffset", "minOriginSB", "minAdvanceSB", "maxBeforeBL", "minAfterBL", "pad1", "pad2",
+        ):
+            setattr(lines, name, 0)
+        setattr(table, side, lines)
+    table.colorRef, table.ppemX, table.ppemY, table.bitDepth, table.flags = 0, ppem, ppem, 32, 1
+    table.startGlyphIndex = table.endGlyphIndex = 1
+    location = builder.font["CBLC"] = newTable("CBLC")
+    location.version, location.strikes = 3.0, [strike]
+    builder.save("cbdt.ttf")
+
+
+for build in (colr, svg, sbix, cbdt):
+    build()

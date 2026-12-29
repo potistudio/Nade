@@ -21,6 +21,7 @@ serde.workspace = true
 skrifa = "0.44.0"
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
+unicode-properties = { version = "0.1.4", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.13.2"
 
 [dev-dependencies]
