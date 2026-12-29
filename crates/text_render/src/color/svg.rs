@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nade_core::Affine;
@@ -57,6 +58,8 @@ struct SvgTree {
 	tree: usvg::Tree,
 	/// Document units → em units.
 	to_em: Affine,
+	/// Bytes of the compressed documents embedded in it, unpacked.
+	unpacked: usize,
 }
 
 #[derive(Debug)]
@@ -72,6 +75,8 @@ pub(crate) struct SvgSource {
 	entries: Vec<u16>,
 	/// Em box of the glyph.
 	bounds: Rect,
+	/// See [`SvgTree`].
+	unpacked: usize,
 	/// Most recently used last.
 	trees: Mutex<Vec<(EntryColors, Option<Arc<SvgTree>>)>>,
 }
@@ -108,11 +113,14 @@ impl SvgSource {
 			upem: f32::from(font.head().ok()?.units_per_em().max(1)),
 			entries,
 			bounds: Rect::default(),
+			unpacked: 0,
 			trees: Mutex::default(),
 		};
 		// The box is that of the glyph in full color, whatever the colors make of it.
 		let opaque: EntryColors = source.entries.iter().map(|entry| (*entry, BLACK)).collect();
-		source.bounds = source.measure(&source.parse(&opaque)?)?;
+		let tree = source.parse(&opaque)?;
+		source.bounds = source.measure(&tree)?;
+		source.unpacked = tree.unpacked;
 		Some(source)
 	}
 
@@ -127,7 +135,7 @@ impl SvgSource {
 	/// Approximate heap bytes, parsed trees included.
 	pub fn bytes(&self) -> usize {
 		let images = embedded_bytes(&self.text);
-		let tree = (self.text.len() - images) * TREE_BYTES_PER_BYTE + images;
+		let tree = (self.text.len() - images + self.unpacked) * TREE_BYTES_PER_BYTE + images;
 		self.text.len() + KEPT_TREES * tree
 	}
 
@@ -230,7 +238,8 @@ impl SvgSource {
 		};
 		// Fonts are untrusted: a document never reads files.
 		options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-		options.image_href_resolver.resolve_data = embedded_image_resolver();
+		let unpacked = Arc::new(AtomicU64::new(0));
+		options.image_href_resolver.resolve_data = embedded_image_resolver(unpacked.clone());
 		let tree = match usvg::Tree::from_str(&text, &options) {
 			Ok(tree) => tree,
 			Err(error) => {
@@ -251,26 +260,25 @@ impl SvgSource {
 		} else {
 			Affine::scale(1.0 / self.upem, 1.0 / self.upem)
 		};
-		Some(SvgTree { tree, to_em })
+		Some(SvgTree {
+			tree,
+			to_em,
+			unpacked: unpacked.load(Ordering::Relaxed) as usize,
+		})
 	}
 }
 
 impl SvgDocument {
 	fn load(data: &[u8]) -> Option<Self> {
-		let text = if data.starts_with(&[0x1F, 0x8B]) {
-			let mut text = String::new();
-			// One byte more than allowed tells a document that is too long.
-			let mut unpacked = flate2::read::GzDecoder::new(data).take(MAX_DOCUMENT_BYTES + 1);
-			unpacked.read_to_string(&mut text).ok()?;
-			text
+		let text = if is_packed(data) {
+			unpack(data, MAX_DOCUMENT_BYTES)?
+		} else if data.len() as u64 <= MAX_DOCUMENT_BYTES {
+			data.to_vec()
 		} else {
-			String::from_utf8(data.to_vec()).ok()?
-		};
-		if text.len() as u64 > MAX_DOCUMENT_BYTES {
 			tracing::debug!("SVG glyph document of more than {MAX_DOCUMENT_BYTES} bytes");
 			return None;
-		}
-		Self::parse(text)
+		};
+		Self::parse(String::from_utf8(text).ok()?)
 	}
 
 	/// Finds the glyphs of a document.
@@ -409,11 +417,40 @@ impl SvgDocument {
 	}
 }
 
+/// The data is compressed with gzip.
+fn is_packed(data: &[u8]) -> bool {
+	data.starts_with(&[0x1F, 0x8B])
+}
+
+/// Unpacks gzip `data` of at most `limit` bytes; never takes more memory than that.
+fn unpack(data: &[u8], limit: u64) -> Option<Vec<u8>> {
+	let mut unpacked = Vec::new();
+	// One byte more than allowed tells a document that is too long.
+	let mut reader = flate2::read::GzDecoder::new(data).take(limit + 1);
+	reader.read_to_end(&mut unpacked).ok()?;
+	if unpacked.len() as u64 > limit {
+		tracing::debug!("SVG glyph document of more than {limit} bytes");
+		return None;
+	}
+	Some(unpacked)
+}
+
 /// Accepts the images a font has to be able to embed, PNG and JPEG, up to [`MAX_BITMAP_SIDE`]
-/// (decoding takes memory by their size, not by that of the file), and SVG.
-fn embedded_image_resolver() -> usvg::ImageHrefDataResolverFn<'static> {
+/// (decoding takes memory by their size, not by that of the file), and SVG. Compressed SVG is
+/// unpacked here, since `usvg` does so without a limit: together at most [`MAX_DOCUMENT_BYTES`]
+/// for one resolver, counted in `unpacked`.
+fn embedded_image_resolver(unpacked: Arc<AtomicU64>) -> usvg::ImageHrefDataResolverFn<'static> {
 	let resolve = usvg::ImageHrefResolver::default_data_resolver();
-	Box::new(move |mime, data, options| {
+	Box::new(move |mime, mut data, options| {
+		if is_packed(&data) {
+			let left = MAX_DOCUMENT_BYTES.saturating_sub(unpacked.load(Ordering::Relaxed));
+			data = Arc::new(unpack(&data, left)?);
+			// Packed twice: `usvg` would unpack it once more.
+			if is_packed(&data) {
+				return None;
+			}
+			unpacked.fetch_add(data.len() as u64, Ordering::Relaxed);
+		}
 		let kind = resolve(mime, data, options)?;
 		let is_accepted = match &kind {
 			usvg::ImageKind::PNG(data) | usvg::ImageKind::JPEG(data) => {
@@ -659,13 +696,44 @@ mod tests {
 			data.extend([8, 0, 0, 0, 0, 0, 0, 0, 0]);
 			Arc::new(data)
 		};
-		let resolve = embedded_image_resolver();
+		let resolve = embedded_image_resolver(Arc::default());
 		let options = usvg::Options::default();
 		assert!(resolve("image/png", png(MAX_BITMAP_SIDE), &options).is_some());
 		assert!(resolve("image/png", png(MAX_BITMAP_SIDE + 1), &options).is_none());
 		assert!(resolve("text/plain", png(60_000), &options).is_none());
 		assert!(resolve("image/png", Arc::new(b"no image".to_vec()), &options).is_none());
 		assert!(resolve("image/gif", Arc::new(b"GIF89a\x01\0\x01\0".to_vec()), &options).is_none());
+	}
+
+	/// Compressed documents inside of a document share one limit.
+	#[test]
+	fn embedded_documents_are_unpacked_up_to_a_limit() {
+		use std::io::Write;
+		let pack = |data: &[u8]| {
+			let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+			packed.write_all(data).unwrap();
+			Arc::new(packed.finish().unwrap())
+		};
+		let svg = |padding: u64| {
+			let mut text = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>".to_string();
+			text.extend(std::iter::repeat_n(' ', padding as usize));
+			text
+		};
+		let small = pack(svg(0).as_bytes());
+		let half = pack(svg(MAX_DOCUMENT_BYTES / 2).as_bytes());
+		let options = usvg::Options::default();
+		for mime in ["image/svg+xml", "text/plain"] {
+			let unpacked = Arc::new(AtomicU64::new(0));
+			let resolve = embedded_image_resolver(unpacked.clone());
+			assert!(resolve(mime, half.clone(), &options).is_some());
+			assert!(resolve(mime, half.clone(), &options).is_none());
+			assert!(resolve(mime, small.clone(), &options).is_some());
+			assert_eq!(
+				unpacked.load(Ordering::Relaxed),
+				MAX_DOCUMENT_BYTES / 2 + 2 * svg(0).len() as u64
+			);
+			assert!(resolve(mime, pack(&small), &options).is_none());
+		}
 	}
 
 	#[test]
