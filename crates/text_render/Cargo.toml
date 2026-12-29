@@ -13,5 +13,9 @@ workspace = true
 [dependencies]
 nade_core.workspace = true
 nade_typography.workspace = true
+png = "0.18.1"
+# Must stay the version iced uses, so only one SVG renderer is built
+resvg = { version = "0.45.1", default-features = false, features = ["raster-images"] }
 skrifa = "0.44.0"
+tracing.workspace = true
 zeno = "0.3.3"

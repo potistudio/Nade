@@ -3288,7 +3288,10 @@ version = "0.0.1"
 dependencies = [
  "nade_core",
  "nade_typography",
+ "png 0.18.1",
+ "resvg",
  "skrifa 0.44.0",
+ "tracing",
  "zeno",
 ]
 
