@@ -315,14 +315,9 @@ impl SvgDocument {
 		}
 		// Elements referred to from outside of them.
 		let mut targets: Vec<Range<usize>> = Vec::new();
-		// `url(#id)`, `href="#id"`; a color like `#fff` hardly ever is an id, and does no harm.
-		for (at, _) in text.match_indices('#') {
-			let rest = &text[at + 1..];
-			let end = rest
-				.find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | '<' | '>' | ';' | '&'))
-				.unwrap_or(rest.len());
-			let Some(target) = by_id.get(&rest[..end]) else {
-				continue;
+		let mut refer = |at: usize, id: &str| {
+			let Some(target) = by_id.get(id) else {
+				return;
 			};
 			if !target.range().contains(&at) {
 				targets.push(target.range());
@@ -332,6 +327,21 @@ impl SvgDocument {
 					let element: &mut GlyphElement = &mut elements[*index];
 					element.is_shared |= !element.range.contains(&at);
 				}
+			}
+		};
+		for node in document.descendants() {
+			for attribute in node.attributes() {
+				let at = attribute.range().start;
+				if attribute.name() == "href"
+					&& let Some(id) = attribute.value().trim().strip_prefix('#')
+				{
+					refer(at, id);
+				}
+				url_references(attribute.value()).for_each(|id| refer(at, id));
+			}
+			// Style sheets.
+			if node.is_text() {
+				url_references(node.text().unwrap_or_default()).for_each(|id| refer(node.range().start, id));
 			}
 		}
 		drop(by_id);
@@ -416,14 +426,27 @@ fn embedded_image_resolver() -> usvg::ImageHrefDataResolverFn<'static> {
 	})
 }
 
-/// Bytes of `text` in base64 encoded images.
+/// Bytes of `text` in base64 encoded images, each of them counted once.
 fn embedded_bytes(text: &str) -> usize {
-	text.match_indices(";base64,")
-		.map(|(at, token)| {
-			let data = &text[at + token.len()..];
-			data.find(['"', '\'', ')']).unwrap_or(data.len())
-		})
-		.sum()
+	let mut rest = text;
+	let mut bytes = 0;
+	while let Some((_, data)) = rest.split_once(";base64,") {
+		let length = data.find(['"', '\'', ')', '<']).unwrap_or(data.len());
+		bytes += length;
+		rest = &data[length..];
+	}
+	bytes
+}
+
+/// Ids in the `url(#id)`s of an attribute value or a style sheet, quoted or not.
+fn url_references(text: &str) -> impl Iterator<Item = &str> {
+	let mut rest = text;
+	std::iter::from_fn(move || {
+		let (url, after) = rest.split_once("url(")?.1.split_once(')')?;
+		rest = after;
+		Some(url)
+	})
+	.filter_map(|url| url.trim().trim_matches(['"', '\'']).trim().strip_prefix('#'))
 }
 
 /// Name, with its prefix, of the element starting `text`.
@@ -651,6 +674,39 @@ mod tests {
 	fn embedded_images_are_counted_apart() {
 		assert_eq!(embedded_bytes("<image href=\"data:image/png;base64,AAAA\"/>"), 4);
 		assert_eq!(embedded_bytes("<path/>"), 0);
+		// Never more than there is, whatever the text looks like.
+		let text = ";base64,".repeat(20);
+		assert!(embedded_bytes(&text) < text.len());
+		assert_eq!(embedded_bytes(";base64,AA<g/>;base64,B"), 3);
+	}
+
+	#[test]
+	fn references_are_read_like_the_parser_does() {
+		let ids = |text| url_references(text).collect::<Vec<_>>();
+		assert_eq!(ids("fill:url(#a);mask: url( '#b' ) url(\"#c\")"), ["a", "b", "c"]);
+		assert!(ids("#a url(b) url(#c").is_empty());
+		// Written with a character reference, and in a style sheet.
+		for reference in [
+			"<use id='glyph2' href='#gl&#121;ph1'/>",
+			"<style>.a{fill:url(#glyph1)}</style><path id='glyph2' class='a'/>",
+		] {
+			let text = format!("<svg><path id='glyph1'/><path id='glyph3'/>{reference}</svg>");
+			let cut = SvgDocument::parse(text).unwrap().glyph_text("glyph2");
+			assert!(cut.contains("glyph1") && !cut.contains("glyph3"), "{cut}");
+		}
+	}
+
+	/// Comments and values made of the characters references start with take linear time.
+	#[test]
+	fn endless_references_are_read_once() {
+		let start = std::time::Instant::now();
+		for token in ["#", "url(", "url(#"] {
+			let noise = token.repeat(1 << 18);
+			let text = format!("<svg><!--{noise}--><path id='glyph1' class='{noise}'/></svg>");
+			assert!(SvgDocument::parse(text).is_some());
+		}
+		// Well under a second; minutes when every token reads the rest of the text.
+		assert!(start.elapsed().as_secs() < 20);
 	}
 
 	#[test]
