@@ -1,15 +1,14 @@
 //! `sbix` and `CBDT` glyphs: the largest embedded bitmap, resampled to the drawn size.
 
 use nade_core::Affine;
+use nade_typography::color_font::{MAX_BITMAP_SIDE, color_bitmap};
 use nade_typography::{LaidOutGlyph, Rect};
-use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapStrikes, Origin};
+use skrifa::bitmap::{BitmapData, BitmapFormat, Origin};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId};
 
 use super::map_rect;
 
-/// Largest accepted bitmap side, px.
-const MAX_SIDE: u32 = 4096;
 /// Samples averaged per pixel along a direction shrunk more than the other one.
 const MAX_SAMPLES: usize = 16;
 
@@ -32,14 +31,7 @@ struct Level {
 
 impl BitmapSource {
 	pub fn load(glyph: &LaidOutGlyph, font: &FontRef<'_>, format: BitmapFormat) -> Option<Self> {
-		let id = GlyphId::new(glyph.glyph_id);
-		let bitmap = BitmapStrikes::with_format(font, format)?
-			.iter()
-			.filter_map(|strike| strike.get(id))
-			.max_by(|a, b| a.ppem_y.total_cmp(&b.ppem_y))?;
-		if !(bitmap.ppem_x > 0.0 && bitmap.ppem_y > 0.0) {
-			return None;
-		}
+		let bitmap = color_bitmap(font, GlyphId::new(glyph.glyph_id), format)?;
 		let level = match &bitmap.data {
 			BitmapData::Png(data) => decode_png(data)?,
 			BitmapData::Bgra(data) => {
@@ -56,7 +48,6 @@ impl BitmapSource {
 						.collect(),
 				}
 			}
-			// Grey bitmaps have no colors of their own.
 			BitmapData::Mask(_) => return None,
 		};
 		let upem = f32::from(font.head().ok()?.units_per_em().max(1));
@@ -189,9 +180,10 @@ impl Level {
 	}
 }
 
-/// Pixels of a `width × height` bitmap within [`MAX_SIDE`].
+/// Pixels of a `width × height` bitmap within [`MAX_BITMAP_SIDE`].
 fn checked_size(width: u32, height: u32) -> Option<usize> {
-	((1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height)).then(|| width as usize * height as usize)
+	let is_accepted = [width, height].iter().all(|side| (1..=MAX_BITMAP_SIDE).contains(side));
+	is_accepted.then(|| width as usize * height as usize)
 }
 
 fn decode_png(data: &[u8]) -> Option<Level> {

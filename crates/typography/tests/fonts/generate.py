@@ -10,12 +10,14 @@ import gzip
 import io
 
 from fontTools.colorLib.builder import buildCOLR, buildCPAL
+from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import newTable
 from fontTools.ttLib.tables import otTables as ot
 from fontTools.ttLib.tables.BitmapGlyphMetrics import SmallGlyphMetrics
 from fontTools.ttLib.tables.C_B_D_T_ import cbdt_bitmap_format_17
+from fontTools.ttLib.tables.E_B_D_T_ import ebdt_bitmap_format_1
 from fontTools.ttLib.tables.E_B_L_C_ import (
     BitmapSizeTable,
     SbitLineMetrics,
@@ -146,7 +148,7 @@ def colr():
 
 
 def svg():
-    builder = font("Nade Test SVG", {ch: None for ch in "ABCD"}, {ch: ch for ch in "ABCD"})
+    builder = font("Nade Test SVG", {ch: None for ch in "ABCDEFGH"}, {ch: ch for ch in "ABCDEFGH"})
     builder.font["CPAL"] = buildCPAL([[RED, BLUE], [GREEN, YELLOW]])
     # y grows downwards from the baseline. Glyphs 1 and 2 share a (compressed) document.
     shared = (
@@ -166,8 +168,29 @@ def svg():
         '<svg xmlns="http://www.w3.org/2000/svg">'
         '<path id="glyph4" opacity="0.5" d="M100 -800H900V0H100Z" fill="red"/></svg>'
     )
+    # `color` on an element is what `currentColor` stands for inside.
+    square = "M100 -800H900V0H100Z"
+    colored = (
+        '<svg xmlns="http://www.w3.org/2000/svg">'
+        f'<g id="glyph5" color="var(--color1, red)"><path d="{square}" fill="currentColor"/></g></svg>'
+    )
+    # Glyph 8 draws an element that contains two other glyphs.
+    nested = (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        f'<g id="both"><path id="glyph6" d="{square}" fill="red"/>'
+        '<path id="glyph7" d="M500 -800H900V0H500Z" fill="currentcolor"/></g>'
+        '<g id="glyph8"><use xlink:href="#both"/></g></svg>'
+    )
     # fontTools only writes str documents; one of these is compressed.
-    data = compile_svg([(gzip.compress(shared.encode(), mtime=0), 1, 2), (scaled, 3, 3), (faded, 4, 4)])
+    data = compile_svg(
+        [
+            (gzip.compress(shared.encode(), mtime=0), 1, 2),
+            (scaled, 3, 3),
+            (faded, 4, 4),
+            (colored, 5, 5),
+            (nested, 6, 8),
+        ]
+    )
     raw = newTable("SVG ")
     raw.compile = lambda _font: data
     builder.font["SVG "] = raw
@@ -210,20 +233,25 @@ def sbix():
 
 
 def cbdt():
-    builder = font("Nade Test CBDT", {"A": None}, {"A": "A"})
+    builder = font("Nade Test CBDT", {"A": None, "B": None}, {"A": "A", "B": "B"})
     ppem, size = 100, 80
     metrics = SmallGlyphMetrics()
     metrics.height = metrics.width = metrics.BearingY = size
     metrics.BearingX, metrics.Advance = 10, ppem
     bitmap = cbdt_bitmap_format_17(None, None)
     bitmap.metrics, bitmap.imageData = metrics, png(size)
+    # "B" is a grey bitmap: nothing to draw in color.
+    grey = ebdt_bitmap_format_1(None, None)
+    grey.metrics, grey.imageData = metrics, b"\xff" * (size * size)
     data = builder.font["CBDT"] = newTable("CBDT")
-    data.version, data.strikeData = 3.0, [{"A": bitmap}]
+    data.version, data.strikeData = 3.0, [{"A": bitmap, "B": grey}]
 
-    index = eblc_index_sub_table_1(None, None)
-    index.names, index.indexFormat, index.imageFormat = ["A"], 1, 17
     strike = Strike()
-    strike.indexSubTables = [index]
+    strike.indexSubTables = []
+    for name, image_format in (("A", 17), ("B", 1)):
+        index = eblc_index_sub_table_1(None, None)
+        index.names, index.indexFormat, index.imageFormat = [name], 1, image_format
+        strike.indexSubTables.append(index)
     table = strike.bitmapSizeTable = BitmapSizeTable()
     for side in ("hori", "vert"):
         lines = SbitLineMetrics()
@@ -234,11 +262,30 @@ def cbdt():
             setattr(lines, name, 0)
         setattr(table, side, lines)
     table.colorRef, table.ppemX, table.ppemY, table.bitDepth, table.flags = 0, ppem, ppem, 32, 1
-    table.startGlyphIndex = table.endGlyphIndex = 1
+    table.startGlyphIndex, table.endGlyphIndex = 1, 2
     location = builder.font["CBLC"] = newTable("CBLC")
     location.version, location.strikes = 3.0, [strike]
     builder.save("cbdt.ttf")
 
 
-for build in (colr, svg, sbix, cbdt):
+def emoji():
+    """Like many emoji fonts, only draws keycaps and flags as ligatures: their parts are empty."""
+    parts = {"1": "one", "\u20e3": "cap", "\ufe0f": "selector", "\U0001F1EF": "J", "\U0001F1F5": "P", "\U0001F1FD": "X"}
+    shapes = {name: None for name in [*parts.values(), "keycap", "flag", "smile"]}
+    builder = font("Nade Test Emoji", {**shapes, "full": FULL}, {**parts, "\U0001F600": "smile"})
+    # The font database only takes fonts with a PostScript name.
+    names = {"familyName": "Nade Test Emoji", "styleName": "Regular", "psName": "NadeTestEmoji-Regular"}
+    builder.setupNameTable(names)
+    builder.font["COLR"] = buildCOLR(
+        {"keycap": [("full", 0)], "flag": [("full", 1)], "smile": [("full", 2)]},
+        glyphMap=builder.font.getReverseGlyphMap(),
+        version=0,
+    )
+    builder.font["CPAL"] = buildCPAL([[RED, BLUE, YELLOW]])
+    features = "feature ccmp { sub one selector cap by keycap; sub J P by flag; } ccmp;"
+    addOpenTypeFeaturesFromString(builder.font, features)
+    builder.save("emoji.ttf")
+
+
+for build in (colr, svg, sbix, cbdt, emoji):
     build()

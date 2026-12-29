@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use skrifa::bitmap::{BitmapFormat, BitmapStrikes};
+use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes};
 use skrifa::color::{Brush, ColorPainter, CompositeMode, Transform};
 use skrifa::instance::LocationRef;
 use skrifa::raw::TableProvider;
@@ -31,10 +31,7 @@ impl ColorGlyphFormat {
 	/// The table of `glyph`, scalable formats first. `None` for plain outline glyphs.
 	pub fn of(font: &FontRef<'_>, glyph: u32) -> Option<Self> {
 		let glyph = GlyphId::new(glyph);
-		let has_bitmap = |format| {
-			BitmapStrikes::with_format(font, format)
-				.is_some_and(|strikes| strikes.iter().any(|strike| strike.get(glyph).is_some()))
-		};
+		let has_bitmap = |format| color_bitmap(font, glyph, format).is_some();
 		if font.color_glyphs().get(glyph).is_some() {
 			Some(Self::Colr)
 		} else if matches!(font.svg().map(|svg| svg.glyph_data(glyph)), Ok(Ok(Some(_)))) {
@@ -47,6 +44,36 @@ impl ColorGlyphFormat {
 			None
 		}
 	}
+}
+
+/// Largest accepted side of a bitmap in a font, px.
+pub const MAX_BITMAP_SIDE: u32 = 4096;
+
+/// The largest bitmap of `glyph` that can be drawn in color: a PNG or BGRA picture of at most
+/// [`MAX_BITMAP_SIDE`]. Grey bitmaps have no colors of their own.
+pub fn color_bitmap<'a>(font: &FontRef<'a>, glyph: GlyphId, format: BitmapFormat) -> Option<BitmapGlyph<'a>> {
+	let is_drawable = |bitmap: &BitmapGlyph<'a>| {
+		let size = match &bitmap.data {
+			BitmapData::Png(data) => png_size(data),
+			BitmapData::Bgra(_) => Some([bitmap.width, bitmap.height]),
+			BitmapData::Mask(_) => None,
+		};
+		bitmap.ppem_x > 0.0
+			&& bitmap.ppem_y > 0.0
+			&& size.is_some_and(|size| size.iter().all(|side| (1..=MAX_BITMAP_SIDE).contains(side)))
+	};
+	BitmapStrikes::with_format(font, format)?
+		.iter()
+		.filter_map(|strike| strike.get(glyph))
+		.filter(is_drawable)
+		.max_by(|a, b| a.ppem_y.total_cmp(&b.ppem_y))
+}
+
+/// `[width, height]` in the header of a PNG file.
+fn png_size(data: &[u8]) -> Option<[u32; 2]> {
+	let header = data.strip_prefix(b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR")?;
+	let side = |at: usize| Some(u32::from_be_bytes(*header.get(at..)?.first_chunk()?));
+	Some([side(0)?, side(4)?])
 }
 
 /// The font has a table that can draw glyphs in color.

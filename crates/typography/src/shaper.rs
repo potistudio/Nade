@@ -735,6 +735,14 @@ fn pick_font(
 	let is_text = chars.contains(&TEXT_PRESENTATION);
 	let is_emoji =
 		chars.contains(&EMOJI_PRESENTATION) || (!is_text && visible.iter().any(|ch| has_emoji_presentation(*ch)));
+	if is_emoji {
+		if catalog.primary_draws_emoji(&primary.data, chars) {
+			return (primary.data.clone(), false);
+		}
+		if let Some(font) = catalog.resolve_emoji(chars, fallback_families) {
+			return (font, false);
+		}
+	}
 	if visible
 		.iter()
 		.all(|ch| ch.is_control() || catalog.primary_can_draw(&primary.data, *ch))
@@ -745,17 +753,24 @@ fn pick_font(
 		{
 			return (font, false);
 		}
-		if !is_emoji || primary.data.draws_in_color(first) || catalog.is_emoji_font(&primary.data) {
-			return (primary.data.clone(), false);
-		}
-	}
-	if is_emoji && let Some(font) = catalog.resolve_emoji(&visible, fallback_families) {
-		return (font, false);
+		return (primary.data.clone(), false);
 	}
 	match catalog.resolve_for_char_with_primary(first, &primary.data, fallback_families) {
 		Some(font) => (font, false),
 		None => (primary.data.clone(), true),
 	}
+}
+
+/// Glyphs of `chars` shaped on their own with the default features.
+pub(crate) fn shape_glyph_ids(font: &FontRef<'_>, chars: &[char]) -> Vec<u32> {
+	let mut buffer = UnicodeBuffer::new();
+	for (index, ch) in chars.iter().enumerate() {
+		buffer.add(*ch, index as u32);
+	}
+	buffer.guess_segment_properties();
+	let data = ShaperData::new(font);
+	let output = data.shaper(font).build().shape(buffer, ShapeOptions::new());
+	output.glyph_infos().iter().map(|info| info.glyph_id).collect()
 }
 
 /// Variation selector 15: the text form of the character before it.
@@ -775,7 +790,7 @@ fn has_emoji_presentation(ch: char) -> bool {
 }
 
 /// Joiners, variation selectors and tag characters: shaped with their base, never matched alone.
-fn is_default_ignorable(ch: char) -> bool {
+pub(crate) fn is_default_ignorable(ch: char) -> bool {
 	matches!(
 		u32::from(ch),
 		0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xFEFF | 0xE0000..=0xE0FFF
