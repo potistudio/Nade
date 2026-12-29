@@ -92,12 +92,13 @@ impl ColorSource {
 		}
 	}
 
-	/// Approximate heap bytes (shared SVG documents are counted by their own cache).
+	/// Approximate heap bytes.
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ match self {
 				Self::Bitmap(source) => source.bytes(),
-				Self::Colr(_) | Self::Svg(_) => 0,
+				Self::Svg(source) => source.bytes(),
+				Self::Colr(_) => 0,
 			}
 	}
 }
@@ -107,10 +108,6 @@ impl ColorSource {
 pub(crate) struct ColorGlyph {
 	source: Arc<ColorSource>,
 	colors: EntryColors,
-	/// The parsed document of an SVG glyph in `colors`.
-	tree: Option<Arc<svg::SvgTree>>,
-	/// Em box everything drawn lies in.
-	bounds: Rect,
 }
 
 impl ColorGlyph {
@@ -125,21 +122,7 @@ impl ColorGlyph {
 			None => Arc::new(ColorSource::load(glyph, None)?),
 		};
 		let colors = entry_colors(&font, source.entries(), paint);
-		let (tree, bounds) = match &*source {
-			ColorSource::Colr(source) => (None, source.bounds()),
-			ColorSource::Bitmap(source) => (None, source.bounds()),
-			ColorSource::Svg(source) => {
-				let tree = source.tree(&colors)?;
-				let bounds = source.bounds(&tree)?;
-				(Some(tree), bounds)
-			}
-		};
-		Some(Self {
-			source,
-			colors,
-			tree,
-			bounds,
-		})
+		Some(Self { source, colors })
 	}
 
 	pub fn colors(&self) -> &EntryColors {
@@ -147,13 +130,17 @@ impl ColorGlyph {
 	}
 
 	/// Em box everything drawn lies in.
-	pub fn bounds(&self) -> &Rect {
-		&self.bounds
+	pub fn bounds(&self) -> Rect {
+		match &*self.source {
+			ColorSource::Colr(source) => source.bounds(),
+			ColorSource::Svg(source) => source.bounds(),
+			ColorSource::Bitmap(source) => source.bounds(),
+		}
 	}
 
 	/// Pixels the glyph can touch when drawn through `matrix` (em → px).
 	pub fn pixel_bounds(&self, matrix: &Affine) -> Option<[i32; 4]> {
-		map_rect(&self.bounds, matrix).map(|rect| pixel_rect(&rect.expand(1.0)))
+		map_rect(&self.bounds(), matrix).map(|rect| pixel_rect(&rect.expand(1.0)))
 	}
 
 	/// Draws the part of the glyph inside the pixels `area`, through `matrix` (em → px).
@@ -161,7 +148,7 @@ impl ColorGlyph {
 		let region = intersect(self.pixel_bounds(matrix)?, area)?;
 		let data = match &*self.source {
 			ColorSource::Colr(source) => source.draw(&self.colors, matrix, region),
-			ColorSource::Svg(source) => source.draw(self.tree.as_deref()?, matrix, region),
+			ColorSource::Svg(source) => source.draw(&self.colors, matrix, region),
 			ColorSource::Bitmap(source) => source.draw(matrix, region),
 		}?;
 		Some(ColorPicture {
@@ -177,7 +164,7 @@ impl ColorGlyph {
 	/// (em → outline px), for strokes: traced from the alpha of a picture, so every format gets
 	/// the same treatment and overlapping layers never show their hidden edges.
 	pub fn silhouette(&self, matrix: &Affine) -> Vec<Command> {
-		let Some(rect) = map_rect(&self.bounds, matrix) else {
+		let Some(rect) = map_rect(&self.bounds(), matrix) else {
 			return Vec::new();
 		};
 		let size = rect.width().max(rect.height());

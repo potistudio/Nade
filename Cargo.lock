@@ -3286,6 +3286,7 @@ dependencies = [
 name = "nade_text_render"
 version = "0.0.1"
 dependencies = [
+ "flate2",
  "nade_core",
  "nade_typography",
  "png 0.18.1",

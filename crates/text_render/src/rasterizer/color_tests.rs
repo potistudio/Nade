@@ -318,7 +318,7 @@ fn color_glyphs_follow_every_transform() {
 fn cached_color_glyphs_are_bit_identical() {
 	for (font, text) in [
 		("colr.ttf", "ABCDEFGHIJKLM"),
-		("svg.ttf", "ABC"),
+		("svg.ttf", "ABCD"),
 		("sbix.ttf", "AA"),
 		("cbdt.ttf", "AA"),
 	] {
@@ -370,4 +370,9 @@ fn layers_inside_an_outline_share_its_edge() {
 	let rendered = render_with(&document("colr.ttf", "M"), 0.0, Affine::translate(100.5, 100.5));
 	let ink = rendered.layer.iter().flat_map(|layer| &layer.pixels);
 	assert!(ink.map(|pixel| pixel[3]).fold(0.0, f32::max) < 0.01);
+}
+
+#[test]
+fn svg_effects_on_a_shape_with_the_glyph_id_are_kept() {
+	render(&document("svg.ttf", "D")).expect(LEFT, [0.5, 0.0, 0.0, 0.5]);
 }
