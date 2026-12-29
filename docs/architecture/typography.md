@@ -822,7 +822,7 @@ pub struct TextAnimator {
    - **2 系統の LRU**:
      - `outlines` (`OutlineKey`: `FaceKey` + `glyph_id` + `render_size` + `glyph_linear` + `variations`): デコード済み `GlyphOutline` を保持。上限 `2048` エントリ、マスク予算の 1/4（デフォルト **8 MiB**）。
      - `masks` (`GlyphMaskKey`: `OutlineKey` + `residual_linear` + `MaskStyleKey` + **`phase: [u8; 2]`**): ラスタライズ済み `GlyphMask` を保持。上限 **`DEFAULT_GLYPH_MASK_ENTRIES = 2048`** エントリ、**`DEFAULT_GLYPH_MASK_BYTES = 32 MiB`**（`32 << 20`）。
-     - カラーグリフ用に、描画済み RGBA 画像 `pictures`（マスクと同じ上限。キーにパレットの色を含む）、フォントから読んだデータ `color_sources` と SVG 文書 `svg_documents`（各 512 エントリ、予算の 1/2）を別に持つ。画像からなぞった輪郭は `outlines` に入る。
+     - カラーグリフ用に、描画済み RGBA 画像 `pictures`（マスクと同じ上限。キーにパレットの色を含む）、使う色と境界だけの `color_infos`（8192 エントリ、予算の 1/8）、フォントから読んだデータ `color_sources` と SVG 文書 `svg_documents`（各 512 エントリ、予算の 1/2）を別に持つ。画像からなぞった輪郭は `outlines` に入る。
    - **1/4 px サブピクセル位相 (`PHASE_STEPS = 4.0`)**: グリフのキャンバス配置座標の小数部を 1/4 px 単位（4×4 位相）で量子化してキャッシュするため、平行移動するタイトルやパン操作ではフレーム間でマスクを再利用できる。
    - **巨大マスクのキャッシュバイパス**: 単一マスクの推定サイズが **`MAX_CACHED_MASK_BYTES = 256 KiB`**（`256 << 10`、約 512×512 px）を超える巨大ズーム文字はキャッシュへ格納せず、可視領域へクリップして直接ラスタライズ（`rasterize_into`）する。
 

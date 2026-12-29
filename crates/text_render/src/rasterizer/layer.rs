@@ -267,7 +267,7 @@ pub fn render_text_coverage(
 	let animates_stroke_color = animates(|animated| animated.stroke_color.is_some());
 	let animates_stroke_width = animates(|animated| animated.stroke_width.is_some());
 
-	let glyphs: Vec<Option<PreparedGlyph>> = layout
+	let glyphs: Vec<Option<PreparedGlyph<'_>>> = layout
 		.glyphs
 		.iter()
 		.map(|glyph| {
@@ -600,7 +600,7 @@ impl GlyphTarget {
 struct GlyphPassContext<'a> {
 	layout: &'a TextLayout,
 	evaluated: &'a EvaluatedText,
-	glyphs: &'a [Option<PreparedGlyph>],
+	glyphs: &'a [Option<PreparedGlyph<'a>>],
 	animation: Option<&'a [GlyphEvalTransform]>,
 	strokes: &'a [StrokePass],
 	base: &'a Shader,
@@ -619,7 +619,7 @@ impl GlyphPassContext<'_> {
 	}
 
 	/// Visible glyphs: `(index, layout glyph, prepared glyph, animator result)`.
-	fn visible(&self) -> impl Iterator<Item = (usize, &LaidOutGlyph, &PreparedGlyph, &GlyphEvalTransform)> {
+	fn visible(&self) -> impl Iterator<Item = (usize, &LaidOutGlyph, &PreparedGlyph<'_>, &GlyphEvalTransform)> {
 		self.layout
 			.glyphs
 			.iter()
@@ -833,7 +833,7 @@ impl GlyphPassContext<'_> {
 		&self,
 		stroke: &StrokePass,
 		target: GlyphTarget,
-		prepared: &PreparedGlyph,
+		prepared: &PreparedGlyph<'_>,
 		animated: &GlyphEvalTransform,
 		scratch: &mut Vec<u8>,
 		raster: &mut RasterBuffers,

@@ -159,8 +159,8 @@ pub fn glyph_outline(glyph: &LaidOutGlyph, size: f32) -> Option<Vec<Command>> {
 /// transform (render px, +Y down) and mapped to canvas px by `residual` (linear, max column
 /// scale 1) plus `origin`.
 #[derive(Debug, Clone)]
-pub(crate) struct PreparedGlyph {
-	shape: PreparedShape,
+pub(crate) struct PreparedGlyph<'a> {
+	shape: PreparedShape<'a>,
 	/// Cache identity of the outline; `Some` only when rendering through a [`GlyphMaskCache`].
 	outline_key: Option<OutlineKey>,
 	residual: Affine,
@@ -176,25 +176,25 @@ pub(crate) struct PreparedGlyph {
 }
 
 #[derive(Debug, Clone)]
-enum PreparedShape {
+enum PreparedShape<'a> {
 	Outline(Arc<GlyphOutline>),
 	/// The glyph draws in colors of its own.
-	Color(ColorShape),
+	Color(ColorShape<'a>),
 }
 
 /// A color glyph at one size through the glyph's own linear transform.
 #[derive(Debug, Clone)]
-struct ColorShape {
-	glyph: ColorGlyph,
+struct ColorShape<'a> {
+	glyph: ColorGlyph<'a>,
 	/// Em units → render px.
 	to_outline: Affine,
 	/// Outline of the drawn glyph, traced when a stroke first needs it.
 	silhouette: OnceLock<Option<Arc<GlyphOutline>>>,
 }
 
-impl ColorShape {
+impl<'a> ColorShape<'a> {
 	/// `glyph` at `size` px, mapped through `linear` like [`GlyphOutline::decode`].
-	fn new(glyph: ColorGlyph, size: f32, linear: &Affine) -> Self {
+	fn new(glyph: ColorGlyph<'a>, size: f32, linear: &Affine) -> Self {
 		Self {
 			glyph,
 			to_outline: linear.then_apply(Affine::scale(size, size)),
@@ -359,15 +359,15 @@ pub(crate) enum GlyphShape {
 	},
 }
 
-impl PreparedGlyph {
+impl<'a> PreparedGlyph<'a> {
 	/// `None` for empty glyphs (spaces), non-positive font sizes and singular transforms. With a
 	/// `cache`, the outline comes from (and goes to) it. Without `color`, only the plain outline
 	/// is drawn, even for color glyphs.
 	pub(crate) fn new(
-		glyph: &LaidOutGlyph,
+		glyph: &'a LaidOutGlyph,
 		matrix: &Affine,
 		color: Option<ColorPaint<'_>>,
-		cache: Option<&GlyphMaskCache>,
+		cache: Option<&'a GlyphMaskCache>,
 	) -> Option<Self> {
 		Self::placed(
 			glyph,
@@ -384,11 +384,11 @@ impl PreparedGlyph {
 	/// [`LaidOutGlyph::local_transform`]. Stroke widths and faux bold scale with whatever
 	/// `transform` adds to the glyph's own scale.
 	pub(crate) fn with_transform(
-		glyph: &LaidOutGlyph,
+		glyph: &'a LaidOutGlyph,
 		matrix: &Affine,
 		transform: &Affine,
 		color: Option<ColorPaint<'_>>,
-		cache: Option<&GlyphMaskCache>,
+		cache: Option<&'a GlyphMaskCache>,
 	) -> Option<Self> {
 		let linear = Affine {
 			tx: 0.0,
@@ -400,12 +400,12 @@ impl PreparedGlyph {
 
 	/// `glyph_linear` (outline → layer px, linear) placed at the layer px `position`.
 	fn placed(
-		glyph: &LaidOutGlyph,
+		glyph: &'a LaidOutGlyph,
 		matrix: &Affine,
 		glyph_linear: Affine,
 		position: [f32; 2],
 		color: Option<ColorPaint<'_>>,
-		cache: Option<&GlyphMaskCache>,
+		cache: Option<&'a GlyphMaskCache>,
 	) -> Option<Self> {
 		if !(glyph.font_size.is_finite() && glyph.font_size > 0.0) {
 			return None;

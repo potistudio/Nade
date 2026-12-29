@@ -20,7 +20,7 @@ use nade_typography::lru::{CacheStats, Lru, canonical_bits, lock};
 use nade_typography::{FontBytes, FontKey, FontTag, LaidOutGlyph, StrokeJoin};
 
 use crate::color::svg::SvgDocument;
-use crate::color::{ColorPicture, ColorSource, EntryColors};
+use crate::color::{ColorInfo, ColorPicture, ColorSource, EntryColors};
 use crate::rasterizer::{GlyphMask, GlyphOutline};
 
 /// Default [`GlyphMaskCache`] capacity, in masks (and, separately, in outlines).
@@ -32,6 +32,8 @@ pub const DEFAULT_GLYPH_MASK_BYTES: usize = 32 << 20;
 pub const MAX_CACHED_MASK_BYTES: usize = 256 << 10;
 /// Entry limit of the color glyph data and SVG documents (each).
 const COLOR_SOURCE_ENTRIES: usize = 512;
+/// Entry limit of what is known about color glyphs without their data.
+const COLOR_INFO_ENTRIES: usize = 8192;
 
 /// One face: its catalog key plus the exact font bytes (compared by address). The key keeps the
 /// bytes alive, so the address can never be reused by another font while the entry exists, and
@@ -141,6 +143,16 @@ struct ColorSourceKey {
 	variations: Box<[(FontTag, u32)]>,
 }
 
+impl ColorSourceKey {
+	fn of(glyph: &LaidOutGlyph) -> Self {
+		Self {
+			face: FaceKey::of(glyph),
+			glyph_id: glyph.glyph_id,
+			variations: variation_key(glyph),
+		}
+	}
+}
+
 /// Face and offset of the document in its font.
 type SvgDocumentKey = (FaceKey, usize);
 
@@ -181,10 +193,12 @@ pub(crate) struct GlyphMaskKey {
 /// Masks are bounded by an entry limit and a byte budget; a single mask above
 /// [`MAX_CACHED_MASK_BYTES`] is never stored. Outlines have their own LRU with the same entry
 /// limit and a quarter of the byte budget. Pictures of color glyphs have the limits of the masks
-/// on top, their font data and SVG documents half the byte budget each.
+/// on top, their font data and SVG documents half the byte budget each. The data is only read to
+/// draw a picture; what finding the picture takes is kept apart, in an eighth of the budget.
 pub struct GlyphMaskCache {
 	masks: Mutex<Lru<GlyphMaskKey, Option<Arc<GlyphMask>>>>,
 	outlines: Mutex<Lru<OutlineKey, Option<Arc<GlyphOutline>>>>,
+	color_infos: Mutex<Lru<ColorSourceKey, Option<Arc<ColorInfo>>>>,
 	color_sources: Mutex<Lru<ColorSourceKey, Option<Arc<ColorSource>>>>,
 	svg_documents: Mutex<Lru<SvgDocumentKey, Option<Arc<SvgDocument>>>>,
 	pictures: Mutex<Lru<ColorPictureKey, Option<Arc<ColorPicture>>>>,
@@ -216,6 +230,7 @@ impl GlyphMaskCache {
 		Self {
 			masks: Mutex::new(Lru::new(max_entries, max_bytes)),
 			outlines: Mutex::new(Lru::new(max_entries, max_bytes / 4)),
+			color_infos: Mutex::new(Lru::new(COLOR_INFO_ENTRIES, max_bytes / 8)),
 			color_sources: Mutex::new(Lru::new(COLOR_SOURCE_ENTRIES, max_bytes / 2)),
 			svg_documents: Mutex::new(Lru::new(COLOR_SOURCE_ENTRIES, max_bytes / 2)),
 			pictures: Mutex::new(Lru::new(max_entries, max_bytes)),
@@ -243,13 +258,37 @@ impl GlyphMaskCache {
 		lock(&self.pictures).stats()
 	}
 
+	/// Counters and occupancy of the font data of color glyphs.
+	#[cfg(test)]
+	pub(crate) fn color_source_stats(&self) -> CacheStats {
+		lock(&self.color_sources).stats()
+	}
+
 	/// Drops everything and resets the counters.
 	pub fn clear(&self) {
 		lock(&self.masks).clear();
 		lock(&self.outlines).clear();
+		lock(&self.color_infos).clear();
 		lock(&self.color_sources).clear();
 		lock(&self.svg_documents).clear();
 		lock(&self.pictures).clear();
+	}
+
+	/// The entries and bounds of the color glyph `glyph`, read by `load` on a miss (glyphs that are
+	/// none are cached too).
+	pub(crate) fn color_info(
+		&self,
+		glyph: &LaidOutGlyph,
+		load: impl FnOnce() -> Option<ColorInfo>,
+	) -> Option<Arc<ColorInfo>> {
+		let key = ColorSourceKey::of(glyph);
+		if let Some(info) = lock(&self.color_infos).get(&key) {
+			return info;
+		}
+		let info = load().map(Arc::new);
+		let bytes = size_of::<ColorSourceKey>() + info.as_ref().map_or(EMPTY_ENTRY_BYTES, |info| info.bytes());
+		lock(&self.color_infos).insert(key, info.clone(), bytes);
+		info
 	}
 
 	/// The color data of `glyph`, read by `load` on a miss (glyphs without any are cached too).
@@ -258,11 +297,7 @@ impl GlyphMaskCache {
 		glyph: &LaidOutGlyph,
 		load: impl FnOnce() -> Option<ColorSource>,
 	) -> Option<Arc<ColorSource>> {
-		let key = ColorSourceKey {
-			face: FaceKey::of(glyph),
-			glyph_id: glyph.glyph_id,
-			variations: variation_key(glyph),
-		};
+		let key = ColorSourceKey::of(glyph);
 		if let Some(source) = lock(&self.color_sources).get(&key) {
 			return source;
 		}

@@ -2,14 +2,16 @@
 //! ([`bitmap`]), all drawn to premultiplied sRGB pictures.
 //!
 //! * [`ColorSource`] is what the font says about a glyph, whatever its size and colors.
-//! * [`ColorGlyph`] is a source with its palette colors settled, ready to be drawn through any
-//!   transform or traced into a [silhouette](ColorGlyph::silhouette) for the strokes.
+//! * [`ColorInfo`] is the little of it that is needed to place a glyph and find its picture.
+//! * [`ColorGlyph`] is a glyph with its palette colors settled, ready to be drawn through any
+//!   transform or traced into a [silhouette](ColorGlyph::silhouette) for the strokes. It only
+//!   reads its source when it is drawn, not when its picture is cached.
 //! * [`ColorPicture`] is the drawn glyph. Its alpha is the glyph's fill coverage, so color glyphs
 //!   go through the same compositing as outline glyphs (see `rasterizer::layer`).
 //!
 //! Glyph space here is the em square: 1 unit per em, +Y down, origin at the glyph origin.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nade_core::Affine;
 use nade_typography::color_font::has_color_tables;
@@ -83,12 +85,15 @@ impl ColorSource {
 		}
 	}
 
-	/// Palette entries the glyph is drawn with ([`FOREGROUND`] included), sorted.
-	fn entries(&self) -> &[u16] {
-		match self {
-			Self::Colr(source) => source.entries(),
-			Self::Svg(source) => source.entries(),
-			Self::Bitmap(_) => &[],
+	fn info(&self) -> ColorInfo {
+		let (entries, bounds) = match self {
+			Self::Colr(source) => (source.entries(), source.bounds()),
+			Self::Svg(source) => (source.entries(), source.bounds()),
+			Self::Bitmap(source) => (&[][..], source.bounds()),
+		};
+		ColorInfo {
+			entries: entries.into(),
+			bounds,
 		}
 	}
 
@@ -103,26 +108,60 @@ impl ColorSource {
 	}
 }
 
+/// What placing a color glyph takes, small enough to be kept for every glyph.
+#[derive(Debug)]
+pub(crate) struct ColorInfo {
+	/// Palette entries the glyph is drawn with ([`FOREGROUND`] included), sorted.
+	entries: Box<[u16]>,
+	/// Em box everything drawn lies in.
+	bounds: Rect,
+}
+
+impl ColorInfo {
+	/// Approximate heap bytes.
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>() + size_of_val(&*self.entries)
+	}
+}
+
 /// A color glyph ready to be drawn.
 #[derive(Debug, Clone)]
-pub(crate) struct ColorGlyph {
-	source: Arc<ColorSource>,
+pub(crate) struct ColorGlyph<'a> {
+	glyph: &'a LaidOutGlyph,
+	cache: Option<&'a GlyphMaskCache>,
+	info: Arc<ColorInfo>,
+	/// Read when first needed.
+	source: OnceLock<Option<Arc<ColorSource>>>,
 	colors: EntryColors,
 }
 
-impl ColorGlyph {
+impl<'a> ColorGlyph<'a> {
 	/// `None` when `glyph` has no colors of its own.
-	pub fn new(glyph: &LaidOutGlyph, paint: &ColorPaint<'_>, cache: Option<&GlyphMaskCache>) -> Option<Self> {
+	pub fn new(glyph: &'a LaidOutGlyph, paint: &ColorPaint<'_>, cache: Option<&'a GlyphMaskCache>) -> Option<Self> {
 		let font = glyph.font_ref()?;
 		if !has_color_tables(&font) {
 			return None;
 		}
-		let source = match cache {
-			Some(cache) => cache.color_source(glyph, || ColorSource::load(glyph, Some(cache)))?,
-			None => Arc::new(ColorSource::load(glyph, None)?),
+		let source = OnceLock::new();
+		let read = || Some(source.get_or_init(|| read_source(glyph, cache)).as_ref()?.info());
+		let info = match cache {
+			Some(cache) => cache.color_info(glyph, read)?,
+			None => Arc::new(read()?),
 		};
-		let colors = entry_colors(&font, source.entries(), paint);
-		Some(Self { source, colors })
+		let colors = entry_colors(&font, &info.entries, paint);
+		Some(Self {
+			glyph,
+			cache,
+			info,
+			source,
+			colors,
+		})
+	}
+
+	fn source(&self) -> Option<&ColorSource> {
+		self.source
+			.get_or_init(|| read_source(self.glyph, self.cache))
+			.as_deref()
 	}
 
 	pub fn colors(&self) -> &EntryColors {
@@ -131,11 +170,7 @@ impl ColorGlyph {
 
 	/// Em box everything drawn lies in.
 	pub fn bounds(&self) -> Rect {
-		match &*self.source {
-			ColorSource::Colr(source) => source.bounds(),
-			ColorSource::Svg(source) => source.bounds(),
-			ColorSource::Bitmap(source) => source.bounds(),
-		}
+		self.info.bounds
 	}
 
 	/// Pixels the glyph can touch when drawn through `matrix` (em → px).
@@ -146,7 +181,7 @@ impl ColorGlyph {
 	/// Draws the part of the glyph inside the pixels `area`, through `matrix` (em → px).
 	pub fn draw(&self, matrix: &Affine, area: [i32; 4]) -> Option<ColorPicture> {
 		let region = intersect(self.pixel_bounds(matrix)?, area)?;
-		let data = match &*self.source {
+		let data = match self.source()? {
 			ColorSource::Colr(source) => source.draw(&self.colors, matrix, region),
 			ColorSource::Svg(source) => source.draw(&self.colors, matrix, region),
 			ColorSource::Bitmap(source) => source.draw(matrix, region),
@@ -176,6 +211,13 @@ impl ColorGlyph {
 		self.draw(&scaled, [i32::MIN, i32::MIN, i32::MAX, i32::MAX])
 			.map(|picture| trace::outline(&picture, 1.0 / scale))
 			.unwrap_or_default()
+	}
+}
+
+fn read_source(glyph: &LaidOutGlyph, cache: Option<&GlyphMaskCache>) -> Option<Arc<ColorSource>> {
+	match cache {
+		Some(cache) => cache.color_source(glyph, || ColorSource::load(glyph, Some(cache))),
+		None => ColorSource::load(glyph, None).map(Arc::new),
 	}
 }
 

@@ -449,3 +449,21 @@ fn svg_glyphs_draw_the_glyphs_they_refer_to() {
 	rendered.expect(LEFT, RED);
 	rendered.expect(RIGHT, GREEN);
 }
+
+/// Font data too big for the cache is only read to draw a picture, not to find it.
+#[test]
+fn cached_pictures_do_not_need_the_font_data() {
+	// Half of it is for the data, about 34 KB for this glyph.
+	let masks = GlyphMaskCache::new(4096, 32 << 10);
+	let mut document = document("sbix.ttf", "A");
+	document.default_style.font_size = 20.0;
+	let evaluated = document.evaluate(0.0);
+	let layout = layout_text(&evaluated, catalog());
+	let matrix = Affine::translate(20.0, 100.0);
+	let render = || render_text_layer_cached(&layout, &evaluated, &matrix, CANVAS, Some(&masks)).unwrap();
+	let first = render();
+	let reads = masks.color_source_stats().misses;
+	assert!(reads > 0 && masks.color_source_stats().bytes == 0);
+	assert!(render().pixels == first.pixels);
+	assert_eq!(masks.color_source_stats().misses, reads);
+}
