@@ -65,6 +65,12 @@ def font(family, shapes, cmap):
     return builder
 
 
+def installable(builder, family):
+    """The font database only takes fonts with a PostScript name."""
+    name = family.replace(" ", "") + "-Regular"
+    builder.setupNameTable({"familyName": family, "styleName": "Regular", "psName": name})
+
+
 def solid(index, alpha=1.0):
     return {"Format": ot.PaintFormat.PaintSolid, "PaletteIndex": index, "Alpha": alpha}
 
@@ -82,7 +88,9 @@ def colr():
     shapes = {ch: None for ch in base}
     # "A" is a plain glyph, "B" also has a monochrome outline.
     shapes.update({"A": FULL, "B": FULL, "full": FULL, "left": LEFT, "right": RIGHT})
-    builder = font("Nade Test COLR", shapes, {ch: ch for ch in base})
+    # A symbol in color, in a font that is not made for emoji.
+    builder = font("Nade Test COLR", shapes, {**{ch: ch for ch in base}, "\u2764": "B"})
+    installable(builder, "Nade Test COLR")
     # "J" has no outline but a line that gives it a box, as many color fonts do.
     pen = TTGlyphPen(None)
     pen.moveTo((100, 0))
@@ -269,15 +277,17 @@ def cbdt():
 
 
 def emoji():
-    """Like many emoji fonts, only draws keycaps and flags as ligatures: their parts are empty."""
+    """Like many emoji fonts, only draws keycaps and flags as ligatures: their parts are empty.
+
+    "W" is an exception, drawn on its own and part of no flag.
+    """
     parts = {"1": "one", "\u20e3": "cap", "\ufe0f": "selector", "\U0001F1EF": "J", "\U0001F1F5": "P", "\U0001F1FD": "X"}
+    parts["\U0001F1FC"] = "W"
     shapes = {name: None for name in [*parts.values(), "keycap", "flag", "smile"]}
     builder = font("Nade Test Emoji", {**shapes, "full": FULL}, {**parts, "\U0001F600": "smile"})
-    # The font database only takes fonts with a PostScript name.
-    names = {"familyName": "Nade Test Emoji", "styleName": "Regular", "psName": "NadeTestEmoji-Regular"}
-    builder.setupNameTable(names)
+    installable(builder, "Nade Test Emoji")
     builder.font["COLR"] = buildCOLR(
-        {"keycap": [("full", 0)], "flag": [("full", 1)], "smile": [("full", 2)]},
+        {"keycap": [("full", 0)], "flag": [("full", 1)], "smile": [("full", 2)], "W": [("full", 1)]},
         glyphMap=builder.font.getReverseGlyphMap(),
         version=0,
     )

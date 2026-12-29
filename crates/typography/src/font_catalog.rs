@@ -1163,16 +1163,28 @@ fn can_draw(font: &FontRef<'_>, ch: char) -> bool {
 
 /// The font draws `chars`, one emoji with its modifiers, selectors and joiners. Emoji fonts often
 /// leave the parts of keycaps and flags empty and only draw the ligature, so parts that cannot be
-/// drawn on their own are shaped together.
+/// drawn on their own are shaped together. None of them may be left over as its empty glyph: half
+/// a flag is no flag.
 fn draws_emoji(font: &FontRef<'_>, chars: &[char]) -> bool {
 	let mut visible = chars.iter().filter(|ch| !is_default_ignorable(**ch));
 	if visible.clone().all(|ch| can_draw(font, *ch)) {
 		return true;
 	}
-	visible.all(|ch| nominal_glyph(font, *ch).is_some())
-		&& shape_glyph_ids(font, chars)
-			.into_iter()
-			.any(|glyph| glyph_has_outline(font, glyph) || ColorGlyphFormat::of(font, glyph).is_some())
+	if !visible.all(|ch| nominal_glyph(font, *ch).is_some()) {
+		return false;
+	}
+	let mut is_drawn = false;
+	for (glyph, index) in shape_glyph_ids(font, chars) {
+		if glyph_has_outline(font, glyph) || ColorGlyphFormat::of(font, glyph).is_some() {
+			is_drawn = true;
+		} else if chars
+			.get(index)
+			.is_some_and(|ch| !is_default_ignorable(*ch) && nominal_glyph(font, *ch) == Some(glyph))
+		{
+			return false;
+		}
+	}
+	is_drawn
 }
 
 /// The face carries bitmap (`sbix` / `CBDT` / `EBDT`) or color (`COLR` / `SVG `) glyph tables.
@@ -1745,6 +1757,8 @@ mod tests {
 				("🇯🇵", true),
 				// No ligature, nothing to see.
 				("🇯🇽", false),
+				// Half a flag.
+				("🇯🇼", false),
 			] {
 				let mut document = crate::model::document::TextDocument::new(text);
 				document.default_style.font = spec.clone();
@@ -1763,6 +1777,31 @@ mod tests {
 			// A plain digit stays with the text.
 			let one = catalog.resolve_for_char('1', &spec).unwrap();
 			assert!(one.can_draw('1') && !catalog.is_emoji_font(&one));
+		}
+	}
+
+	/// U+FE0E finds a plain glyph before the color fonts among the user's fallbacks. Without it,
+	/// the user's choice counts.
+	#[test]
+	fn text_forms_prefer_plain_fallbacks() {
+		let mut catalog = catalog();
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/colr.ttf");
+		let ids = catalog.db.load_font_source(Source::File(path));
+		catalog
+			.family_index
+			.insert(normalize_family("Nade Test COLR"), ids.to_vec());
+		let spec = FontSpec {
+			fallback_families: vec!["Nade Test COLR".into()],
+			..FontSpec::default()
+		};
+		assert!(!catalog.resolve_font(&spec).data.has_glyph('❤'));
+		for (text, in_color) in [("❤\u{FE0E}", false), ("❤", true)] {
+			let mut document = crate::model::document::TextDocument::new(text);
+			document.default_style.font = spec.clone();
+			let layout = crate::layout::layout_text(&document.evaluate(0.0), &catalog);
+			let glyph = &layout.glyphs[0];
+			let format = ColorGlyphFormat::of(&glyph.font_ref().unwrap(), glyph.glyph_id);
+			assert_eq!((format.is_some(), layout.has_missing_font), (in_color, false), "{text}");
 		}
 	}
 

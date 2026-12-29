@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use harfrust::font::{BuiltinFontFuncs, FontFuncs};
-use harfrust::{Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation};
+use harfrust::{
+	BufferClusterLevel, Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation,
+};
 use skrifa::instance::{Location, Size};
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::layout::LangSys;
@@ -743,16 +745,16 @@ fn pick_font(
 			return (font, false);
 		}
 	}
+	if is_text
+		&& (primary.data.draws_in_color(first) || !catalog.primary_can_draw(&primary.data, first))
+		&& let Some(font) = catalog.resolve_text_form(first, &primary.data, fallback_families)
+	{
+		return (font, false);
+	}
 	if visible
 		.iter()
 		.all(|ch| ch.is_control() || catalog.primary_can_draw(&primary.data, *ch))
 	{
-		if is_text
-			&& primary.data.draws_in_color(first)
-			&& let Some(font) = catalog.resolve_text_form(first, &primary.data, fallback_families)
-		{
-			return (font, false);
-		}
 		return (primary.data.clone(), false);
 	}
 	match catalog.resolve_for_char_with_primary(first, &primary.data, fallback_families) {
@@ -761,16 +763,22 @@ fn pick_font(
 	}
 }
 
-/// Glyphs of `chars` shaped on their own with the default features.
-pub(crate) fn shape_glyph_ids(font: &FontRef<'_>, chars: &[char]) -> Vec<u32> {
+/// Glyphs of `chars` shaped on their own with the default features, each with the index of its
+/// (first) character.
+pub(crate) fn shape_glyph_ids(font: &FontRef<'_>, chars: &[char]) -> Vec<(u32, usize)> {
 	let mut buffer = UnicodeBuffer::new();
+	buffer.set_cluster_level(BufferClusterLevel::Characters);
 	for (index, ch) in chars.iter().enumerate() {
 		buffer.add(*ch, index as u32);
 	}
 	buffer.guess_segment_properties();
 	let data = ShaperData::new(font);
 	let output = data.shaper(font).build().shape(buffer, ShapeOptions::new());
-	output.glyph_infos().iter().map(|info| info.glyph_id).collect()
+	output
+		.glyph_infos()
+		.iter()
+		.map(|info| (info.glyph_id, info.cluster as usize))
+		.collect()
 }
 
 /// Variation selector 15: the text form of the character before it.
