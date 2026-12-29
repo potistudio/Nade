@@ -13,8 +13,9 @@ use nade_constants::style::{
 };
 use nade_constants::widgets::{self, button_body_center, ui_label};
 use nade_typography::{
-	BackgroundScope, FillStyle, GradientScope, GradientStop, PaintOrder, StrokeJoin, StrokePosition, TextAppearance,
-	TextBackground, TextDecoration, TextDocument, TextPropertyChannel, TextStroke,
+	BackgroundScope, ColorFontInfo, ColorGlyphPaint, FillStyle, FontCatalog, GradientScope, GradientStop, PaintOrder,
+	StrokeJoin, StrokePosition, TextAppearance, TextBackground, TextDecoration, TextDocument, TextLayoutCache,
+	TextPropertyChannel, TextStroke,
 };
 
 use crate::draggable_number::{KeyState, number_field};
@@ -36,6 +37,8 @@ const OFFSET_FIELD_WIDTH: f32 = 52.0;
 const STROKE_WIDTH_FIELD_WIDTH: f32 = 62.0;
 /// Smallest number of stops a gradient can be trimmed to.
 const MIN_GRADIENT_STOPS: usize = 2;
+/// Palette colors shown on one line.
+const PALETTE_SWATCHES_PER_ROW: usize = 6;
 /// Background box padding sides: top, right, bottom, left.
 const PADDING_SIDES: [&str; 4] = ["T", "R", "B", "L"];
 
@@ -301,6 +304,134 @@ fn add_stop_button<'a>() -> Element<'a, InspectorMessage> {
 		"Add a stop in the widest gap",
 		tooltip::Position::Left,
 	)
+}
+
+// ---------------------------------------------------------------------------
+// Color glyphs
+// ---------------------------------------------------------------------------
+
+/// Colors the shown text brings along, `None` for ordinary text.
+pub(crate) fn color_font_info(document: &TextDocument, time: f32) -> Option<ColorFontInfo> {
+	let evaluated = document.evaluate(time);
+	let layout = TextLayoutCache::global().get_or_layout(&evaluated, FontCatalog::global());
+	ColorFontInfo::of(&layout, &evaluated.appearance.color_glyphs)
+}
+
+/// How the fill applies to color glyphs, the palette and the replaced palette colors.
+pub(crate) fn color_glyph_rows<'a>(
+	document: &TextDocument,
+	info: &ColorFontInfo,
+	time: f32,
+) -> Vec<Element<'a, InspectorMessage>> {
+	let style = &document.appearance.color_glyphs;
+	let modes = row(
+		[ColorGlyphPaint::Font, ColorGlyphPaint::Multiply, ColorGlyphPaint::Fill]
+			.into_iter()
+			.map(|choice| {
+				let (label, tip) = color_paint_label(choice);
+				fill_segment(
+					label,
+					style.paint == choice,
+					msg(TextEdit::SetColorGlyphPaint(choice)),
+					tip,
+				)
+			}),
+	)
+	.spacing(SPACE_1);
+	let mut rows = vec![labelled("Emoji", modes.into())];
+	// The fill alone hides every color of the font.
+	if style.paint == ColorGlyphPaint::Fill {
+		return rows;
+	}
+	if info.palettes > 1 {
+		let group = TextPropertyKeyGroup::Palette;
+		let last = f32::from(info.palettes - 1);
+		let shown = document.property_at(TextPropertyChannel::Palette, time).unwrap_or(0.0);
+		let palette = number_field(shown.min(last), move |value| {
+			msg(TextEdit::SetPalette(value.clamp(0.0, last)))
+		})
+		.default_value(0.0)
+		.step(0.05)
+		.precision(2)
+		.key_state(group_key_state(document, group, time));
+		rows.push(key_row(document, group, time, true, "Palette", palette.into()));
+	}
+	let free: Vec<(u16, [f32; 4])> = info
+		.entries
+		.iter()
+		.copied()
+		.filter(|(entry, _)| style.override_of(*entry).is_none())
+		.collect();
+	for (line, entries) in free.chunks(PALETTE_SWATCHES_PER_ROW).enumerate() {
+		let swatches = row(entries.iter().map(|(entry, color)| palette_swatch(*entry, *color))).spacing(SPACE_1);
+		rows.push(labelled(if line == 0 { "Colors" } else { "" }, swatches.into()));
+	}
+	// Overrides of colors the text does not use (any more) stay listed, to be removed.
+	for over in &style.overrides {
+		rows.extend(palette_color_rows(document, over.entry, over.color, time));
+	}
+	rows
+}
+
+/// A color of the font: pressing it replaces it, starting from the color it has.
+fn palette_swatch<'a>(entry: u16, color: [f32; 4]) -> Element<'a, InspectorMessage> {
+	widgets::tip(
+		button(color_swatch(color))
+			.padding(0)
+			.style(widgets::button_ghost)
+			.on_press(msg(TextEdit::SetPaletteColor { entry, color })),
+		"Replace This Color",
+		tooltip::Position::Top,
+	)
+}
+
+/// A replaced palette color: swatch, opacity and remove button, then the color wells.
+fn palette_color_rows<'a>(
+	document: &TextDocument,
+	entry: u16,
+	base: [f32; 4],
+	time: f32,
+) -> [Element<'a, InspectorMessage>; 2] {
+	let group = TextPropertyKeyGroup::PaletteColor(entry);
+	let mut color = base;
+	for (value, channel) in color.iter_mut().zip(TextPropertyChannel::palette_color(entry)) {
+		*value = document.property_at(channel, time).unwrap_or(*value);
+	}
+	let controls = row![
+		color_swatch(color),
+		keyed_alpha_field(color[3], group_key_state(document, group, time), move |value| {
+			msg(TextEdit::SetPaletteColor {
+				entry,
+				color: [color[0], color[1], color[2], value],
+			})
+		}),
+		Space::new().width(Length::Fill),
+		small_button(
+			icon(Icon::Close, 10.0, TEXT_SECONDARY_COLOR),
+			"Use the Font's Color",
+			Some(msg(TextEdit::RemovePaletteColor(entry))),
+		),
+	]
+	.spacing(SPACE_1)
+	.align_y(Alignment::Center);
+	let keys = property_key_cluster(document, group, time);
+	[
+		crate::view::keyed(keys, format!("Color {entry}"), controls.into()),
+		wells_row(color, move |rgb| {
+			msg(TextEdit::SetPaletteColor {
+				entry,
+				color: [rgb[0], rgb[1], rgb[2], color[3]],
+			})
+		}),
+	]
+}
+
+fn color_paint_label(paint: ColorGlyphPaint) -> (&'static str, &'static str) {
+	match paint {
+		ColorGlyphPaint::Font => ("Original", "Emoji and color fonts keep their own colors"),
+		ColorGlyphPaint::Multiply => ("Tint", "Multiply the font's colors by the fill"),
+		ColorGlyphPaint::Fill => ("Fill", "Paint the whole shape with the fill"),
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +892,31 @@ mod tests {
 		// Background off: just the switch.
 		assert_eq!(groups[2].len(), 1);
 		assert_eq!(groups[3].len(), 1);
+	}
+
+	/// Rows follow what the font offers and what the paint mode still shows.
+	#[test]
+	fn color_glyph_rows_follow_the_font() {
+		let mut document = TextDocument::default();
+		assert_eq!(color_font_info(&document, 0.0), None, "plain text has no color rows");
+
+		// Bitmaps: only the paint mode.
+		let bitmaps = ColorFontInfo::default();
+		assert_eq!(color_glyph_rows(&document, &bitmaps, 0.0).len(), 1);
+		// A single palette has nothing to choose, but colors to replace.
+		let mut info = ColorFontInfo {
+			palettes: 1,
+			entries: (0..7).map(|entry| (entry, WHITE)).collect(),
+		};
+		assert_eq!(color_glyph_rows(&document, &info, 0.0).len(), 3);
+		info.palettes = 3;
+		assert_eq!(color_glyph_rows(&document, &info, 0.0).len(), 4);
+		// A replaced color moves to its own rows; unknown ones are listed too.
+		document.appearance.color_glyphs.set_override(0, WHITE);
+		document.appearance.color_glyphs.set_override(90, WHITE);
+		assert_eq!(color_glyph_rows(&document, &info, 0.0).len(), 7);
+		document.appearance.color_glyphs.paint = ColorGlyphPaint::Fill;
+		assert_eq!(color_glyph_rows(&document, &info, 0.0).len(), 1);
 	}
 
 	/// Gradients add scope, geometry and the stop list.
